@@ -1,0 +1,810 @@
+"""Сборщик итогового ``.docx`` по правилам ГОСТ/ГУАП (AGENTS.md §3).
+
+Основной вход — :func:`build_report_document` / :func:`build_report`.
+Документ стартует с заполненного титульного листа (``build_title_document``),
+дальше блоки ``ReportDocument`` преобразуются в абзацы, списки, таблицы,
+листинги, рисунки, формулы (OMML) и спецразделы.
+"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from docx import Document
+from docx.document import Document as DocxDocument
+from docx.enum.section import WD_ORIENT
+from docx.enum.style import WD_STYLE_TYPE
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Cm, Mm, Pt, RGBColor, Twips
+from PIL import Image
+
+from core.code_highlighter import fill_cell_with_code, language_from_path
+from core.formula_omml import (
+    fill_numbered_formula_paragraph,
+    render_block_math,
+    render_inline_math,
+)
+from core.models import AssetSlot, BlockType, DocBlock, ReportDocument
+from core.tables_import import (
+    TableImportError,
+    load_table_from_csv,
+    load_table_from_xlsx,
+)
+from core.title_generator import DEFAULT_TEMPLATE_PATH, build_title_document
+
+FONT_NAME = "Times New Roman"
+FONT_SIZE_PT = 12
+LINE_SPACING = 1.5
+FIRST_LINE_CM = 1.25
+TEXT_WIDTH_CM = 16.5
+TEXT_WIDTH_TWIPS = 9354  # 16.5 см
+MAX_FIG_WIDTH_CM = 16.5
+MAX_FIG_HEIGHT_CM = 13.5
+HYPERLINK_COLOR = "0563C1"
+
+TOC_TITLE = "СОДЕРЖАНИЕ"
+CONCLUSIONS_TITLE = "Выводы"
+REFERENCES_TITLE = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
+
+_TEXTISH = {"paragraph", "list", "formula"}
+_PIL_NATIVE = {"PNG", "JPEG", "GIF", "BMP", "TIFF"}
+
+
+class ReportBuildError(Exception):
+    """Невозможно собрать отчёт (нет файла слота, битая картинка и т. п.)."""
+
+
+# --------------------------------------------------------------------------
+# Низкоуровневые помощники форматирования
+# --------------------------------------------------------------------------
+
+
+def _set_rfonts(rpr, font: str = FONT_NAME) -> None:
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(attr), font)
+
+
+def _style_run(
+    run,
+    *,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    color: str | None = None,
+    underline: bool = False,
+    size: float = FONT_SIZE_PT,
+) -> None:
+    run.font.name = FONT_NAME
+    run.font.size = Pt(size)
+    run.font.color.rgb = RGBColor.from_string(color or "000000")
+    if bold is not None:
+        run.font.bold = bold
+    if italic is not None:
+        run.font.italic = italic
+    if underline:
+        run.font.underline = True
+    rpr = run._r.get_or_add_rPr()
+    _set_rfonts(rpr)
+    if rpr.find(qn("w:szCs")) is None:
+        sz_cs = OxmlElement("w:szCs")
+        sz_cs.set(qn("w:val"), str(int(size * 2)))
+        rpr.find(qn("w:sz")).addnext(sz_cs)  # порядок схемы: sz, szCs, ..., u
+
+
+def _add_run(paragraph, text: str, **kwargs: Any):
+    run = paragraph.add_run(text)
+    _style_run(run, **kwargs)
+    return run
+
+
+def _mark_font(paragraph) -> None:
+    """Шрифт знака абзаца (важно для пустых строк ``¶``): TNR 12."""
+    ppr = paragraph._p.get_or_add_pPr()
+    rpr = ppr.find(qn("w:rPr"))
+    if rpr is None:
+        rpr = OxmlElement("w:rPr")
+        ppr.append(rpr)
+    _set_rfonts(rpr)
+    for tag in ("w:sz", "w:szCs"):
+        el = rpr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag)
+            rpr.append(el)
+        el.set(qn("w:val"), str(FONT_SIZE_PT * 2))
+
+
+def _format_paragraph(
+    paragraph,
+    *,
+    align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+    left_cm: float = 0.0,
+    first_cm: float = 0.0,
+    line: float | None = LINE_SPACING,
+    keep_next: bool = False,
+    keep_together: bool = True,
+    page_break_before: bool = False,
+) -> None:
+    pf = paragraph.paragraph_format
+    pf.alignment = align
+    pf.left_indent = Cm(left_cm)
+    pf.first_line_indent = Cm(first_cm)
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+    if line is None:
+        pf.line_spacing_rule = WD_LINE_SPACING.SINGLE
+    else:
+        pf.line_spacing = line
+    pf.widow_control = True
+    pf.keep_together = keep_together
+    pf.keep_with_next = keep_next
+    if page_break_before:
+        pf.page_break_before = True
+    _mark_font(paragraph)
+
+
+def _caption_text(prefix: str, number: str, caption: str) -> str:
+    return f"{prefix} {number} – {caption}" if caption else f"{prefix} {number}"
+
+
+def _twips_from_cm(cm: float) -> int:
+    return int(round(cm / 2.54 * 1440))
+
+
+# --------------------------------------------------------------------------
+# Настройка документа
+# --------------------------------------------------------------------------
+
+
+def _add_field(paragraph, instruction: str, placeholder: str = "", *, dirty: bool = False) -> None:
+    """Сложное поле Word (begin / instrText / separate / текст / end)."""
+
+    def fld(kind: str):
+        run = paragraph.add_run()
+        _style_run(run)
+        el = OxmlElement("w:fldChar")
+        el.set(qn("w:fldCharType"), kind)
+        if dirty and kind == "begin":
+            el.set(qn("w:dirty"), "true")
+        run._r.append(el)
+
+    fld("begin")
+    run = paragraph.add_run()
+    _style_run(run)
+    instr = OxmlElement("w:instrText")
+    instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr.text = f" {instruction} "
+    run._r.append(instr)
+    fld("separate")
+    _add_run(paragraph, placeholder)
+    fld("end")
+
+
+def _setup_section(doc: DocxDocument, title_page: bool) -> None:
+    section = doc.sections[0]
+    section.orientation = WD_ORIENT.PORTRAIT
+    section.page_width = Mm(210)
+    section.page_height = Mm(297)
+    section.top_margin = Cm(2.0)
+    section.bottom_margin = Cm(2.0)
+    section.left_margin = Cm(3.0)
+    section.right_margin = Cm(1.5)
+    section.gutter = Cm(0)
+    section.different_first_page_header_footer = title_page
+
+    # основной нижний колонтитул: PAGE по центру, TNR 12, без точки
+    footer = section.footer
+    footer.is_linked_to_previous = False
+    paragraph = footer.paragraphs[0]
+    for child in list(paragraph._p):
+        if child.tag != qn("w:pPr"):
+            paragraph._p.remove(child)
+    _format_paragraph(paragraph, align=WD_ALIGN_PARAGRAPH.CENTER, line=None, keep_together=False)
+    _add_field(paragraph, "PAGE", "2")
+
+    if title_page:
+        first = section.first_page_footer
+        first.is_linked_to_previous = False
+        for p in first.paragraphs:
+            for child in list(p._p):
+                if child.tag != qn("w:pPr"):
+                    p._p.remove(child)
+
+
+def _ensure_style(doc: DocxDocument, name: str):
+    try:
+        return doc.styles[name]
+    except KeyError:
+        return doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
+
+
+def _setup_styles(doc: DocxDocument) -> None:
+    """Heading 1/2 строго под TNR 12 Bold. Normal не трогаем (титульник)."""
+    normal = doc.styles["Normal"]
+
+    for level in (1, 2):
+        style = _ensure_style(doc, f"Heading {level}")
+        style.base_style = normal
+        style.next_paragraph_style = normal
+        style.font.name = FONT_NAME
+        style.font.size = Pt(FONT_SIZE_PT)
+        style.font.bold = True
+        style.font.italic = False
+        style.font.color.rgb = RGBColor(0, 0, 0)
+        rpr = style.element.get_or_add_rPr()
+        _set_rfonts(rpr)
+        for tag in ("w:rFonts",):
+            rfonts = rpr.find(qn(tag))
+            for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+                if rfonts is not None and rfonts.get(qn(attr)) is not None:
+                    del rfonts.attrib[qn(attr)]
+        # убрать темовые цвета, если они были в стиле
+        color = rpr.find(qn("w:color"))
+        if color is not None:
+            for attr in ("w:themeColor", "w:themeShade", "w:themeTint"):
+                if color.get(qn(attr)) is not None:
+                    del color.attrib[qn(attr)]
+        pf = style.paragraph_format
+        pf.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        pf.left_indent = Cm(0)
+        pf.first_line_indent = Cm(FIRST_LINE_CM)
+        pf.space_before = Pt(0)
+        pf.space_after = Pt(0)
+        pf.line_spacing = LINE_SPACING
+        pf.keep_with_next = True
+        pf.keep_together = True
+        pf.widow_control = True
+        ppr = style.element.get_or_add_pPr()
+        outline = ppr.find(qn("w:outlineLvl"))
+        if outline is None:
+            outline = OxmlElement("w:outlineLvl")
+            ppr.append(outline)
+        outline.set(qn("w:val"), str(level - 1))
+
+
+_SETTINGS_AFTER = (
+    "hdrShapeDefaults footnotePr endnotePr compat docVars rsids mathPr attachedSchema "
+    "themeFontLang clrSchemeMapping doNotIncludeSubdocsInStats doNotAutoCompressPictures "
+    "forceUpgrade captions readModeInkLockDown smartTagType schemaLibrary shapeDefaults "
+    "doNotEmbedSmartTags decimalSymbol listSeparator"
+).split()
+
+
+def _enable_update_fields(doc: DocxDocument) -> None:
+    settings = doc.settings.element
+    existing = settings.find(qn("w:updateFields"))
+    if existing is not None:
+        existing.set(qn("w:val"), "true")
+        return
+    el = OxmlElement("w:updateFields")
+    el.set(qn("w:val"), "true")
+    for child in settings:
+        if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in _SETTINGS_AFTER:
+            child.addprevious(el)
+            return
+    settings.append(el)
+
+
+# --------------------------------------------------------------------------
+# Файлы слотов
+# --------------------------------------------------------------------------
+
+
+def _read_text_file(path: Path) -> str:
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1251"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _load_picture(path: Path) -> tuple[io.BytesIO, float, float]:
+    """Прочитать картинку и вписать в 16.5×13.5 см (только уменьшение)."""
+    try:
+        data = path.read_bytes()
+        with Image.open(io.BytesIO(data)) as im:
+            fmt = im.format or ""
+            w_px, h_px = im.size
+            dpi = im.info.get("dpi") or (96, 96)
+            x_dpi = float(dpi[0]) if dpi[0] and float(dpi[0]) > 1 else 96.0
+            y_dpi = float(dpi[1]) if dpi[1] and float(dpi[1]) > 1 else x_dpi
+            if fmt not in _PIL_NATIVE:
+                buf = io.BytesIO()
+                im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(buf, "PNG")
+                data = buf.getvalue()
+    except OSError as exc:
+        raise ReportBuildError(f"Не удалось прочитать изображение {path}: {exc}") from exc
+    if w_px <= 0 or h_px <= 0:
+        raise ReportBuildError(f"Пустое изображение: {path}")
+    w_cm = w_px / x_dpi * 2.54
+    h_cm = h_px / y_dpi * 2.54
+    scale = min(1.0, MAX_FIG_WIDTH_CM / w_cm, MAX_FIG_HEIGHT_CM / h_cm)
+    return io.BytesIO(data), w_cm * scale, h_cm * scale
+
+
+# --------------------------------------------------------------------------
+# Таблицы
+# --------------------------------------------------------------------------
+
+
+def _border_element(tag: str) -> Any:
+    el = OxmlElement(tag)
+    el.set(qn("w:val"), "single")
+    el.set(qn("w:sz"), "4")
+    el.set(qn("w:space"), "0")
+    el.set(qn("w:color"), "000000")
+    return el
+
+
+def _style_table(table, widths: list[int]) -> None:
+    """Ширина 16.5 см, фиксированная раскладка, тонкие чёрные границы, без заливки."""
+    tbl = table._tbl
+    tbl_pr = tbl.tblPr
+    for child in list(tbl_pr):
+        tbl_pr.remove(child)
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(sum(widths)))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(_border_element(f"w:{side}"))
+    tbl_pr.append(borders)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tbl_pr.append(layout)
+
+    grid = tbl.tblGrid
+    for col, width in zip(grid.findall(qn("w:gridCol")), widths):
+        col.set(qn("w:w"), str(width))
+    for row in table.rows:
+        for cell, width in zip(row.cells, widths):
+            cell.width = Twips(width)
+
+
+def _column_widths(rows: list[list[str]], ncols: int) -> list[int]:
+    weights = []
+    for c in range(ncols):
+        longest = max((len(r[c]) if c < len(r) else 0 for r in rows), default=0)
+        weights.append(min(max(longest, 5), 40))
+    total = sum(weights) or 1
+    widths = [max(int(TEXT_WIDTH_TWIPS * w / total), 600) for w in weights]
+    widths[-1] += TEXT_WIDTH_TWIPS - sum(widths)
+    return widths
+
+
+# --------------------------------------------------------------------------
+# Сборщик
+# --------------------------------------------------------------------------
+
+
+class _Builder:
+    def __init__(
+        self,
+        report: ReportDocument,
+        doc: DocxDocument,
+        assets: Mapping[str, Iterable[str]] | None,
+        base_dir: Path | None,
+    ) -> None:
+        self.report = report
+        self.doc = doc
+        self.options = report.options
+        self.base_dir = base_dir
+        self.slots: dict[str, AssetSlot] = {s.slot_id: s for s in report.slots}
+        self.assets = {k: list(v) for k, v in (assets or {}).items()}
+        self.last_kind: str | None = None
+        self.last_blank = False
+        self.figure_counter = 0
+        self.list_counters: dict[int, int] = {1: 0, 2: 0}
+        self.toc_mode = report.options.include_toc
+
+    # -- состояние ---------------------------------------------------------
+
+    def _mark(self, kind: str) -> None:
+        self.last_kind = kind
+        self.last_blank = kind == "blank"
+        if kind != "list":
+            self.list_counters = {1: 0, 2: 0}
+
+    def _new_paragraph(self):
+        return self.doc.add_paragraph()
+
+    def blank(self) -> None:
+        p = self._new_paragraph()
+        _format_paragraph(p, keep_next=False)
+        self._mark("blank")
+
+    def _blank_after_block(self) -> None:
+        self.blank()
+
+    # -- файлы -------------------------------------------------------------
+
+    def _slot_files(self, block: DocBlock) -> list[Path]:
+        files = self.assets.get(block.slot_id)
+        if files is None:
+            slot = self.slots.get(block.slot_id)
+            files = list(slot.files) if slot else []
+        result: list[Path] = []
+        for f in files:
+            path = Path(f)
+            if not path.is_absolute() and self.base_dir is not None:
+                path = self.base_dir / path
+            result.append(path)
+        return result
+
+    def _require_files(self, block: DocBlock, what: str) -> list[Path]:
+        files = self._slot_files(block)
+        if not files:
+            raise ReportBuildError(f"Для слота «{block.slot_id}» ({what}) не прикреплён файл.")
+        for path in files:
+            if not path.is_file():
+                raise ReportBuildError(f"Файл слота «{block.slot_id}» не найден: {path}")
+        return files
+
+    # -- инлайны -----------------------------------------------------------
+
+    def _add_hyperlink(self, paragraph, url: str, text: str) -> None:
+        r_id = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
+        link = OxmlElement("w:hyperlink")
+        link.set(qn("r:id"), r_id)
+        link.set(qn("w:history"), "1")
+        run = paragraph.add_run(text)
+        _style_run(run, color=HYPERLINK_COLOR, underline=True)
+        link.append(run._r)  # переносим run внутрь w:hyperlink
+        paragraph._p.append(link)
+
+    def _add_inlines(self, paragraph, block: DocBlock, *, bold: bool | None = None) -> None:
+        tokens = block.meta.get("inlines")
+        if not tokens:
+            tokens = [{"type": "text", "text": block.text, "italic": False}]
+        for tok in tokens:
+            kind = tok.get("type")
+            if kind == "hyperlink":
+                self._add_hyperlink(paragraph, tok["url"], tok.get("text") or tok["url"])
+            elif kind == "math":
+                render = render_inline_math(tok.get("latex", ""))
+                if render.kind == "omml":
+                    paragraph._p.append(render.element)
+                else:
+                    _add_run(paragraph, render.text, bold=bold)
+            else:
+                _add_run(
+                    paragraph,
+                    tok.get("text", ""),
+                    italic=True if tok.get("italic") else None,
+                    bold=bold,
+                )
+
+    # -- заголовки ---------------------------------------------------------
+
+    def _heading_paragraph(
+        self,
+        text: str,
+        level: int,
+        *,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        first_cm: float = FIRST_LINE_CM,
+        page_break_before: bool = False,
+    ):
+        p = self._new_paragraph()
+        if self.toc_mode:
+            p.style = self.doc.styles[f"Heading {level}"]
+        _format_paragraph(
+            p,
+            align=align,
+            first_cm=first_cm,
+            keep_next=True,
+            page_break_before=page_break_before,
+        )
+        _add_run(p, text, bold=True)
+        return p
+
+    def section(self, block: DocBlock, level: int) -> None:
+        if not self.last_blank and self.last_kind in _TEXTISH:
+            self.blank()
+        text = f"{block.number}\t{block.text}" if block.number else block.text
+        self._heading_paragraph(text, level)
+        self._mark("section" if level == 1 else "subsection")
+
+    def special_section(self, block: DocBlock) -> None:
+        kind = block.meta.get("kind")
+        if kind == "conclusions":
+            self._heading_paragraph(CONCLUSIONS_TITLE, 1, page_break_before=True)
+        else:
+            self.references_heading()
+        self._mark("section")
+
+    def references_heading(self) -> None:
+        self._heading_paragraph(
+            REFERENCES_TITLE,
+            1,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            first_cm=0.0,
+            page_break_before=True,
+        )
+
+    # -- текст и списки ----------------------------------------------------
+
+    def paragraph(self, block: DocBlock) -> None:
+        p = self._new_paragraph()
+        intro = block.text.rstrip().endswith(":")
+        _format_paragraph(p, first_cm=FIRST_LINE_CM, keep_next=intro)
+        self._add_inlines(p, block)
+        self._mark("paragraph")
+
+    def list_item(self, block: DocBlock) -> None:
+        level = 2 if block.level >= 2 else 1
+        if block.ordered:
+            self.list_counters[level] += 1
+            index = block.list_index or self.list_counters[level]
+            self.list_counters[level] = index
+            marker = f"{index})"
+        else:
+            marker = "•"
+        if level == 1:
+            self.list_counters[2] = 0
+        p = self._new_paragraph()
+        _format_paragraph(
+            p,
+            left_cm=0.0 if level == 1 else FIRST_LINE_CM,
+            first_cm=FIRST_LINE_CM,
+        )
+        _add_run(p, f"{marker}\t")
+        self._add_inlines(p, block)
+        self._mark("list")
+
+    # -- формулы -----------------------------------------------------------
+
+    def formula(self, block: DocBlock) -> None:
+        p = self._new_paragraph()
+        _format_paragraph(p)
+        if block.number:
+            fill_numbered_formula_paragraph(p, block.text, block.number)
+            _mark_font(p)
+        else:
+            render = render_block_math(block.text, display=True)
+            p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.first_line_indent = Cm(0)
+            if render.kind == "omml":
+                p._p.append(render.element)  # m:oMathPara — центр средствами Word
+            else:
+                _add_run(p, render.text)
+        self._mark("formula")
+
+    # -- таблицы -----------------------------------------------------------
+
+    def table(self, block: DocBlock, rows: list[list[str]]) -> None:
+        if not rows or not any(rows):
+            raise ReportBuildError(f"Таблица {block.number} пуста.")
+        ncols = max(len(r) for r in rows)
+        rows = [r + [""] * (ncols - len(r)) for r in rows]
+
+        cap = self._new_paragraph()
+        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.RIGHT, keep_next=True)
+        _add_run(cap, _caption_text("Таблица", block.number, block.caption))
+
+        table = self.doc.add_table(rows=len(rows), cols=ncols)
+        _style_table(table, _column_widths(rows, ncols))
+        for r_idx, row in enumerate(rows):
+            tr = table.rows[r_idx]._tr
+            tr_pr = tr.get_or_add_trPr()
+            cant_split = OxmlElement("w:cantSplit")
+            tr_pr.append(cant_split)
+            if r_idx == 0 and block.meta.get("header", True):
+                tr_pr.append(OxmlElement("w:tblHeader"))
+            for c_idx, value in enumerate(row):
+                paragraph = table.cell(r_idx, c_idx).paragraphs[0]
+                _format_paragraph(paragraph, keep_together=True)
+                _add_run(paragraph, value)
+        self._mark("table")
+        self.blank()
+
+    def external_table(self, block: DocBlock) -> None:
+        files = self._require_files(block, "таблица")
+        path = files[0]
+        try:
+            if path.suffix.lower() in (".xlsx", ".xlsm"):
+                rows = load_table_from_xlsx(path)
+            else:
+                rows = load_table_from_csv(path)
+        except (TableImportError, OSError) as exc:
+            raise ReportBuildError(f"Не удалось импортировать таблицу {path}: {exc}") from exc
+        self.table(block, rows)
+
+    # -- листинги ----------------------------------------------------------
+
+    def listing(self, block: DocBlock, code: str, language: str, filename: str = "") -> None:
+        cap = self._new_paragraph()
+        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.LEFT, keep_next=True)
+        _add_run(cap, _caption_text("Листинг", block.number, block.caption))
+
+        table = self.doc.add_table(rows=1, cols=1)
+        _style_table(table, [TEXT_WIDTH_TWIPS])
+        fill_cell_with_code(
+            table.cell(0, 0),
+            code,
+            language=language,
+            filename=filename,
+            highlight=self.options.syntax_highlight,
+        )
+        self._mark("listing")
+        self.blank()
+
+    def external_listing(self, block: DocBlock) -> None:
+        files = self._require_files(block, "листинг")
+        path = files[0]
+        language = block.language or language_from_path(path)
+        self.listing(block, _read_text_file(path), language, path.name)
+
+    # -- рисунки -----------------------------------------------------------
+
+    def figure(self, block: DocBlock) -> None:
+        files = self._require_files(block, "скриншот")
+        many = len(files) > 1
+        for idx, path in enumerate(files, start=1):
+            stream, w_cm, h_cm = _load_picture(path)
+            pic = self._new_paragraph()
+            _format_paragraph(
+                pic,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                line=None,
+                keep_next=True,
+            )
+            pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
+
+            self.figure_counter += 1
+            name = block.caption
+            label = f"Рисунок {self.figure_counter}"
+            if name:
+                label += f" – {name}"
+            if many:
+                label += f" (часть {idx})"
+            cap = self._new_paragraph()
+            _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+            _add_run(cap, label)
+            self._mark("figure")  # части одного слота склеены без пустой строки
+        grouped = block.meta.get("is_grouped", False)
+        if not grouped or block.meta.get("group_pos") == "last":
+            self.blank()
+
+    # -- оглавление и итоговые разделы -------------------------------------
+
+    def toc(self) -> None:
+        title = self._new_paragraph()
+        _format_paragraph(title, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+        _add_run(title, TOC_TITLE, bold=True)
+        field_p = self._new_paragraph()
+        _format_paragraph(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
+        _add_field(
+            field_p,
+            'TOC \\o "1-2" \\h \\z \\u',
+            "Нажмите F9 (Обновить поле), чтобы построить содержание.",
+            dirty=True,
+        )
+        _enable_update_fields(self.doc)
+        br = self._new_paragraph()
+        _format_paragraph(br)
+        run = br.add_run()
+        _style_run(run)
+        br_el = OxmlElement("w:br")
+        br_el.set(qn("w:type"), "page")
+        run._r.append(br_el)
+        self._mark("toc")
+
+    # -- основной цикл -----------------------------------------------------
+
+    def run(self) -> None:
+        if self.toc_mode:
+            self.toc()
+
+        include_refs = self.options.include_references
+        skipping_refs = False
+        refs_emitted = False
+
+        for block in self.report.blocks:
+            bt = block.block_type
+            if skipping_refs:
+                if bt in (BlockType.LIST_ITEM, BlockType.PARAGRAPH):
+                    continue
+                skipping_refs = False
+            if bt == BlockType.PAGE_BREAK_SECTION and block.meta.get("kind") == "references":
+                if include_refs:
+                    refs_emitted = True
+                    self.special_section(block)
+                else:
+                    skipping_refs = True
+                continue
+            self._dispatch(block)
+
+        if include_refs and not refs_emitted:
+            self.references_heading()
+            self._mark("section")
+            for ref in self.report.references:
+                self.list_item(
+                    DocBlock(BlockType.LIST_ITEM, text=ref, ordered=True, level=1)
+                )
+
+    def _dispatch(self, block: DocBlock) -> None:
+        bt = block.block_type
+        if bt == BlockType.SECTION:
+            self.section(block, 1)
+        elif bt == BlockType.SUBSECTION:
+            self.section(block, 2)
+        elif bt == BlockType.PAGE_BREAK_SECTION:
+            self.special_section(block)
+        elif bt == BlockType.PARAGRAPH:
+            self.paragraph(block)
+        elif bt == BlockType.LIST_ITEM:
+            self.list_item(block)
+        elif bt == BlockType.FORMULA_BLOCK:
+            self.formula(block)
+        elif bt == BlockType.TABLE:
+            self.table(block, block.rows)
+        elif bt == BlockType.EXTERNAL_TABLE:
+            self.external_table(block)
+        elif bt == BlockType.LISTING:
+            self.listing(block, block.text, block.language)
+        elif bt == BlockType.EXTERNAL_LISTING:
+            self.external_listing(block)
+        elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP):
+            self.figure(block)
+        else:  # pragma: no cover - защитная ветка для будущих типов
+            raise ReportBuildError(f"Неподдерживаемый тип блока: {bt}")
+
+
+# --------------------------------------------------------------------------
+# Публичный API
+# --------------------------------------------------------------------------
+
+
+def build_report_document(
+    report: ReportDocument,
+    *,
+    assets: Mapping[str, Iterable[str]] | None = None,
+    base_dir: str | Path | None = None,
+    template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+) -> DocxDocument:
+    """Собрать ``Document`` отчёта (без сохранения на диск).
+
+    ``assets`` — переопределение файлов слотов ``slot_id -> [пути]``
+    (по умолчанию берутся ``AssetSlot.files``). Относительные пути
+    разрешаются от ``base_dir``.
+    """
+    if report.options.include_title_page:
+        doc = build_title_document(report.title, template_path)
+    else:
+        doc = Document()
+    _setup_section(doc, report.options.include_title_page)
+    _setup_styles(doc)
+    builder = _Builder(report, doc, assets, Path(base_dir) if base_dir else None)
+    builder.run()
+    return doc
+
+
+def build_report(
+    report: ReportDocument,
+    output_path: str | Path,
+    *,
+    assets: Mapping[str, Iterable[str]] | None = None,
+    base_dir: str | Path | None = None,
+    template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+) -> Path:
+    """Собрать отчёт и сохранить в ``output_path`` (папки создаются)."""
+    doc = build_report_document(
+        report, assets=assets, base_dir=base_dir, template_path=template_path
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out))
+    return out
