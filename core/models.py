@@ -38,6 +38,9 @@ class BlockType(str, Enum):
     FIGURE_GROUP = "figure_group"
     FORMULA_BLOCK = "formula_block"
     PAGE_BREAK_SECTION = "page_break_section"
+    FIGURE = "figure"  # слот скриншота (FigureSlot)
+    EXTERNAL_LISTING = "external_listing"  # слот [ВСТАВИТЬ ТЕКСТ ФАЙЛА ...]
+    EXTERNAL_TABLE = "external_table"  # слот [ВСТАВИТЬ ТАБЛИЦУ ...]
 
 
 @dataclass

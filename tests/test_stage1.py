@@ -70,6 +70,9 @@ def test_models_roundtrip_all_block_types() -> None:
             number="1.1",
             text=r"T(n) = \frac{n(n-1)}{2}",
         ),
+        DocBlock(block_type=BlockType.FIGURE, slot_id="figure_1", number="1"),
+        DocBlock(block_type=BlockType.EXTERNAL_LISTING, slot_id="listing_1"),
+        DocBlock(block_type=BlockType.EXTERNAL_TABLE, slot_id="table_1"),
         DocBlock(
             block_type=BlockType.PAGE_BREAK_SECTION,
             text="Выводы",
