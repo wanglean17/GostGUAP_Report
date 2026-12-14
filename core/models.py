@@ -1,0 +1,296 @@
+"""Data models for GostGUAP Report."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+TEACHER_POSITIONS: tuple[str, ...] = (
+    "Ассистент",
+    "Старший преподаватель",
+    "Доцент",
+    "Преподаватель",
+    "Профессор",
+)
+
+WORK_TYPES: tuple[str, ...] = (
+    "ЛАБОРАТОРНОЙ",
+    "ПРАКТИЧЕСКОЙ",
+)
+
+COURSE_LABELS: tuple[str, ...] = (
+    "по дисциплине:",
+    "по курсу:",
+)
+
+
+class BlockType(str, Enum):
+    """Supported document AST block types."""
+
+    SECTION = "section"
+    SUBSECTION = "subsection"
+    PARAGRAPH = "paragraph"
+    LIST_ITEM = "list_item"
+    TABLE = "table"
+    LISTING = "listing"
+    FIGURE_GROUP = "figure_group"
+    FORMULA_BLOCK = "formula_block"
+    PAGE_BREAK_SECTION = "page_break_section"
+
+
+@dataclass
+class TitleData:
+    """Editable fields of the GUAP title page."""
+
+    department: str = "41"
+    teacher_position: str = "Старший преподаватель"
+    teacher_name: str = ""
+    work_type: str = "ЛАБОРАТОРНОЙ"
+    work_number: str = "1"
+    work_title: str = ""
+    course_label: str = "по дисциплине:"
+    course_name: str = ""
+    student_group: str = "4517"
+    student_name: str = "Е. В. Авдошин"
+    year: str = "2026"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "department": self.department,
+            "teacher_position": self.teacher_position,
+            "teacher_name": self.teacher_name,
+            "work_type": self.work_type,
+            "work_number": self.work_number,
+            "work_title": self.work_title,
+            "course_label": self.course_label,
+            "course_name": self.course_name,
+            "student_group": self.student_group,
+            "student_name": self.student_name,
+            "year": self.year,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TitleData:
+        if not data:
+            return cls()
+        defaults = cls()
+        return cls(
+            department=str(data.get("department", defaults.department)),
+            teacher_position=str(
+                data.get("teacher_position", defaults.teacher_position)
+            ),
+            teacher_name=str(data.get("teacher_name", defaults.teacher_name)),
+            work_type=str(data.get("work_type", defaults.work_type)),
+            work_number=str(data.get("work_number", defaults.work_number)),
+            work_title=str(data.get("work_title", defaults.work_title)),
+            course_label=str(data.get("course_label", defaults.course_label)),
+            course_name=str(data.get("course_name", defaults.course_name)),
+            student_group=str(data.get("student_group", defaults.student_group)),
+            student_name=str(data.get("student_name", defaults.student_name)),
+            year=str(data.get("year", defaults.year)),
+        )
+
+
+@dataclass
+class ReportOptions:
+    """Build and formatting switches for report generation."""
+
+    include_toc: bool = False
+    include_references: bool = False
+    include_title_page: bool = True
+    syntax_highlight: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "include_toc": self.include_toc,
+            "include_references": self.include_references,
+            "include_title_page": self.include_title_page,
+            "syntax_highlight": self.syntax_highlight,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ReportOptions:
+        if not data:
+            return cls()
+        defaults = cls()
+        return cls(
+            include_toc=bool(data.get("include_toc", defaults.include_toc)),
+            include_references=bool(
+                data.get("include_references", defaults.include_references)
+            ),
+            include_title_page=bool(
+                data.get("include_title_page", defaults.include_title_page)
+            ),
+            syntax_highlight=bool(
+                data.get("syntax_highlight", defaults.syntax_highlight)
+            ),
+        )
+
+
+@dataclass
+class AssetSlot:
+    """Placeholder slot extracted from Markdown for attaching external files."""
+
+    slot_id: str
+    kind: str  # "figure" | "listing" | "table"
+    label: str
+    raw_marker: str = ""
+    files: list[str] = field(default_factory=list)
+    language: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot_id": self.slot_id,
+            "kind": self.kind,
+            "label": self.label,
+            "raw_marker": self.raw_marker,
+            "files": list(self.files),
+            "language": self.language,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AssetSlot:
+        return cls(
+            slot_id=str(data["slot_id"]),
+            kind=str(data.get("kind", "figure")),
+            label=str(data.get("label", "")),
+            raw_marker=str(data.get("raw_marker", "")),
+            files=[str(p) for p in data.get("files", [])],
+            language=str(data.get("language", "")),
+        )
+
+
+@dataclass
+class DocBlock:
+    """Single structured block of a parsed report."""
+
+    block_type: BlockType
+    text: str = ""
+    number: str = ""
+    level: int = 1
+    ordered: bool = False
+    list_index: int = 0
+    caption: str = ""
+    rows: list[list[str]] = field(default_factory=list)
+    language: str = ""
+    slot_id: str = ""
+    items: list[dict[str, Any]] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.block_type, str) and not isinstance(
+            self.block_type, BlockType
+        ):
+            self.block_type = BlockType(self.block_type)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_type": self.block_type.value,
+            "text": self.text,
+            "number": self.number,
+            "level": self.level,
+            "ordered": self.ordered,
+            "list_index": self.list_index,
+            "caption": self.caption,
+            "rows": [list(row) for row in self.rows],
+            "language": self.language,
+            "slot_id": self.slot_id,
+            "items": [dict(item) for item in self.items],
+            "meta": dict(self.meta),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DocBlock:
+        return cls(
+            block_type=BlockType(data["block_type"]),
+            text=str(data.get("text", "")),
+            number=str(data.get("number", "")),
+            level=int(data.get("level", 1)),
+            ordered=bool(data.get("ordered", False)),
+            list_index=int(data.get("list_index", 0)),
+            caption=str(data.get("caption", "")),
+            rows=[[str(cell) for cell in row] for row in data.get("rows", [])],
+            language=str(data.get("language", "")),
+            slot_id=str(data.get("slot_id", "")),
+            items=[dict(item) for item in data.get("items", [])],
+            meta=dict(data.get("meta", {})),
+        )
+
+
+@dataclass
+class ReportDocument:
+    """Complete parsed report ready for DOCX generation."""
+
+    title: TitleData = field(default_factory=TitleData)
+    options: ReportOptions = field(default_factory=ReportOptions)
+    blocks: list[DocBlock] = field(default_factory=list)
+    slots: list[AssetSlot] = field(default_factory=list)
+    references: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title.to_dict(),
+            "options": self.options.to_dict(),
+            "blocks": [b.to_dict() for b in self.blocks],
+            "slots": [s.to_dict() for s in self.slots],
+            "references": list(self.references),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ReportDocument:
+        if not data:
+            return cls()
+        return cls(
+            title=TitleData.from_dict(data.get("title")),
+            options=ReportOptions.from_dict(data.get("options")),
+            blocks=[DocBlock.from_dict(b) for b in data.get("blocks", [])],
+            slots=[AssetSlot.from_dict(s) for s in data.get("slots", [])],
+            references=[str(r) for r in data.get("references", [])],
+        )
+
+
+# Alias matching architecture notes in AGENTS.md
+ReportAST = ReportDocument
+
+
+@dataclass
+class ProjectDraft:
+    """Serializable project draft (.gostrep)."""
+
+    title: TitleData = field(default_factory=TitleData)
+    options: ReportOptions = field(default_factory=ReportOptions)
+    markdown: str = ""
+    assets: dict[str, list[str]] = field(default_factory=dict)
+    version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "title": self.title.to_dict(),
+            "options": self.options.to_dict(),
+            "markdown": self.markdown,
+            "assets": {k: list(v) for k, v in self.assets.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ProjectDraft:
+        if not data:
+            return cls()
+        raw_assets = data.get("assets") or {}
+        normalized_assets: dict[str, list[str]] = {}
+        for key, value in raw_assets.items():
+            if isinstance(value, str):
+                normalized_assets[str(key)] = [value] if value else []
+            elif isinstance(value, list):
+                normalized_assets[str(key)] = [str(item) for item in value]
+            else:
+                normalized_assets[str(key)] = []
+        return cls(
+            version=int(data.get("version", 1)),
+            title=TitleData.from_dict(data.get("title")),
+            options=ReportOptions.from_dict(data.get("options")),
+            markdown=str(data.get("markdown", "")),
+            assets=normalized_assets,
+        )

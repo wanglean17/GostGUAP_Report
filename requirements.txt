@@ -1,0 +1,9 @@
+PySide6
+python-docx
+lxml
+Pygments
+openpyxl
+latex2mathml
+Pillow
+pytest
+pyinstaller

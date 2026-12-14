@@ -1,0 +1,29 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Build & PyInstaller
+dist/
+build/
+*.spec
+
+# Local user data & presets
+data/*.json
+
+# Temporary and generated documents
+*.tmp
+~*.docx
+*_generated.docx
+*_test.docx
+out/
+tmp/
+
+# IDE
+.vscode/
+.idea/
