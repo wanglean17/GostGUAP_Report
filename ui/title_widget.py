@@ -1,0 +1,403 @@
+"""Переиспользуемый виджет формы титульного листа ГУАП."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.models import COURSE_LABELS, TEACHER_POSITIONS, WORK_TYPES, TitleData
+from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets, save_presets
+
+
+class TitleFormWidget(QWidget):
+    """Форма редактирования всех полей титульного листа (AGENTS.md §3.10)."""
+
+    data_changed = Signal()
+    presets_updated = Signal(object)
+
+    def __init__(
+        self,
+        presets: PresetsStore | None = None,
+        presets_path: Path | str = DEFAULT_PRESETS_PATH,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._presets_path = Path(presets_path)
+        self._presets = presets if presets is not None else load_presets(self._presets_path)
+        self._title_hints: dict[str, str] = {}
+        self._updating = False
+
+        self._build_ui()
+        self._reload_preset_combos()
+        self.apply_student_defaults()
+
+    # ------------------------------------------------------------------
+    # Построение UI
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # Панель подсказок из Markdown (появляется, если парсер извлёк ## Титульный лист)
+        hints_bar = QHBoxLayout()
+        hints_bar.setSpacing(8)
+        self.hints_label = QLabel("Подсказки из текста: не найдены")
+        self.hints_label.setObjectName("MutedLabel")
+        self.apply_hints_btn = QPushButton("Применить подсказки из текста")
+        self.apply_hints_btn.setEnabled(False)
+        self.apply_hints_btn.clicked.connect(self.apply_title_hints)
+        hints_bar.addWidget(self.hints_label, 1)
+        hints_bar.addWidget(self.apply_hints_btn)
+        root.addLayout(hints_bar)
+
+        # 1. Блок «Работа и дисциплина»
+        work_group = QGroupBox("Работа и дисциплина")
+        work_form = QFormLayout(work_group)
+        work_form.setSpacing(8)
+
+        type_num_row = QHBoxLayout()
+        type_num_row.setSpacing(8)
+        self.work_type_combo = QComboBox()
+        self.work_type_combo.addItems(list(WORK_TYPES))
+        self.work_number_edit = QLineEdit("1")
+        self.work_number_edit.setPlaceholderText("№")
+        self.work_number_edit.setMaximumWidth(90)
+        type_num_row.addWidget(self.work_type_combo, 1)
+        type_num_row.addWidget(QLabel("№"))
+        type_num_row.addWidget(self.work_number_edit)
+        work_form.addRow("Тип и номер работы:", type_num_row)
+
+        self.work_title_edit = QLineEdit()
+        self.work_title_edit.setPlaceholderText("Например: Исследование алгоритмов сортировки")
+        work_form.addRow("Название работы:", self.work_title_edit)
+
+        course_preset_row = QHBoxLayout()
+        course_preset_row.setSpacing(6)
+        self.course_preset_combo = QComboBox()
+        self.course_preset_combo.currentIndexChanged.connect(self._on_course_preset_selected)
+        self.save_course_btn = QPushButton("Сохранить в пресеты")
+        self.save_course_btn.clicked.connect(self._save_course_preset)
+        course_preset_row.addWidget(self.course_preset_combo, 1)
+        course_preset_row.addWidget(self.save_course_btn)
+        work_form.addRow("Пресет дисциплины:", course_preset_row)
+
+        course_row = QHBoxLayout()
+        course_row.setSpacing(8)
+        self.course_label_combo = QComboBox()
+        self.course_label_combo.addItems(list(COURSE_LABELS))
+        self.course_label_combo.setMaximumWidth(155)
+        self.course_name_edit = QLineEdit()
+        self.course_name_edit.setPlaceholderText("Название дисциплины (без кавычек «»)")
+        course_row.addWidget(self.course_label_combo)
+        course_row.addWidget(self.course_name_edit, 1)
+        work_form.addRow("Дисциплина / курс:", course_row)
+
+        root.addWidget(work_group)
+
+        # 2. Блок «Преподаватель и кафедра»
+        teacher_group = QGroupBox("Преподаватель и кафедра")
+        teacher_form = QFormLayout(teacher_group)
+        teacher_form.setSpacing(8)
+
+        self.department_edit = QLineEdit("41")
+        self.department_edit.setPlaceholderText("41")
+        self.department_edit.setMaximumWidth(120)
+        teacher_form.addRow("Номер кафедры:", self.department_edit)
+
+        teacher_preset_row = QHBoxLayout()
+        teacher_preset_row.setSpacing(6)
+        self.teacher_preset_combo = QComboBox()
+        self.teacher_preset_combo.currentIndexChanged.connect(self._on_teacher_preset_selected)
+        self.save_teacher_btn = QPushButton("Сохранить в пресеты")
+        self.save_teacher_btn.clicked.connect(self._save_teacher_preset)
+        teacher_preset_row.addWidget(self.teacher_preset_combo, 1)
+        teacher_preset_row.addWidget(self.save_teacher_btn)
+        teacher_form.addRow("Пресет преподавателя:", teacher_preset_row)
+
+        self.teacher_position_combo = QComboBox()
+        self.teacher_position_combo.setEditable(True)
+        self.teacher_position_combo.addItems(list(TEACHER_POSITIONS))
+        self.teacher_position_combo.setCurrentText("Старший преподаватель")
+        teacher_form.addRow("Должность:", self.teacher_position_combo)
+
+        self.teacher_name_edit = QLineEdit()
+        self.teacher_name_edit.setPlaceholderText("И. О. Фамилия")
+        teacher_form.addRow("ФИО преподавателя:", self.teacher_name_edit)
+
+        root.addWidget(teacher_group)
+
+        # 3. Блок «Студент и год»
+        student_group = QGroupBox("Студент и год")
+        student_form = QFormLayout(student_group)
+        student_form.setSpacing(8)
+
+        group_year_row = QHBoxLayout()
+        group_year_row.setSpacing(8)
+        self.student_group_edit = QLineEdit()
+        self.student_group_edit.setPlaceholderText("4517")
+        self.year_edit = QLineEdit()
+        self.year_edit.setPlaceholderText("2026")
+        self.year_edit.setMaximumWidth(100)
+        group_year_row.addWidget(self.student_group_edit, 1)
+        group_year_row.addWidget(QLabel("Год:"))
+        group_year_row.addWidget(self.year_edit)
+        student_form.addRow("Группа:", group_year_row)
+
+        student_row = QHBoxLayout()
+        student_row.setSpacing(6)
+        self.student_name_edit = QLineEdit()
+        self.student_name_edit.setPlaceholderText("И. О. Фамилия")
+        self.save_student_btn = QPushButton("Сохранить в пресеты")
+        self.save_student_btn.setToolTip(
+            "Сохранить ФИО, группу, кафедру и год как значения по умолчанию"
+        )
+        self.save_student_btn.clicked.connect(self._save_student_defaults)
+        student_row.addWidget(self.student_name_edit, 1)
+        student_row.addWidget(self.save_student_btn)
+        student_form.addRow("ФИО студента:", student_row)
+
+        root.addWidget(student_group)
+
+        # Подключение сигналов изменения
+        for edit in (
+            self.work_number_edit,
+            self.work_title_edit,
+            self.course_name_edit,
+            self.department_edit,
+            self.teacher_name_edit,
+            self.student_group_edit,
+            self.student_name_edit,
+            self.year_edit,
+        ):
+            edit.textChanged.connect(self._emit_changed)
+
+        for combo in (
+            self.work_type_combo,
+            self.course_label_combo,
+            self.teacher_position_combo,
+        ):
+            combo.currentTextChanged.connect(self._emit_changed)
+
+    def _emit_changed(self) -> None:
+        if not self._updating:
+            self.data_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Пресеты
+    # ------------------------------------------------------------------
+
+    def presets(self) -> PresetsStore:
+        return self._presets
+
+    def set_presets(self, presets: PresetsStore) -> None:
+        self._presets = presets
+        self._reload_preset_combos()
+
+    def apply_student_defaults(self) -> None:
+        self._updating = True
+        try:
+            s = self._presets.student
+            self.department_edit.setText(s.department)
+            self.student_group_edit.setText(s.student_group)
+            self.student_name_edit.setText(s.student_name)
+            self.year_edit.setText(s.year)
+        finally:
+            self._updating = False
+
+    def _reload_preset_combos(self) -> None:
+        self._updating = True
+        try:
+            self.teacher_preset_combo.clear()
+            self.teacher_preset_combo.addItem("— Выбрать преподавателя —", None)
+            for teacher in self._presets.teachers:
+                label = f"{teacher.name} ({teacher.position})"
+                self.teacher_preset_combo.addItem(label, teacher)
+
+            self.course_preset_combo.clear()
+            self.course_preset_combo.addItem("— Выбрать дисциплину —", None)
+            for course in self._presets.courses:
+                self.course_preset_combo.addItem(course.name, course)
+        finally:
+            self._updating = False
+
+    def _on_teacher_preset_selected(self, index: int) -> None:
+        if self._updating or index <= 0:
+            return
+        teacher = self.teacher_preset_combo.itemData(index)
+        if teacher is None:
+            return
+        self._updating = True
+        try:
+            self.teacher_name_edit.setText(teacher.name)
+            self.teacher_position_combo.setCurrentText(teacher.position)
+        finally:
+            self._updating = False
+        self.data_changed.emit()
+
+    def _on_course_preset_selected(self, index: int) -> None:
+        if self._updating or index <= 0:
+            return
+        course = self.course_preset_combo.itemData(index)
+        if course is None:
+            return
+        self._updating = True
+        try:
+            self.course_name_edit.setText(course.name)
+            idx = self.course_label_combo.findText(course.label)
+            if idx >= 0:
+                self.course_label_combo.setCurrentIndex(idx)
+        finally:
+            self._updating = False
+        self.data_changed.emit()
+
+    def _save_teacher_preset(self) -> None:
+        name = self.teacher_name_edit.text().strip()
+        position = self.teacher_position_combo.currentText().strip() or "Старший преподаватель"
+        if not name:
+            QMessageBox.warning(self, "Пресет преподавателя", "Введите ФИО преподавателя.")
+            return
+        self._presets.add_teacher(name, position)
+        save_presets(self._presets, self._presets_path)
+        self._reload_preset_combos()
+        self.presets_updated.emit(self._presets)
+
+    def _save_course_preset(self) -> None:
+        name = self.course_name_edit.text().strip()
+        label = self.course_label_combo.currentText().strip() or "по дисциплине:"
+        if not name:
+            QMessageBox.warning(self, "Пресет дисциплины", "Введите название дисциплины.")
+            return
+        self._presets.add_course(name, label)
+        save_presets(self._presets, self._presets_path)
+        self._reload_preset_combos()
+        self.presets_updated.emit(self._presets)
+
+    def _save_student_defaults(self) -> None:
+        self._presets.student.department = self.department_edit.text().strip() or "41"
+        self._presets.student.student_group = self.student_group_edit.text().strip()
+        self._presets.student.student_name = self.student_name_edit.text().strip()
+        self._presets.student.year = self.year_edit.text().strip() or "2026"
+        save_presets(self._presets, self._presets_path)
+        self.presets_updated.emit(self._presets)
+
+    # ------------------------------------------------------------------
+    # Подсказки из Markdown (## Титульный лист)
+    # ------------------------------------------------------------------
+
+    def set_title_hints(self, hints: dict[str, str] | None) -> None:
+        self._title_hints = dict(hints or {})
+        count = len(self._title_hints)
+        if count > 0:
+            self.hints_label.setText(
+                f"Из блока «## Титульный лист» найдено полей: {count}"
+            )
+            self.apply_hints_btn.setEnabled(True)
+        else:
+            self.hints_label.setText("Подсказки из текста: не найдены")
+            self.apply_hints_btn.setEnabled(False)
+
+    def apply_title_hints(self) -> int:
+        if not self._title_hints:
+            return 0
+        applied = 0
+        self._updating = True
+        try:
+            h = self._title_hints
+            if "department" in h:
+                self.department_edit.setText(h["department"])
+                applied += 1
+            if "teacher_position" in h:
+                self.teacher_position_combo.setCurrentText(h["teacher_position"])
+                applied += 1
+            if "teacher_name" in h:
+                self.teacher_name_edit.setText(h["teacher_name"])
+                applied += 1
+            if "work_type" in h:
+                idx = self.work_type_combo.findText(h["work_type"])
+                if idx >= 0:
+                    self.work_type_combo.setCurrentIndex(idx)
+                    applied += 1
+            if "work_number" in h:
+                self.work_number_edit.setText(h["work_number"])
+                applied += 1
+            if "work_title" in h:
+                self.work_title_edit.setText(h["work_title"])
+                applied += 1
+            if "course_label" in h:
+                idx = self.course_label_combo.findText(h["course_label"])
+                if idx >= 0:
+                    self.course_label_combo.setCurrentIndex(idx)
+                    applied += 1
+            if "course_name" in h:
+                self.course_name_edit.setText(h["course_name"])
+                applied += 1
+            if "student_group" in h:
+                self.student_group_edit.setText(h["student_group"])
+                applied += 1
+            if "student_name" in h:
+                self.student_name_edit.setText(h["student_name"])
+                applied += 1
+            if "year" in h:
+                self.year_edit.setText(h["year"])
+                applied += 1
+        finally:
+            self._updating = False
+        if applied:
+            self.data_changed.emit()
+        return applied
+
+    # ------------------------------------------------------------------
+    # Геттер / сеттер TitleData
+    # ------------------------------------------------------------------
+
+    def get_title_data(self) -> TitleData:
+        return TitleData(
+            department=self.department_edit.text().strip() or "41",
+            teacher_position=self.teacher_position_combo.currentText().strip(),
+            teacher_name=self.teacher_name_edit.text().strip(),
+            work_type=self.work_type_combo.currentText().strip() or "ЛАБОРАТОРНОЙ",
+            work_number=self.work_number_edit.text().strip() or "1",
+            work_title=self.work_title_edit.text().strip(),
+            course_label=self.course_label_combo.currentText().strip() or "по дисциплине:",
+            course_name=self.course_name_edit.text().strip(),
+            student_group=self.student_group_edit.text().strip(),
+            student_name=self.student_name_edit.text().strip(),
+            year=self.year_edit.text().strip() or "2026",
+        )
+
+    def set_title_data(self, data: TitleData) -> None:
+        self._updating = True
+        try:
+            self.department_edit.setText(data.department)
+            self.teacher_position_combo.setCurrentText(data.teacher_position)
+            self.teacher_name_edit.setText(data.teacher_name)
+            wt_idx = self.work_type_combo.findText(data.work_type)
+            if wt_idx >= 0:
+                self.work_type_combo.setCurrentIndex(wt_idx)
+            self.work_number_edit.setText(data.work_number)
+            self.work_title_edit.setText(data.work_title)
+            cl_idx = self.course_label_combo.findText(data.course_label)
+            if cl_idx >= 0:
+                self.course_label_combo.setCurrentIndex(cl_idx)
+            self.course_name_edit.setText(data.course_name)
+            self.student_group_edit.setText(data.student_group)
+            self.student_name_edit.setText(data.student_name)
+            self.year_edit.setText(data.year)
+        finally:
+            self._updating = False
+        self.data_changed.emit()

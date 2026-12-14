@@ -1,0 +1,646 @@
+"""Панель управления вложениями (скриншоты, внешние листинги, таблицы)."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.models import BlockType, DocBlock, ReportDocument
+from core.tables_import import (
+    Table,
+    TableImportError,
+    load_table_from_clipboard_text,
+    load_table_from_csv,
+    load_table_from_google_sheets,
+    load_table_from_xlsx,
+)
+from ui.theme import set_badge_style
+
+IMPORTED_TABLES_DIR = Path("data/imported_tables")
+
+_IMAGE_FILTER = "Изображения (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;Все файлы (*.*)"
+_CODE_FILTER = (
+    "Исходный код и данные (*.py *.cs *.cpp *.c *.h *.hpp *.js *.ts *.java "
+    "*.go *.rs *.sql *.json *.xml *.yaml *.yml *.csv *.txt *.html *.css *.sh *.ps1);;"
+    "Все файлы (*.*)"
+)
+_TABLE_FILTER = "Таблицы Excel и CSV (*.xlsx *.xlsm *.csv);;Все файлы (*.*)"
+
+
+def _save_table_csv(rows: Table, slot_id: str, suffix: str, target_dir: Path) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in slot_id)
+    out = target_dir / f"{safe_id}_{suffix}.csv"
+    with out.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh, delimiter=";")
+        writer.writerows(rows)
+    return out.resolve()
+
+
+class BaseSlotCard(QFrame):
+    """Базовая карточка слота вложения."""
+
+    changed = Signal()
+
+    def __init__(
+        self,
+        index: int,
+        block: DocBlock,
+        kind_label: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("SlotCard")
+        self.slot_id = block.slot_id
+        self.block = block
+        self._files: list[str] = []
+
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(12, 10, 12, 10)
+        self._root.setSpacing(8)
+
+        # Заголовок карточки
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        caption = f" – {block.caption}" if block.caption else ""
+        title_text = f"#{index}  {kind_label} {block.number}{caption}".strip()
+        self.title_label = QLabel(title_text)
+        self.title_label.setStyleSheet("font-weight: 600; font-size: 13px; background: transparent;")
+        self.title_label.setWordWrap(True)
+
+        self.status_badge = QLabel("Не заполнен")
+        set_badge_style(self.status_badge, "warning", "Не заполнен")
+
+        top.addWidget(self.title_label, 1)
+        top.addWidget(self.status_badge)
+        self._root.addLayout(top)
+
+        hint_text = str(block.meta.get("hint") or block.meta.get("file_hint") or "").strip()
+        if hint_text:
+            prefix = "Что должно быть на скриншоте:" if block.block_type == BlockType.FIGURE else "Подсказка:"
+            hint_lbl = QLabel(f"{prefix} {hint_text}")
+            hint_lbl.setObjectName("MutedLabel")
+            hint_lbl.setWordWrap(True)
+            self._root.addWidget(hint_lbl)
+
+        self._update_card_border(False)
+
+    def _update_card_border(self, filled: bool) -> None:
+        self.setProperty("filled", "true" if filled else "false")
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+
+    def files(self) -> list[str]:
+        return list(self._files)
+
+    def set_files(self, paths: Sequence[str], *, emit_signal: bool = False) -> None:
+        self._files = [str(p) for p in paths if str(p).strip()]
+        self._refresh_view()
+        if emit_signal:
+            self.changed.emit()
+
+    def _refresh_view(self) -> None:
+        raise NotImplementedError
+
+
+class FigureSlotCard(BaseSlotCard):
+    """Карточка слота рисунка с поддержкой нескольких частей, миниатюр и порядка."""
+
+    def __init__(self, index: int, block: DocBlock, parent: QWidget | None = None) -> None:
+        super().__init__(index, block, "Рисунок", parent)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.add_btn = QPushButton("Выбрать файл(ы)...")
+        self.add_btn.setProperty("variant", "primary")
+        self.add_btn.clicked.connect(self._on_pick_files)
+
+        self.up_btn = QPushButton("▲ Вверх")
+        self.up_btn.clicked.connect(lambda: self._move_selected(-1))
+        self.down_btn = QPushButton("▼ Вниз")
+        self.down_btn.clicked.connect(lambda: self._move_selected(1))
+        self.remove_btn = QPushButton("Удалить")
+        self.remove_btn.setProperty("variant", "danger")
+        self.remove_btn.clicked.connect(self._remove_selected)
+        self.clear_btn = QPushButton("Очистить")
+        self.clear_btn.clicked.connect(self._clear_all)
+
+        btn_row.addWidget(self.add_btn)
+        btn_row.addWidget(self.up_btn)
+        btn_row.addWidget(self.down_btn)
+        btn_row.addWidget(self.remove_btn)
+        btn_row.addWidget(self.clear_btn)
+        btn_row.addStretch(1)
+        self._root.addLayout(btn_row)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setIconSize(QSize(72, 48))
+        self.list_widget.setMaximumHeight(150)
+        self.list_widget.setAlternatingRowColors(True)
+        self.list_widget.currentRowChanged.connect(self._sync_buttons)
+        self._root.addWidget(self.list_widget)
+
+        self._refresh_view()
+
+    def _on_pick_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            f"Выберите изображение для {self.title_label.text()}",
+            "",
+            _IMAGE_FILTER,
+        )
+        if not paths:
+            return
+        self._files.extend(paths)
+        self._refresh_view()
+        self.changed.emit()
+
+    def _move_selected(self, delta: int) -> None:
+        row = self.list_widget.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= len(self._files):
+            return
+        self._files[row], self._files[target] = self._files[target], self._files[row]
+        self._refresh_view()
+        self.list_widget.setCurrentRow(target)
+        self.changed.emit()
+
+    def _remove_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._files):
+            self._files.pop(row)
+            self._refresh_view()
+            self.changed.emit()
+
+    def _clear_all(self) -> None:
+        if not self._files:
+            return
+        self._files.clear()
+        self._refresh_view()
+        self.changed.emit()
+
+    def _sync_buttons(self) -> None:
+        row = self.list_widget.currentRow()
+        count = len(self._files)
+        self.up_btn.setEnabled(row > 0)
+        self.down_btn.setEnabled(0 <= row < count - 1)
+        self.remove_btn.setEnabled(0 <= row < count)
+        self.clear_btn.setEnabled(count > 0)
+
+    def _refresh_view(self) -> None:
+        self.list_widget.clear()
+        many = len(self._files) > 1
+        missing = 0
+        for idx, file_str in enumerate(self._files, start=1):
+            path = Path(file_str)
+            exists = path.is_file()
+            if not exists:
+                missing += 1
+            part = f" (часть {idx})" if many else ""
+            suffix = "" if exists else "  [ФАЙЛ НЕ НАЙДЕН]"
+            item = QListWidgetItem(f"{path.name}{part}{suffix}")
+            item.setToolTip(str(path))
+            if exists:
+                pix = QPixmap(str(path))
+                if not pix.isNull():
+                    item.setIcon(
+                        QIcon(
+                            pix.scaled(
+                                72,
+                                48,
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        )
+                    )
+            self.list_widget.addItem(item)
+
+        self.list_widget.setVisible(bool(self._files))
+        if not self._files:
+            set_badge_style(self.status_badge, "warning", "Не заполнен")
+            self._update_card_border(False)
+        elif missing:
+            set_badge_style(self.status_badge, "error", f"Не найдено файлов: {missing}")
+            self._update_card_border(False)
+        else:
+            lbl = f"Файлов: {len(self._files)} (части 1..{len(self._files)})" if many else "Прикреплён"
+            set_badge_style(self.status_badge, "ok", lbl)
+            self._update_card_border(True)
+        self._sync_buttons()
+
+
+class ListingSlotCard(BaseSlotCard):
+    """Карточка слота внешнего файла кода/данных (1 файл)."""
+
+    def __init__(self, index: int, block: DocBlock, parent: QWidget | None = None) -> None:
+        super().__init__(index, block, "Листинг", parent)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.pick_btn = QPushButton("Выбрать файл исходника...")
+        self.pick_btn.setProperty("variant", "primary")
+        self.pick_btn.clicked.connect(self._on_pick_file)
+
+        self.clear_btn = QPushButton("Очистить")
+        self.clear_btn.clicked.connect(self._on_clear)
+
+        self.path_label = QLabel("Файл не выбран")
+        self.path_label.setObjectName("MutedLabel")
+        self.path_label.setWordWrap(True)
+
+        row.addWidget(self.pick_btn)
+        row.addWidget(self.clear_btn)
+        row.addWidget(self.path_label, 1)
+        self._root.addLayout(row)
+
+        self._refresh_view()
+
+    def _on_pick_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Выберите файл для {self.title_label.text()}",
+            "",
+            _CODE_FILTER,
+        )
+        if not path:
+            return
+        self._files = [path]
+        self._refresh_view()
+        self.changed.emit()
+
+    def _on_clear(self) -> None:
+        if not self._files:
+            return
+        self._files.clear()
+        self._refresh_view()
+        self.changed.emit()
+
+    def _refresh_view(self) -> None:
+        self.clear_btn.setEnabled(bool(self._files))
+        if not self._files:
+            self.path_label.setText("Файл не выбран")
+            set_badge_style(self.status_badge, "warning", "Не заполнен")
+            self._update_card_border(False)
+            return
+        path = Path(self._files[0])
+        self.path_label.setText(str(path))
+        if path.is_file():
+            set_badge_style(self.status_badge, "ok", path.name)
+            self._update_card_border(True)
+        else:
+            set_badge_style(self.status_badge, "error", "Файл не найден")
+            self._update_card_border(False)
+
+
+class TableSlotCard(BaseSlotCard):
+    """Карточка слота внешней таблицы (.xlsx/.csv, Google Sheets, буфер обмена)."""
+
+    def __init__(
+        self,
+        index: int,
+        block: DocBlock,
+        imported_dir: Path = IMPORTED_TABLES_DIR,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(index, block, "Таблица", parent)
+        self._imported_dir = imported_dir
+        self._preview_rows: Table = []
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.file_btn = QPushButton("Загрузить .xlsx / .csv")
+        self.file_btn.setProperty("variant", "primary")
+        self.file_btn.clicked.connect(self._on_load_file)
+
+        self.gsheets_btn = QPushButton("Импорт из Google Sheets (URL)")
+        self.gsheets_btn.clicked.connect(self._on_load_gsheets)
+
+        self.clipboard_btn = QPushButton("Вставить из буфера обмена")
+        self.clipboard_btn.clicked.connect(self._on_load_clipboard)
+
+        self.clear_btn = QPushButton("Очистить")
+        self.clear_btn.clicked.connect(self._on_clear)
+
+        btn_row.addWidget(self.file_btn)
+        btn_row.addWidget(self.gsheets_btn)
+        btn_row.addWidget(self.clipboard_btn)
+        btn_row.addWidget(self.clear_btn)
+        btn_row.addStretch(1)
+        self._root.addLayout(btn_row)
+
+        self.info_label = QLabel("Таблица не загружена")
+        self.info_label.setObjectName("MutedLabel")
+        self.info_label.setWordWrap(True)
+        self._root.addWidget(self.info_label)
+
+        self.preview_table = QTableWidget()
+        self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.preview_table.setMaximumHeight(165)
+        self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.verticalHeader().setVisible(False)
+        self.preview_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.preview_table.setVisible(False)
+        self._root.addWidget(self.preview_table)
+
+        self._refresh_view()
+
+    def _on_load_file(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Выберите таблицу для {self.title_label.text()}",
+            "",
+            _TABLE_FILTER,
+        )
+        if not path_str:
+            return
+        self.load_from_file(path_str)
+
+    def load_from_file(self, path_str: str | Path) -> bool:
+        path = Path(path_str)
+        try:
+            if path.suffix.lower() in (".xlsx", ".xlsm"):
+                rows = load_table_from_xlsx(path)
+            else:
+                rows = load_table_from_csv(path)
+        except TableImportError as exc:
+            self._show_error(str(exc))
+            return False
+        if not rows:
+            self._show_error("Файл не содержит строк таблицы.")
+            return False
+        self._files = [str(path)]
+        self._preview_rows = rows
+        self._refresh_view()
+        self.changed.emit()
+        return True
+
+    def _on_load_gsheets(self) -> None:
+        url, ok = QInputDialog.getText(
+            self,
+            "Импорт из Google Sheets",
+            "Вставьте публичную ссылку Google Таблиц (доступ «Все, у кого есть ссылка»):",
+        )
+        if not ok or not url.strip():
+            return
+        self.load_from_google_sheets(url.strip())
+
+    def load_from_google_sheets(self, url: str) -> bool:
+        try:
+            rows = load_table_from_google_sheets(url)
+        except TableImportError as exc:
+            self._show_error(str(exc))
+            return False
+        if not rows:
+            self._show_error("Google Таблица пуста.")
+            return False
+        csv_path = _save_table_csv(rows, self.slot_id, "gsheets", self._imported_dir)
+        self._files = [str(csv_path)]
+        self._preview_rows = rows
+        self._refresh_view()
+        self.changed.emit()
+        return True
+
+    def _on_load_clipboard(self) -> None:
+        clipboard = QApplication.clipboard()
+        text = clipboard.text() if clipboard is not None else ""
+        self.load_from_clipboard_text(text)
+
+    def load_from_clipboard_text(self, text: str) -> bool:
+        try:
+            rows = load_table_from_clipboard_text(text)
+        except TableImportError as exc:
+            self._show_error(str(exc))
+            return False
+        if not rows:
+            self._show_error("В буфере обмена нет табличных данных.")
+            return False
+        csv_path = _save_table_csv(rows, self.slot_id, "clipboard", self._imported_dir)
+        self._files = [str(csv_path)]
+        self._preview_rows = rows
+        self._refresh_view()
+        self.changed.emit()
+        return True
+
+    def _on_clear(self) -> None:
+        if not self._files and not self._preview_rows:
+            return
+        self._files.clear()
+        self._preview_rows.clear()
+        self._refresh_view()
+        self.changed.emit()
+
+    def _show_error(self, message: str) -> None:
+        set_badge_style(self.status_badge, "error", "Ошибка импорта")
+        self.info_label.setText(message)
+        QMessageBox.warning(self, "Ошибка импорта таблицы", message)
+
+    def _try_load_preview_from_file(self, path: Path) -> None:
+        try:
+            if path.suffix.lower() in (".xlsx", ".xlsm"):
+                self._preview_rows = load_table_from_xlsx(path)
+            else:
+                self._preview_rows = load_table_from_csv(path)
+        except TableImportError:
+            self._preview_rows = []
+
+    def _render_preview(self) -> None:
+        rows = self._preview_rows
+        if not rows:
+            self.preview_table.setVisible(False)
+            return
+        max_rows = min(len(rows), 6)
+        max_cols = min(max(len(r) for r in rows), 8)
+        self.preview_table.clear()
+        self.preview_table.setRowCount(max(0, max_rows - 1))
+        self.preview_table.setColumnCount(max_cols)
+        headers = [rows[0][c] if c < len(rows[0]) else "" for c in range(max_cols)]
+        self.preview_table.setHorizontalHeaderLabels(headers)
+        for r_idx in range(1, max_rows):
+            for c_idx in range(max_cols):
+                val = rows[r_idx][c_idx] if c_idx < len(rows[r_idx]) else ""
+                self.preview_table.setItem(r_idx - 1, c_idx, QTableWidgetItem(val))
+        self.preview_table.setVisible(True)
+
+    def _refresh_view(self) -> None:
+        self.clear_btn.setEnabled(bool(self._files))
+        if not self._files:
+            self._preview_rows = []
+            self.preview_table.setVisible(False)
+            self.info_label.setText("Таблица не загружена")
+            set_badge_style(self.status_badge, "warning", "Не заполнен")
+            self._update_card_border(False)
+            return
+
+        path = Path(self._files[0])
+        if not path.is_file():
+            self._preview_rows = []
+            self.preview_table.setVisible(False)
+            self.info_label.setText(f"Файл не найден: {path}")
+            set_badge_style(self.status_badge, "error", "Файл не найден")
+            self._update_card_border(False)
+            return
+
+        if not self._preview_rows:
+            self._try_load_preview_from_file(path)
+
+        total_rows = len(self._preview_rows)
+        total_cols = max((len(r) for r in self._preview_rows), default=0)
+        self.info_label.setText(f"{path.name}  ({total_rows} строк × {total_cols} столбцов)")
+        set_badge_style(self.status_badge, "ok", f"{total_rows}×{total_cols}")
+        self._update_card_border(True)
+        self._render_preview()
+
+
+class AssetsPanel(QWidget):
+    """Панель списка всех слотов вложений (скриншоты, листинги, таблицы)."""
+
+    assets_changed = Signal()
+
+    def __init__(
+        self,
+        imported_dir: Path = IMPORTED_TABLES_DIR,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._imported_dir = imported_dir
+        self._cards: dict[str, BaseSlotCard] = {}
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        header = QHBoxLayout()
+        self.summary_label = QLabel("Слоты вложений появятся после разбора текста отчёта.")
+        self.summary_label.setObjectName("SectionHint")
+        self.counter_badge = QLabel("Слотов: 0")
+        set_badge_style(self.counter_badge, "neutral")
+        header.addWidget(self.summary_label, 1)
+        header.addWidget(self.counter_badge)
+        root.addLayout(header)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.container = QWidget()
+        self.cards_layout = QVBoxLayout(self.container)
+        self.cards_layout.setContentsMargins(0, 0, 4, 0)
+        self.cards_layout.setSpacing(10)
+        self.cards_layout.addStretch(1)
+        self.scroll_area.setWidget(self.container)
+        root.addWidget(self.scroll_area, 1)
+
+    def _clear_cards(self) -> None:
+        self._cards.clear()
+        while self.cards_layout.count() > 0:
+            item = self.cards_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def set_document(
+        self,
+        doc: ReportDocument,
+        assets: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        existing = dict(assets) if assets is not None else self.get_assets()
+        self._clear_cards()
+
+        slot_blocks = [
+            b
+            for b in doc.blocks
+            if b.block_type
+            in (BlockType.FIGURE, BlockType.EXTERNAL_LISTING, BlockType.EXTERNAL_TABLE)
+        ]
+
+        if not slot_blocks:
+            empty = QLabel(
+                "В разобранном тексте нет меток [ВСТАВИТЬ СКРИНШОТ / ТЕКСТ ФАЙЛА / ТАБЛИЦУ].\n"
+                "Отчёт можно сразу проверять и собирать."
+            )
+            empty.setObjectName("MutedLabel")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.cards_layout.addWidget(empty)
+            self.cards_layout.addStretch(1)
+            self._update_summary()
+            return
+
+        for idx, block in enumerate(slot_blocks, start=1):
+            if block.block_type == BlockType.FIGURE:
+                card: BaseSlotCard = FigureSlotCard(idx, block, self.container)
+            elif block.block_type == BlockType.EXTERNAL_LISTING:
+                card = ListingSlotCard(idx, block, self.container)
+            else:
+                card = TableSlotCard(idx, block, self._imported_dir, self.container)
+
+            if block.slot_id in existing:
+                card.set_files(existing[block.slot_id], emit_signal=False)
+            card.changed.connect(self._on_card_changed)
+            self._cards[block.slot_id] = card
+            self.cards_layout.addWidget(card)
+
+        self.cards_layout.addStretch(1)
+        self._update_summary()
+
+    def _on_card_changed(self) -> None:
+        self._update_summary()
+        self.assets_changed.emit()
+
+    def _update_summary(self) -> None:
+        total = len(self._cards)
+        filled = sum(
+            1
+            for card in self._cards.values()
+            if card.files() and all(Path(p).is_file() for p in card.files())
+        )
+        if total == 0:
+            self.summary_label.setText("В тексте не найдено слотов вложений.")
+            set_badge_style(self.counter_badge, "ok", "Слотов: 0")
+        elif filled == total:
+            self.summary_label.setText("Все слоты вложений заполнены и готовы к сборке.")
+            set_badge_style(self.counter_badge, "ok", f"Заполнено: {filled} / {total}")
+        else:
+            self.summary_label.setText(
+                "Прикрепите файлы ко всем слотам перед сборкой итогового .docx."
+            )
+            set_badge_style(self.counter_badge, "warning", f"Заполнено: {filled} / {total}")
+
+    def get_assets(self) -> dict[str, list[str]]:
+        return {slot_id: card.files() for slot_id, card in self._cards.items() if card.files()}
+
+    def set_assets(self, assets: Mapping[str, Sequence[str]]) -> None:
+        for slot_id, card in self._cards.items():
+            card.set_files(assets.get(slot_id, []), emit_signal=False)
+        self._update_summary()
+
+    def slot_count(self) -> int:
+        return len(self._cards)
+
+    def slot_cards(self) -> dict[str, BaseSlotCard]:
+        return dict(self._cards)

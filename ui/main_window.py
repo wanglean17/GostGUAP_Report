@@ -1,0 +1,815 @@
+"""Главное окно приложения GostGUAP Report."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.docx_builder import ReportBuildError, build_report
+from core.models import (
+    BlockType,
+    ProjectDraft,
+    ReportDocument,
+    ReportOptions,
+    TitleData,
+)
+from core.parser import ParseResult, parse_markdown
+from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets
+from core.project_io import PROJECT_EXTENSION, load_project, save_project
+from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
+from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
+from ui.prompt_tab import PromptTab
+from ui.theme import set_badge_style
+from ui.title_dialog import TitleStandaloneWindow
+from ui.title_widget import TitleFormWidget
+
+
+class BuildReportWorker(QThread):
+    """Фоновая сборка .docx, чтобы интерфейс оставался отзывчивым."""
+
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        report: ReportDocument,
+        output_path: Path,
+        assets: Mapping[str, Sequence[str]],
+        base_dir: Path | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._report = report
+        self._output_path = output_path
+        self._assets = {k: list(v) for k, v in assets.items()}
+        self._base_dir = base_dir
+
+    def run(self) -> None:
+        try:
+            out = build_report(
+                self._report,
+                self._output_path,
+                assets=self._assets,
+                base_dir=self._base_dir,
+            )
+            self.finished_ok.emit(str(out))
+        except (ReportBuildError, OSError, ValueError) as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"Непредвиденная ошибка сборки: {exc}")
+
+
+class MainWindow(QMainWindow):
+    """Главное окно GostGUAP Report (5 вкладок + верхняя панель)."""
+
+    def __init__(
+        self,
+        presets_path: Path | str = DEFAULT_PRESETS_PATH,
+        imported_tables_dir: Path | str = IMPORTED_TABLES_DIR,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("GostGUAP Report — Генератор отчётов ГУАП")
+        self.resize(1180, 780)
+        self.setMinimumSize(940, 620)
+
+        self._presets_path = Path(presets_path)
+        self._presets: PresetsStore = load_presets(self._presets_path)
+        self._imported_tables_dir = Path(imported_tables_dir)
+
+        self._project_path: Path | None = None
+        self._parse_result: ParseResult | None = None
+        self._last_issues: list[ValidationIssue] = []
+        self._last_docx_path: Path | None = None
+        self._build_worker: BuildReportWorker | None = None
+        self._title_window: TitleStandaloneWindow | None = None
+
+        self._build_ui()
+        self._refresh_validation()
+
+    # ------------------------------------------------------------------
+    # Построение интерфейса
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        root.addWidget(self._build_top_bar())
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(12, 10, 12, 10)
+        content_layout.setSpacing(8)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_title_tab(), "1. Титульный лист и настройки")
+        self.tabs.addTab(self._build_markdown_tab(), "2. Текст отчёта")
+        self.tabs.addTab(self._build_assets_tab(), "3. Вложения (Скриншоты / Код / Таблицы)")
+        self.tabs.addTab(self._build_export_tab(), "4. Проверка и сборка DOCX")
+        self.tabs.addTab(self._build_prompt_tab(), "5. Промт для ИИ")
+        content_layout.addWidget(self.tabs, 1)
+
+        root.addWidget(content, 1)
+        self.statusBar().showMessage("Готово к работе")
+
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("TopBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(8)
+
+        title = QLabel("GostGUAP Report")
+        title.setObjectName("AppTitle")
+        layout.addWidget(title)
+
+        layout.addSpacing(12)
+
+        self.new_project_btn = QPushButton("Новый проект")
+        self.new_project_btn.clicked.connect(self.new_project)
+
+        self.open_project_btn = QPushButton("Открыть .gostrep")
+        self.open_project_btn.clicked.connect(self._on_open_project)
+
+        self.save_project_btn = QPushButton("Сохранить .gostrep")
+        self.save_project_btn.clicked.connect(self._on_save_project)
+
+        self.standalone_title_btn = QPushButton("Отдельный титульный лист")
+        self.standalone_title_btn.clicked.connect(self.open_standalone_title_window)
+
+        layout.addWidget(self.new_project_btn)
+        layout.addWidget(self.open_project_btn)
+        layout.addWidget(self.save_project_btn)
+        layout.addWidget(self.standalone_title_btn)
+        layout.addStretch(1)
+
+        self.validation_badge = QLabel("Текст не разобран")
+        set_badge_style(self.validation_badge, "neutral")
+        layout.addWidget(self.validation_badge)
+
+        return bar
+
+    def _build_title_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        self.title_form = TitleFormWidget(
+            presets=self._presets,
+            presets_path=self._presets_path,
+            parent=page,
+        )
+        self.title_form.presets_updated.connect(self._on_presets_updated)
+        self.title_form.data_changed.connect(self._on_title_or_options_changed)
+        layout.addWidget(self.title_form)
+
+        opts_group = QGroupBox("Настройки сборки отчёта")
+        opts_layout = QVBoxLayout(opts_group)
+        opts_layout.setSpacing(8)
+
+        self.include_toc_check = QCheckBox("Собрать Содержание (автооглавление Word на 2-й странице)")
+        self.include_references_check = QCheckBox("Включить «Список использованных источников»")
+        self.syntax_highlight_check = QCheckBox("Подсветка синтаксиса в листингах кода")
+        self.syntax_highlight_check.setChecked(True)
+
+        self.include_toc_check.toggled.connect(self._on_title_or_options_changed)
+        self.include_references_check.toggled.connect(self._on_title_or_options_changed)
+        self.syntax_highlight_check.toggled.connect(self._on_title_or_options_changed)
+
+        opts_layout.addWidget(self.include_toc_check)
+        opts_layout.addWidget(self.include_references_check)
+        opts_layout.addWidget(self.syntax_highlight_check)
+        layout.addWidget(opts_group)
+        layout.addStretch(1)
+
+        scroll.setWidget(page)
+        return scroll
+
+    def _build_markdown_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        self.load_md_btn = QPushButton("Загрузить .md / .txt")
+        self.load_md_btn.clicked.connect(self._on_load_markdown_file)
+
+        self.clear_md_btn = QPushButton("Очистить")
+        self.clear_md_btn.clicked.connect(self._on_clear_markdown)
+
+        self.parse_btn = QPushButton("Разобрать текст")
+        self.parse_btn.setProperty("variant", "primary")
+        self.parse_btn.clicked.connect(self.parse_current_markdown)
+
+        self.parse_status_badge = QLabel("Не разобран")
+        set_badge_style(self.parse_status_badge, "neutral")
+
+        toolbar.addWidget(self.load_md_btn)
+        toolbar.addWidget(self.clear_md_btn)
+        toolbar.addWidget(self.parse_btn)
+        toolbar.addStretch(1)
+        toolbar.addWidget(self.parse_status_badge)
+        layout.addLayout(toolbar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        layout.addWidget(splitter, 1)
+
+        # Редактор Markdown
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(6)
+        md_lbl = QLabel("Исходный текст отчёта (Markdown от ИИ или вручную)")
+        md_lbl.setObjectName("SectionHint")
+        self.markdown_edit = QPlainTextEdit()
+        mono = QFont("Consolas", 10)
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        self.markdown_edit.setFont(mono)
+        self.markdown_edit.setPlaceholderText(
+            "Вставьте сюда Markdown-текст отчёта (например, сгенерированный по промту с вкладки 5)\n"
+            "и нажмите «Разобрать текст»."
+        )
+        left_layout.addWidget(md_lbl)
+        left_layout.addWidget(self.markdown_edit, 1)
+        splitter.addWidget(left)
+
+        # Дерево структуры и warnings парсера
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(6, 0, 0, 0)
+        right_layout.setSpacing(6)
+        tree_lbl = QLabel("Распознанная структура документа (слоты подсвечены)")
+        tree_lbl.setObjectName("SectionHint")
+        self.structure_tree = QTreeWidget()
+        self.structure_tree.setHeaderLabels(["Элемент", "Детали"])
+        self.structure_tree.setColumnWidth(0, 260)
+        self.structure_tree.setAlternatingRowColors(True)
+        right_layout.addWidget(tree_lbl)
+        right_layout.addWidget(self.structure_tree, 3)
+
+        warn_lbl = QLabel("Предупреждения парсера")
+        warn_lbl.setObjectName("SectionHint")
+        self.parser_warnings_list = QListWidget()
+        self.parser_warnings_list.setMaximumHeight(110)
+        right_layout.addWidget(warn_lbl)
+        right_layout.addWidget(self.parser_warnings_list, 1)
+
+        splitter.addWidget(right)
+        splitter.setSizes([640, 460])
+
+        return page
+
+    def _build_assets_tab(self) -> QWidget:
+        self.assets_panel = AssetsPanel(
+            imported_dir=self._imported_tables_dir,
+            parent=self,
+        )
+        self.assets_panel.assets_changed.connect(self._refresh_validation)
+        return self.assets_panel
+
+    def _build_export_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.revalidate_btn = QPushButton("Обновить проверку")
+        self.revalidate_btn.clicked.connect(self._refresh_validation)
+        self.export_summary_badge = QLabel("Текст не разобран")
+        set_badge_style(self.export_summary_badge, "neutral")
+        top.addWidget(QLabel("Результаты pre-flight проверки (validate_report):"))
+        top.addStretch(1)
+        top.addWidget(self.export_summary_badge)
+        top.addWidget(self.revalidate_btn)
+        layout.addLayout(top)
+
+        self.issues_list = QListWidget()
+        self.issues_list.setAlternatingRowColors(True)
+        layout.addWidget(self.issues_list, 1)
+
+        self.build_progress = QProgressBar()
+        self.build_progress.setRange(0, 0)
+        self.build_progress.setVisible(False)
+        layout.addWidget(self.build_progress)
+
+        self.build_result_label = QLabel("")
+        self.build_result_label.setWordWrap(True)
+        self.build_result_label.setVisible(False)
+        layout.addWidget(self.build_result_label)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.build_docx_btn = QPushButton("Сформировать отчёт .docx")
+        self.build_docx_btn.setProperty("variant", "primary")
+        self.build_docx_btn.clicked.connect(self._on_build_docx)
+
+        self.open_docx_btn = QPushButton("Открыть готовый файл")
+        self.open_docx_btn.setEnabled(False)
+        self.open_docx_btn.clicked.connect(self._open_last_docx)
+
+        self.open_folder_btn = QPushButton("Открыть папку")
+        self.open_folder_btn.setEnabled(False)
+        self.open_folder_btn.clicked.connect(self._open_last_folder)
+
+        actions.addWidget(self.build_docx_btn)
+        actions.addWidget(self.open_docx_btn)
+        actions.addWidget(self.open_folder_btn)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+        return page
+
+    def _build_prompt_tab(self) -> QWidget:
+        self.prompt_tab = PromptTab(parent=self)
+        self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
+        return self.prompt_tab
+
+    # ------------------------------------------------------------------
+    # Состояние настроек и документов
+    # ------------------------------------------------------------------
+
+    def get_report_options(self) -> ReportOptions:
+        return ReportOptions(
+            include_toc=self.include_toc_check.isChecked(),
+            include_references=self.include_references_check.isChecked(),
+            include_title_page=True,
+            syntax_highlight=self.syntax_highlight_check.isChecked(),
+        )
+
+    def set_report_options(self, options: ReportOptions) -> None:
+        self.include_toc_check.setChecked(options.include_toc)
+        self.include_references_check.setChecked(options.include_references)
+        self.syntax_highlight_check.setChecked(options.syntax_highlight)
+
+    def current_document(self) -> ReportDocument | None:
+        if self._parse_result is None:
+            return None
+        doc = self._parse_result.document
+        doc.title = self.title_form.get_title_data()
+        doc.options = self.get_report_options()
+        return doc
+
+    def _on_presets_updated(self, presets: PresetsStore) -> None:
+        self._presets = presets
+        self.title_form.set_presets(presets)
+        self.statusBar().showMessage("Пресеты сохранены", 3000)
+
+    def _on_title_or_options_changed(self) -> None:
+        self._refresh_validation()
+
+    def _sync_prompt_from_title(self) -> None:
+        self.prompt_tab.sync_from_title(
+            self.title_form.get_title_data(),
+            self.include_references_check.isChecked(),
+        )
+        self.statusBar().showMessage("Параметры промта обновлены из титульного листа", 3000)
+
+    # ------------------------------------------------------------------
+    # Парсинг Markdown и дерево структуры
+    # ------------------------------------------------------------------
+
+    def parse_current_markdown(self) -> ParseResult:
+        text = self.markdown_edit.toPlainText()
+        work_num = self.title_form.get_title_data().work_number or "1"
+        existing_assets = self.assets_panel.get_assets()
+
+        result = parse_markdown(text, work_num=work_num)
+        result.document.title = self.title_form.get_title_data()
+        result.document.options = self.get_report_options()
+        self._parse_result = result
+
+        self.title_form.set_title_hints(result.title_hints)
+        self._populate_structure_tree(result)
+        self.assets_panel.set_document(result.document, existing_assets)
+
+        blocks_count = len(result.document.blocks)
+        slots_count = len(result.document.slots)
+        set_badge_style(
+            self.parse_status_badge,
+            "ok" if blocks_count else "warning",
+            f"Блоков: {blocks_count} | Слотов: {slots_count}",
+        )
+        self._refresh_validation()
+        self.statusBar().showMessage(
+            f"Текст разобран: блоков {blocks_count}, слотов вложений {slots_count}",
+            4000,
+        )
+        return result
+
+    def _populate_structure_tree(self, result: ParseResult) -> None:
+        self.structure_tree.clear()
+        self.parser_warnings_list.clear()
+
+        current_section: QTreeWidgetItem | None = None
+        current_subsection: QTreeWidgetItem | None = None
+
+        slot_color = QColor("#FACC6B")
+        heading_color = QColor("#8FB4FF")
+
+        for block in result.document.blocks:
+            bt = block.block_type
+            if bt == BlockType.SECTION:
+                item = QTreeWidgetItem([f"Раздел {block.number}".strip(), block.text])
+                item.setForeground(0, heading_color)
+                self.structure_tree.addTopLevelItem(item)
+                current_section = item
+                current_subsection = None
+            elif bt == BlockType.PAGE_BREAK_SECTION:
+                item = QTreeWidgetItem(["Спецраздел (новая стр.)", block.text])
+                item.setForeground(0, heading_color)
+                self.structure_tree.addTopLevelItem(item)
+                current_section = item
+                current_subsection = None
+            elif bt == BlockType.SUBSECTION:
+                item = QTreeWidgetItem([f"Подраздел {block.number}".strip(), block.text])
+                item.setForeground(0, heading_color)
+                parent_item = current_section or self.structure_tree.invisibleRootItem()
+                parent_item.addChild(item)
+                current_subsection = item
+            else:
+                parent_item = (
+                    current_subsection
+                    or current_section
+                    or self.structure_tree.invisibleRootItem()
+                )
+                label, detail, is_slot = self._describe_block(block)
+                item = QTreeWidgetItem([label, detail])
+                if is_slot:
+                    item.setForeground(0, slot_color)
+                    item.setForeground(1, slot_color)
+                parent_item.addChild(item)
+
+        self.structure_tree.expandAll()
+
+        if result.warnings:
+            for warn in result.warnings:
+                self.parser_warnings_list.addItem(QListWidgetItem(f"⚠ {warn}"))
+        else:
+            self.parser_warnings_list.addItem(QListWidgetItem("Предупреждений парсера нет."))
+
+    @staticmethod
+    def _describe_block(block: DocBlock) -> tuple[str, str, bool]:
+        bt = block.block_type
+        if bt == BlockType.FIGURE:
+            cap = f"Рисунок {block.number}" + (f" – {block.caption}" if block.caption else "")
+            return f"[СЛОТ] {cap}", block.meta.get("hint", "")[:80], True
+        if bt == BlockType.EXTERNAL_LISTING:
+            cap = f"Листинг {block.number}" + (f" – {block.caption}" if block.caption else "")
+            return f"[СЛОТ] {cap}", block.meta.get("file_hint", "")[:80], True
+        if bt == BlockType.EXTERNAL_TABLE:
+            cap = f"Таблица {block.number}" + (f" – {block.caption}" if block.caption else "")
+            return f"[СЛОТ] {cap}", block.meta.get("file_hint", "")[:80], True
+        if bt == BlockType.TABLE:
+            return f"Таблица {block.number}", block.caption or f"{len(block.rows)} строк", False
+        if bt == BlockType.LISTING:
+            return f"Листинг {block.number} ({block.language or 'text'})", block.caption, False
+        if bt == BlockType.FORMULA_BLOCK:
+            num = f"({block.number})" if block.number else ""
+            return f"Формула {num}".strip(), block.text[:70], False
+        if bt == BlockType.LIST_ITEM:
+            prefix = f"{block.list_index})" if block.ordered else "•"
+            return f"Список (ур. {block.level}) {prefix}", block.text[:70], False
+        return "Абзац", block.text[:70], False
+
+    def _on_load_markdown_file(self) -> None:
+        path_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "Загрузить текст отчёта",
+            "",
+            "Markdown и текст (*.md *.txt);;Все файлы (*.*)",
+        )
+        if not path_str:
+            return
+        try:
+            text = Path(path_str).read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            text = Path(path_str).read_text(encoding="cp1251", errors="replace")
+        except OSError as exc:
+            QMessageBox.critical(self, "Ошибка чтения", str(exc))
+            return
+        self.markdown_edit.setPlainText(text)
+        self.parse_current_markdown()
+
+    def _on_clear_markdown(self) -> None:
+        self.markdown_edit.clear()
+        self._parse_result = None
+        self.structure_tree.clear()
+        self.parser_warnings_list.clear()
+        self.title_form.set_title_hints({})
+        self.assets_panel.set_document(ReportDocument(), {})
+        set_badge_style(self.parse_status_badge, "neutral", "Не разобран")
+        self._refresh_validation()
+
+    # ------------------------------------------------------------------
+    # Валидация и сборка DOCX
+    # ------------------------------------------------------------------
+
+    def _refresh_validation(self) -> list[ValidationIssue]:
+        self.issues_list.clear()
+        doc = self.current_document()
+        if doc is None:
+            self._last_issues = []
+            set_badge_style(self.validation_badge, "neutral", "Текст не разобран")
+            set_badge_style(self.export_summary_badge, "neutral", "Текст не разобран")
+            self.issues_list.addItem(
+                QListWidgetItem("Перейдите на вкладку «Текст отчёта» и нажмите «Разобрать текст».")
+            )
+            return []
+
+        assets = self.assets_panel.get_assets()
+        issues = validate_report(doc, assets=assets, options=doc.options)
+        self._last_issues = issues
+
+        errors_count = sum(1 for i in issues if i.level == IssueLevel.ERROR)
+        warnings_count = sum(1 for i in issues if i.level == IssueLevel.WARNING)
+
+        if errors_count > 0:
+            msg = f"Ошибок: {errors_count}" + (f" | Предупр.: {warnings_count}" if warnings_count else "")
+            set_badge_style(self.validation_badge, "error", msg)
+            set_badge_style(self.export_summary_badge, "error", msg)
+        elif warnings_count > 0:
+            msg = f"Готово (предупр.: {warnings_count})"
+            set_badge_style(self.validation_badge, "warning", msg)
+            set_badge_style(self.export_summary_badge, "warning", msg)
+        else:
+            set_badge_style(self.validation_badge, "ok", "OK — ошибок нет")
+            set_badge_style(self.export_summary_badge, "ok", "OK — ошибок нет")
+
+        if not issues:
+            ok_item = QListWidgetItem("✓ Проверка пройдена без ошибок и предупреждений.")
+            ok_item.setForeground(QColor("#77EBA9"))
+            self.issues_list.addItem(ok_item)
+        else:
+            for issue in issues:
+                item = QListWidgetItem(str(issue))
+                if issue.level == IssueLevel.ERROR:
+                    item.setForeground(QColor("#FCA7B4"))
+                else:
+                    item.setForeground(QColor("#FAD177"))
+                self.issues_list.addItem(item)
+
+        return issues
+
+    def _suggested_docx_name(self) -> str:
+        t = self.title_form.get_title_data()
+        kind = "ЛР" if t.work_type.upper().startswith("ЛАБ") else "ПР"
+        num = t.work_number.strip() or "1"
+        grp = t.student_group.strip() or "ГУАП"
+        return f"Отчет_{kind}{num}_{grp}.docx"
+
+    def _on_build_docx(self) -> None:
+        if self._parse_result is None:
+            if self.markdown_edit.toPlainText().strip():
+                self.parse_current_markdown()
+            else:
+                QMessageBox.warning(
+                    self,
+                    "Нет текста отчёта",
+                    "Сначала вставьте текст отчёта на вкладке «Текст отчёта» и нажмите «Разобрать текст».",
+                )
+                return
+
+        doc = self.current_document()
+        if doc is None or not doc.blocks:
+            QMessageBox.warning(
+                self,
+                "Пустой отчёт",
+                "В разобранном тексте нет ни одного блока документа.",
+            )
+            return
+
+        issues = self._refresh_validation()
+        if has_errors(issues):
+            err_lines = [f"• {i.message}" for i in issues if i.level == IssueLevel.ERROR]
+            QMessageBox.warning(
+                self,
+                "Сборка заблокирована",
+                "Устраните ошибки перед сборкой .docx:\n\n" + "\n".join(err_lines[:10]),
+            )
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить отчёт DOCX",
+            self._suggested_docx_name(),
+            "Документ Word (*.docx)",
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".docx"):
+            file_path += ".docx"
+
+        self._start_build_worker(doc, Path(file_path), self.assets_panel.get_assets())
+
+    def _start_build_worker(
+        self,
+        doc: ReportDocument,
+        output_path: Path,
+        assets: Mapping[str, Sequence[str]],
+    ) -> None:
+        self.build_docx_btn.setEnabled(False)
+        self.build_progress.setVisible(True)
+        self.build_result_label.setVisible(False)
+        self.statusBar().showMessage("Сборка документа .docx...")
+
+        base_dir = self._project_path.parent if self._project_path else None
+        worker = BuildReportWorker(doc, output_path, assets, base_dir=base_dir, parent=self)
+        worker.finished_ok.connect(self._on_build_finished)
+        worker.failed.connect(self._on_build_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._build_worker = worker
+        worker.start()
+
+    def _on_build_finished(self, path_str: str) -> None:
+        self._build_worker = None
+        self.build_docx_btn.setEnabled(True)
+        self.build_progress.setVisible(False)
+        self._last_docx_path = Path(path_str)
+        self.open_docx_btn.setEnabled(True)
+        self.open_folder_btn.setEnabled(True)
+
+        msg = f"Отчёт успешно сформирован: {self._last_docx_path}"
+        if self.include_toc_check.isChecked():
+            msg += (
+                "\nПодсказка: включено автооглавление — при открытии файла в Microsoft Word "
+                "нажмите «Да» в диалоге обновления полей (или F9 на блоке Содержания)."
+            )
+        self.build_result_label.setText(msg)
+        set_badge_style(self.build_result_label, "ok", msg)
+        self.build_result_label.setVisible(True)
+        self.statusBar().showMessage(f"Сохранено: {self._last_docx_path.name}", 5000)
+
+    def _on_build_failed(self, error_text: str) -> None:
+        self._build_worker = None
+        self.build_docx_btn.setEnabled(True)
+        self.build_progress.setVisible(False)
+        set_badge_style(self.build_result_label, "error", f"Ошибка сборки: {error_text}")
+        self.build_result_label.setVisible(True)
+        self.statusBar().showMessage("Ошибка сборки DOCX", 5000)
+        QMessageBox.critical(self, "Ошибка сборки DOCX", error_text)
+
+    def _open_last_docx(self) -> None:
+        if self._last_docx_path and self._last_docx_path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_docx_path)))
+
+    def _open_last_folder(self) -> None:
+        if self._last_docx_path and self._last_docx_path.parent.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_docx_path.parent)))
+
+    # ------------------------------------------------------------------
+    # Проекты .gostrep и отдельное окно титульника
+    # ------------------------------------------------------------------
+
+    def to_project_draft(self) -> ProjectDraft:
+        return ProjectDraft(
+            title=self.title_form.get_title_data(),
+            options=self.get_report_options(),
+            markdown=self.markdown_edit.toPlainText(),
+            assets=self.assets_panel.get_assets(),
+        )
+
+    def load_project_draft(
+        self,
+        draft: ProjectDraft,
+        project_path: Path | None = None,
+    ) -> None:
+        self._project_path = project_path
+        self.title_form.set_title_data(draft.title)
+        self.set_report_options(draft.options)
+        self.markdown_edit.setPlainText(draft.markdown)
+
+        if draft.markdown.strip():
+            result = parse_markdown(draft.markdown, work_num=draft.title.work_number or "1")
+            result.document.title = draft.title
+            result.document.options = draft.options
+            self._parse_result = result
+            self.title_form.set_title_hints(result.title_hints)
+            self._populate_structure_tree(result)
+            self.assets_panel.set_document(result.document, draft.assets)
+            set_badge_style(
+                self.parse_status_badge,
+                "ok" if result.document.blocks else "warning",
+                f"Блоков: {len(result.document.blocks)} | Слотов: {len(result.document.slots)}",
+            )
+        else:
+            self._parse_result = None
+            self.structure_tree.clear()
+            self.parser_warnings_list.clear()
+            self.title_form.set_title_hints({})
+            self.assets_panel.set_document(ReportDocument(), {})
+            set_badge_style(self.parse_status_badge, "neutral", "Не разобран")
+
+        self._refresh_validation()
+        self._update_window_title()
+
+    def _update_window_title(self) -> None:
+        base = "GostGUAP Report — Генератор отчётов ГУАП"
+        if self._project_path:
+            self.setWindowTitle(f"{self._project_path.name} — {base}")
+        else:
+            self.setWindowTitle(base)
+
+    def new_project(self) -> None:
+        default_title = TitleData(
+            department=self._presets.student.department,
+            student_group=self._presets.student.student_group,
+            student_name=self._presets.student.student_name,
+            year=self._presets.student.year,
+        )
+        self.load_project_draft(
+            ProjectDraft(title=default_title, options=ReportOptions()),
+            project_path=None,
+        )
+        self.build_result_label.setVisible(False)
+        self.statusBar().showMessage("Создан новый проект", 3000)
+
+    def save_project_to(self, path: Path | str) -> Path:
+        saved = save_project(self.to_project_draft(), path)
+        self._project_path = saved
+        self._update_window_title()
+        self.statusBar().showMessage(f"Проект сохранён: {saved.name}", 4000)
+        return saved
+
+    def open_project_from(self, path: Path | str) -> ProjectDraft:
+        p = Path(path)
+        draft = load_project(p)
+        self.load_project_draft(draft, project_path=p)
+        self.statusBar().showMessage(f"Проект загружен: {p.name}", 4000)
+        return draft
+
+    def _on_save_project(self) -> None:
+        default_name = str(self._project_path) if self._project_path else f"report{PROJECT_EXTENSION}"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить проект GostGUAP",
+            default_name,
+            f"Проект GostGUAP (*{PROJECT_EXTENSION})",
+        )
+        if not file_path:
+            return
+        try:
+            self.save_project_to(file_path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Ошибка сохранения проекта", str(exc))
+
+    def _on_open_project(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Открыть проект GostGUAP",
+            "",
+            f"Проект GostGUAP (*{PROJECT_EXTENSION});;Все файлы (*.*)",
+        )
+        if not file_path:
+            return
+        try:
+            self.open_project_from(file_path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Ошибка открытия проекта", str(exc))
+
+    def open_standalone_title_window(self) -> TitleStandaloneWindow:
+        win = TitleStandaloneWindow(
+            initial_title=self.title_form.get_title_data(),
+            presets=self._presets,
+            presets_path=self._presets_path,
+            parent=self,
+        )
+        win.presets_updated.connect(self._on_presets_updated)
+        win.show()
+        self._title_window = win
+        return win
