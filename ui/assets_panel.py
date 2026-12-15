@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import BlockType, DocBlock, ReportDocument
+from core.paths import get_data_path
 from core.tables_import import (
     Table,
     TableImportError,
@@ -38,7 +39,7 @@ from core.tables_import import (
 )
 from ui.theme import set_badge_style
 
-IMPORTED_TABLES_DIR = Path("data/imported_tables")
+IMPORTED_TABLES_DIR = get_data_path("imported_tables")
 
 _IMAGE_FILTER = "Изображения (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;Все файлы (*.*)"
 _CODE_FILTER = (

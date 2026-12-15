@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from ui.assets_panel import FigureSlotCard, ListingSlotCard, TableSlotCard
 from ui.main_window import MainWindow
-from ui.theme import apply_dark_theme
+from ui.theme import DARK_STYLESHEET, apply_dark_theme
 
 SAMPLE_MD = """\
 ## Титульный лист
@@ -66,6 +66,12 @@ def _make_png(path: Path, color: tuple[int, int, int] = (30, 120, 220)) -> Path:
     img = Image.new("RGB", (320, 180), color=color)
     img.save(path, format="PNG")
     return path
+
+
+def test_dark_theme_qlabel_transparent_background(qapp: QApplication) -> None:
+    assert "QLabel {\n    background-color: transparent;\n}" in DARK_STYLESHEET
+    assert "QGroupBox::title" in DARK_STYLESHEET
+    assert "background-color: transparent;" in qapp.styleSheet()
 
 
 def test_main_window_init_and_tabs(qapp: QApplication, tmp_path: Path) -> None:

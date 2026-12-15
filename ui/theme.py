@@ -17,6 +17,10 @@ QMainWindow, QDialog {
     background-color: #13161C;
 }
 
+QLabel {
+    background-color: transparent;
+}
+
 QFrame#TopBar {
     background-color: #181C24;
     border-bottom: 1px solid #2A3140;
@@ -75,8 +79,8 @@ QGroupBox {
     background-color: #1A1F28;
     border: 1px solid #2C3444;
     border-radius: 8px;
-    margin-top: 12px;
-    padding: 14px 12px 12px 12px;
+    margin-top: 14px;
+    padding: 16px 12px 12px 12px;
     font-weight: 600;
     color: #DCE4F2;
 }
@@ -85,8 +89,11 @@ QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
     left: 12px;
-    padding: 0 6px;
+    top: 2px;
+    padding: 1px 8px;
     background-color: #1A1F28;
+    border: 1px solid #2C3444;
+    border-radius: 4px;
     color: #8FB4FF;
 }
 

@@ -34,9 +34,13 @@ from core.models import AssetSlot, BlockType, DocBlock, ReportDocument, TitleDat
 class TextToken:
     text: str
     italic: bool = False
+    code: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"type": "text", "text": self.text, "italic": self.italic}
+        data: dict[str, Any] = {"type": "text", "text": self.text, "italic": self.italic}
+        if self.code:
+            data["code"] = True
+        return data
 
 
 @dataclass
@@ -81,8 +85,9 @@ def _merge(tokens: list[InlineToken]) -> list[InlineToken]:
             and out
             and isinstance(out[-1], TextToken)
             and out[-1].italic == tok.italic
+            and out[-1].code == tok.code
         ):
-            out[-1] = TextToken(out[-1].text + tok.text, tok.italic)
+            out[-1] = TextToken(out[-1].text + tok.text, tok.italic, tok.code)
         elif isinstance(tok, TextToken) and not tok.text:
             continue
         else:
@@ -104,7 +109,7 @@ def tokenize_inline(text: str) -> list[InlineToken]:
         elif m.group("math"):
             tokens.append(InlineMathToken(m.group("mbody").strip()))
         elif m.group("code"):
-            tokens.append(TextToken(m.group("cbody")))
+            tokens.append(TextToken(m.group("cbody"), code=True))
         elif m.group("bold"):
             tokens.extend(tokenize_inline(m.group("bbody")))
         elif m.group("url"):
@@ -297,15 +302,19 @@ def _split_row(line: str) -> list[str]:
     return [c.replace("\\|", "|").strip() for c in cells]
 
 
-def _parse_table(lines: list[str]) -> list[list[str]]:
-    rows: list[list[str]] = []
+def _parse_table(lines: list[str]) -> tuple[list[list[str]], list[list[str]]]:
+    plain_rows: list[list[str]] = []
+    raw_rows: list[list[str]] = []
     for line in lines:
         cells = _split_row(line)
         if cells and all(_SEP_CELL_RE.match(c) for c in cells if c) and any(cells):
             continue
-        rows.append([strip_inline_markup(c) for c in cells])
-    width = max((len(r) for r in rows), default=0)
-    return [r + [""] * (width - len(r)) for r in rows]
+        raw_rows.append(cells)
+        plain_rows.append([strip_inline_markup(c) for c in cells])
+    width = max((len(r) for r in plain_rows), default=0)
+    plain_padded = [r + [""] * (width - len(r)) for r in plain_rows]
+    raw_padded = [r + [""] * (width - len(r)) for r in raw_rows]
+    return plain_padded, raw_padded
 
 
 def _formula_number(latex: str, tail: str) -> tuple[str, str]:
@@ -561,8 +570,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             cap = state["caption"]
             ok = cap and cap[0] == "Таблица"
             number = auto_number("table", cap[1] if ok else None)
+            plain_rows, raw_rows = _parse_table(tbl)
             emit(DocBlock(BlockType.TABLE, number=number, caption=cap[2] if ok else "",
-                          rows=_parse_table(tbl), meta={"auto_caption": not ok, "header": True}))
+                          rows=plain_rows, meta={"auto_caption": not ok, "header": True, "raw_rows": raw_rows}))
             continue
 
         # --- блочная формула ---

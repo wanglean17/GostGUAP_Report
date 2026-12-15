@@ -438,7 +438,7 @@ def test_table_gost_layout(built):
     for row in table.rows:
         for cell in row.cells:
             p = cell.paragraphs[0]
-            assert p.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
+            assert p.alignment == WD_ALIGN_PARAGRAPH.LEFT
             assert p.paragraph_format.line_spacing == 1.5
             assert p.paragraph_format.first_line_indent == Cm(0)
             assert p.runs[0].font.name == "Times New Roman" and p.runs[0].font.size.pt == 12
@@ -662,3 +662,175 @@ def test_schema_child_order(built):
         _assert_order(root, "rPr", _RPR_ORDER)
         _assert_order(root, "pPr", _PPR_ORDER)
     _assert_order(doc.element, "tblPr", _TBLPR_ORDER)
+
+
+# --------------------------------------------------------------------------
+# Этап 5: полировка DOCX, замена '—', формулы в таблицах, титульник, пути
+# --------------------------------------------------------------------------
+
+
+def test_em_dash_replaced_in_text_and_tables_but_kept_in_code(tmp_path: Path):
+    md = (
+        "## 1 Цель — введение\n"
+        "### 1.1 Задачи — детали\n\n"
+        "Обычный текст — с длинным тире, но `code — keep` не трогаем.\n\n"
+        "1. Пункт — один\n"
+        "- Пункт — два с `inline — dash`\n\n"
+        "Таблица 1.1 – Сравнение — методы\n\n"
+        "| Метод — тип | Описание |\n"
+        "|---|---|\n"
+        "| Быстрый — сорт | Работает — стабильно, см. `tag — 1` |\n\n"
+        "Таблица 1.2 – Внешняя — таблица\n"
+        "[ВСТАВИТЬ ТАБЛИЦУ — данные]\n\n"
+        "Листинг 1.1 – Код — пример\n\n"
+        "```python\n"
+        "msg = 'разделитель — в коде'\n"
+        "# комментарий — тоже в коде\n"
+        "```\n\n"
+        "Листинг 1.2 – Внешний — файл\n"
+        "[ВСТАВИТЬ ТЕКСТ ФАЙЛА script.py]\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ — Рисунок 1 – Экран — результат]\n"
+    )
+    csv_path = tmp_path / "ext.csv"
+    csv_path.write_text("Колонка — 1;Значение — 2\nА — Б;В — Г\n", encoding="utf-8")
+    py_path = tmp_path / "script.py"
+    py_path.write_text('label = "внешний — код"\n', encoding="utf-8")
+    img_path = _make_image(tmp_path / "screen.png", (300, 200))
+
+    parsed = parse_markdown(md, work_num="1")
+    doc = build_report_document(
+        parsed.document,
+        assets={
+            "table_1": [str(csv_path)],
+            "listing_1": [str(py_path)],
+            "figure_1": [img_path],
+        },
+    )
+
+    # Заголовки, списки и подписи не содержат '—'
+    assert any(p.text == "1\tЦель - введение" for p in doc.paragraphs)
+    assert any(p.text == "1.1\tЗадачи - детали" for p in doc.paragraphs)
+    assert any(p.text == "1)\tПункт - один" for p in doc.paragraphs)
+    assert any(p.text == "Таблица 1.1 – Сравнение - методы" for p in doc.paragraphs)
+    assert any(p.text == "Таблица 1.2 – Внешняя - таблица" for p in doc.paragraphs)
+    assert any(p.text == "Листинг 1.1 – Код - пример" for p in doc.paragraphs)
+    assert any(p.text == "Листинг 1.2 – Внешний - файл" for p in doc.paragraphs)
+    assert any(p.text == "Рисунок 1 – Экран - результат" for p in doc.paragraphs)
+
+    # В абзаце и списке вне инлайн-кода '—' заменён на '-', а внутри инлайн-кода сохранён
+    body_p = next(p for p in doc.paragraphs if p.text.startswith("Обычный текст"))
+    assert "Обычный текст - с длинным тире" in body_p.text
+    assert "code — keep" in body_p.text
+
+    bullet_p = next(p for p in doc.paragraphs if p.text.startswith("•\tПункт"))
+    assert "Пункт - два" in bullet_p.text
+    assert "inline — dash" in bullet_p.text
+
+    # Таблицы (Markdown и внешняя): '—' заменён на '-', а внутри инлайн-кода в ячейке сохранён
+    cap_t1 = _find_para(doc, "Таблица 1.1")
+    t1_el = cap_t1._p.getnext()
+    t1_text = "".join(t1_el.itertext())
+    assert "Метод - тип" in t1_text
+    assert "Быстрый - сорт" in t1_text
+    assert "Работает - стабильно" in t1_text
+    assert "tag — 1" in t1_text
+
+    cap_t2 = _find_para(doc, "Таблица 1.2")
+    t2_el = cap_t2._p.getnext()
+    t2_text = "".join(t2_el.itertext())
+    assert "\u2014" not in t2_text
+    assert "Колонка - 1" in t2_text and "А - Б" in t2_text
+
+    # Листинги кода (встроенный и внешний): '—' сохранён нетронутым
+    cap_l1 = _find_para(doc, "Листинг 1.1")
+    l1_text = "".join(cap_l1._p.getnext().itertext())
+    assert "разделитель — в коде" in l1_text
+    assert "комментарий — тоже в коде" in l1_text
+
+    cap_l2 = _find_para(doc, "Листинг 1.2")
+    l2_text = "".join(cap_l2._p.getnext().itertext())
+    assert "внешний — код" in l2_text
+
+
+def test_table_cells_inline_math_and_left_alignment(tmp_path: Path):
+    md = (
+        "## 1 Сложность\n\n"
+        "Таблица 1.1 – Асимптотика\n\n"
+        "| **Алгоритм** | Поиск | Худший случай |\n"
+        "|---|---|---|\n"
+        "| Бинарный | $O(\\log n)$ | $O(n^2)$ |\n"
+        "| Хеш-таблица | $O(1)$ | $N \\le 100$ |\n\n"
+        "Таблица 1.2 – Импорт с формулами\n"
+        "[ВСТАВИТЬ ТАБЛИЦУ — формулы]\n"
+    )
+    csv_path = tmp_path / "math.csv"
+    csv_path.write_text("Операция;Оценка\nВставка;$O(1)$\nСортировка;$O(\\log n)$ и $O(n^2)$\n", encoding="utf-8")
+
+    parsed = parse_markdown(md, work_num="1")
+    doc = build_report_document(parsed.document, assets={"table_1": [str(csv_path)]})
+
+    for cap_prefix in ("Таблица 1.1", "Таблица 1.2"):
+        cap = _find_para(doc, cap_prefix)
+        tbl_el = cap._p.getnext()
+        table = doc.tables[next(i for i, t in enumerate(doc.tables) if t._tbl is tbl_el)]
+        full_text = "".join(tbl_el.itertext())
+        assert "$" not in full_text
+        assert "**" not in full_text
+        assert "O(log n)" in full_text
+        assert "O(1)" in full_text
+        assert tbl_el.find(f".//{{{M_NS}}}oMath") is not None
+        for row in table.rows:
+            for cell in row.cells:
+                p = cell.paragraphs[0]
+                assert p.alignment == WD_ALIGN_PARAGRAPH.LEFT
+
+
+def test_title_page_no_leading_empty_paragraph(tmp_path: Path):
+    from docx.oxml import OxmlElement
+
+    from core.title_generator import DEFAULT_TEMPLATE_PATH, build_title_document
+
+    # 1. На штатном шаблоне первый абзац — сразу «ГУАП», без пустого ¶ сверху
+    doc = build_title_document(TitleData(work_title="Длинное название лабораторной работы для проверки вёрстки титульного листа"))
+    assert doc.paragraphs[0].text.strip() == "ГУАП"
+    assert doc.paragraphs[0].paragraph_format.space_before.pt == 0
+    first_body_child = next(iter(doc.element.body))
+    assert first_body_child.tag == qn("w:p")
+    assert first_body_child is doc.paragraphs[0]._p
+
+    # Разрыв страницы встроен в строку города/года, без висячего пустого абзаца после неё
+    assert doc.paragraphs[-1].text.startswith("Санкт-Петербург ")
+    assert any(
+        br.get(qn("w:type")) == "page"
+        for br in doc.paragraphs[-1]._p.findall(".//" + qn("w:br"))
+    )
+
+    # 2. Если в шаблон попадёт лишний пустой абзац сверху — build_title_document удалит его
+    dirty_tpl = tmp_path / "dirty_title.docx"
+    raw_doc = Document(str(DEFAULT_TEMPLATE_PATH))
+    raw_doc.element.body.insert(0, OxmlElement("w:p"))
+    raw_doc.save(str(dirty_tpl))
+
+    cleaned = build_title_document(TitleData(department="42", year="2027"), template_path=dirty_tpl)
+    assert cleaned.paragraphs[0].text.strip() == "ГУАП"
+    assert cleaned.paragraphs[1].text == "КАФЕДРА № 42"
+    assert any(p.text == "Санкт-Петербург 2027" for p in cleaned.paragraphs)
+
+
+def test_frozen_paths_resolution(monkeypatch, tmp_path: Path):
+    import sys
+
+    from core import paths
+
+    meipass_dir = tmp_path / "_internal"
+    exe_dir = tmp_path / "dist_app"
+    fake_exe = exe_dir / "GostGUAP_Report.exe"
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass_dir), raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+
+    assert paths.is_frozen() is True
+    assert paths.get_asset_path("title_template.docx") == meipass_dir / "assets" / "title_template.docx"
+    assert paths.get_data_path("presets.json") == exe_dir.resolve() / "data" / "presets.json"
+    assert paths.get_data_path("imported_tables") == exe_dir.resolve() / "data" / "imported_tables"

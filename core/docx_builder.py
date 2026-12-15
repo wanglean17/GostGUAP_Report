@@ -30,6 +30,7 @@ from core.formula_omml import (
     render_inline_math,
 )
 from core.models import AssetSlot, BlockType, DocBlock, ReportDocument
+from core.parser import tokenize_inline
 from core.tables_import import (
     TableImportError,
     load_table_from_csv,
@@ -150,8 +151,14 @@ def _format_paragraph(
     _mark_font(paragraph)
 
 
+def _replace_em_dash(text: str) -> str:
+    """Заменить длинное тире '—' (U+2014) на обычный дефис '-'."""
+    return text.replace("\u2014", "-")
+
+
 def _caption_text(prefix: str, number: str, caption: str) -> str:
-    return f"{prefix} {number} – {caption}" if caption else f"{prefix} {number}"
+    clean_caption = _replace_em_dash(caption)
+    return f"{prefix} {number} – {clean_caption}" if clean_caption else f"{prefix} {number}"
 
 
 def _twips_from_cm(cm: float) -> int:
@@ -459,15 +466,18 @@ class _Builder:
         link = OxmlElement("w:hyperlink")
         link.set(qn("r:id"), r_id)
         link.set(qn("w:history"), "1")
-        run = paragraph.add_run(text)
+        run = paragraph.add_run(_replace_em_dash(text))
         _style_run(run, color=HYPERLINK_COLOR, underline=True)
         link.append(run._r)  # переносим run внутрь w:hyperlink
         paragraph._p.append(link)
 
-    def _add_inlines(self, paragraph, block: DocBlock, *, bold: bool | None = None) -> None:
-        tokens = block.meta.get("inlines")
-        if not tokens:
-            tokens = [{"type": "text", "text": block.text, "italic": False}]
+    def _add_inline_tokens(
+        self,
+        paragraph,
+        tokens: list[dict[str, Any]],
+        *,
+        bold: bool | None = None,
+    ) -> None:
         for tok in tokens:
             kind = tok.get("type")
             if kind == "hyperlink":
@@ -479,12 +489,30 @@ class _Builder:
                 else:
                     _add_run(paragraph, render.text, bold=bold)
             else:
+                text = tok.get("text", "")
+                if not tok.get("code"):
+                    text = _replace_em_dash(text)
                 _add_run(
                     paragraph,
-                    tok.get("text", ""),
+                    text,
                     italic=True if tok.get("italic") else None,
                     bold=bold,
                 )
+
+    def _add_inlines(self, paragraph, block: DocBlock, *, bold: bool | None = None) -> None:
+        tokens = block.meta.get("inlines")
+        if not tokens:
+            tokens = [{"type": "text", "text": block.text, "italic": False}]
+        self._add_inline_tokens(paragraph, tokens, bold=bold)
+
+    def _add_cell_inlines(self, paragraph, raw_text: str) -> None:
+        """Разобрать и вставить инлайн-разметку и формулы внутри ячейки таблицы."""
+        if not raw_text:
+            return
+        tokens = [t.to_dict() for t in tokenize_inline(raw_text)]
+        if not tokens:
+            return
+        self._add_inline_tokens(paragraph, tokens)
 
     # -- заголовки ---------------------------------------------------------
 
@@ -507,7 +535,7 @@ class _Builder:
             keep_next=True,
             page_break_before=page_break_before,
         )
-        _add_run(p, text, bold=True)
+        _add_run(p, _replace_em_dash(text), bold=True)
         return p
 
     def section(self, block: DocBlock, level: int) -> None:
@@ -594,6 +622,13 @@ class _Builder:
         _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.RIGHT, keep_next=True)
         _add_run(cap, _caption_text("Таблица", block.number, block.caption))
 
+        raw_rows = block.meta.get("raw_rows") if block.block_type == BlockType.TABLE else None
+        use_raw = (
+            isinstance(raw_rows, list)
+            and len(raw_rows) == len(rows)
+            and all(isinstance(r, list) for r in raw_rows)
+        )
+
         table = self.doc.add_table(rows=len(rows), cols=ncols)
         _style_table(table, _column_widths(rows, ncols))
         for r_idx, row in enumerate(rows):
@@ -603,10 +638,20 @@ class _Builder:
             tr_pr.append(cant_split)
             if r_idx == 0 and block.meta.get("header", True):
                 tr_pr.append(OxmlElement("w:tblHeader"))
+            raw_row = raw_rows[r_idx] if use_raw else None
             for c_idx, value in enumerate(row):
                 paragraph = table.cell(r_idx, c_idx).paragraphs[0]
-                _format_paragraph(paragraph, keep_together=True)
-                _add_run(paragraph, value)
+                _format_paragraph(
+                    paragraph,
+                    align=WD_ALIGN_PARAGRAPH.LEFT,
+                    keep_together=True,
+                )
+                cell_source = (
+                    raw_row[c_idx]
+                    if raw_row is not None and c_idx < len(raw_row)
+                    else value
+                )
+                self._add_cell_inlines(paragraph, cell_source)
         self._mark("table")
         self.blank()
 
@@ -664,7 +709,7 @@ class _Builder:
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
 
             self.figure_counter += 1
-            name = block.caption
+            name = _replace_em_dash(block.caption)
             label = f"Рисунок {self.figure_counter}"
             if name:
                 label += f" – {name}"

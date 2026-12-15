@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.paths import get_data_path
 
-DEFAULT_PRESETS_PATH = Path("data/presets.json")
+
+DEFAULT_PRESETS_PATH = get_data_path("presets.json")
 
 
 @dataclass

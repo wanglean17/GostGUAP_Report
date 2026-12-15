@@ -6,15 +6,48 @@ from pathlib import Path
 
 from docx import Document
 from docx.document import Document as DocxDocument
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Pt
 from docx.text.paragraph import Paragraph
 
 from core.models import TitleData
+from core.paths import get_asset_path
 
 
-DEFAULT_TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent / "assets" / "title_template.docx"
-)
+DEFAULT_TEMPLATE_PATH = get_asset_path("title_template.docx")
+
+
+def _remove_leading_empty_paragraphs(doc: DocxDocument) -> None:
+    """Remove stray empty paragraphs at the very top of the body before 'ГУАП'."""
+    body = doc.element.body
+    for child in list(body):
+        if child.tag != qn("w:p"):
+            break
+        text = "".join(child.itertext()).strip()
+        has_drawing = child.find(".//" + qn("w:drawing")) is not None
+        if text or has_drawing:
+            break
+        body.remove(child)
+
+
+def _find_paragraph_containing(
+    doc: DocxDocument,
+    needle: str,
+    fallback_index: int,
+) -> Paragraph:
+    needle_low = needle.lower()
+    for paragraph in doc.paragraphs:
+        if needle_low in paragraph.text.lower():
+            return paragraph
+    return doc.paragraphs[fallback_index]
+
+
+def _append_page_break(paragraph: Paragraph) -> None:
+    run = paragraph.add_run()
+    br = OxmlElement("w:br")
+    br.set(qn("w:type"), "page")
+    run._r.append(br)
 
 
 def _set_paragraph_text_preserving_style(paragraph: Paragraph, text: str) -> None:
@@ -74,6 +107,9 @@ def build_title_document(
         raise FileNotFoundError(f"Title template not found: {tpl_path}")
 
     doc = Document(str(tpl_path))
+    _remove_leading_empty_paragraphs(doc)
+    if doc.paragraphs:
+        doc.paragraphs[0].paragraph_format.space_before = Pt(0)
 
     department = title.department.strip()
     work_type = (title.work_type.strip() or "ЛАБОРАТОРНОЙ").upper()
@@ -88,8 +124,9 @@ def build_title_document(
     year = title.year.strip()
 
     # 1. Department
+    dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
     _set_paragraph_text_preserving_style(
-        doc.paragraphs[1],
+        dept_para,
         f"КАФЕДРА № {department}",
     )
 
@@ -130,17 +167,25 @@ def build_title_document(
         student_name,
     )
 
-    # 5. City & year
+    # 5. City & year (keep comfortably on page 1 even with multi-line work titles)
+    city_para = _find_paragraph_containing(doc, "Санкт-Петербург", 8)
     _set_paragraph_text_preserving_style(
-        doc.paragraphs[8],
+        city_para,
         f"Санкт-Петербург {year}",
     )
+    if city_para.paragraph_format.space_before is None or city_para.paragraph_format.space_before > Pt(66):
+        city_para.paragraph_format.space_before = Pt(66)
 
-    # 6. Optional removal of trailing page break for standalone 1-page export
-    if not include_page_break and doc.paragraphs:
+    # 6. Remove separate trailing empty paragraph with page break so page 1 never overflows
+    while doc.paragraphs:
         last_paragraph = doc.paragraphs[-1]
-        if not last_paragraph.text and _paragraph_has_page_break(last_paragraph):
+        if not last_paragraph.text.strip() and _paragraph_has_page_break(last_paragraph):
             last_paragraph._element.getparent().remove(last_paragraph._element)
+        else:
+            break
+
+    if include_page_break:
+        _append_page_break(city_para)
 
     return doc
 

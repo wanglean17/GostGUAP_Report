@@ -15,6 +15,7 @@ build/
 
 # Local user data & presets
 data/*.json
+data/imported_tables/
 
 # Temporary and generated documents
 *.tmp
