@@ -185,10 +185,22 @@ _LANG_BY_EXT = {
 
 
 @dataclass
+class ParserWarning:
+    message: str
+    source_line: int | None = None
+
+    def __str__(self) -> str:
+        if self.source_line is not None:
+            return f"{self.message} (стр. {self.source_line})"
+        return self.message
+
+
+@dataclass
 class ParseResult:
     document: ReportDocument
     title_hints: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    warning_items: list[ParserWarning] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -239,22 +251,22 @@ def _extract_title_hints(lines: list[str]) -> dict[str, str]:
     return hints
 
 
-def clean_ai_noise(text: str) -> tuple[list[str], dict[str, str]]:
-    """Убрать шум ИИ. Возвращает (строки отчёта, подсказки для титульника)."""
+def _clean_ai_noise_with_lines(text: str) -> tuple[list[tuple[int, str]], dict[str, str]]:
+    """Убрать шум ИИ, сохранив 1-based номера строк исходного Markdown."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "\t").split("\n")
-    kept: list[str] = []
+    kept: list[tuple[int, str]] = []
     title_lines: list[str] = []
     in_code = False
     in_title = False
-    for line in lines:
+    for line_no, line in enumerate(lines, start=1):
         if _is_fence(line):
             in_code = not in_code
             if not in_title:
-                kept.append(line)
+                kept.append((line_no, line))
             continue
         if in_code:
             if not in_title:
-                kept.append(line)
+                kept.append((line_no, line))
             continue
         if _MEMO_RE.match(line.strip()):
             break  # памятка и всё после неё
@@ -271,12 +283,12 @@ def clean_ai_noise(text: str) -> tuple[list[str], dict[str, str]]:
             continue
         if _INSTR_RE.match(line):
             continue
-        kept.append(line)
+        kept.append((line_no, line))
 
     # отбросить преамбулу до первого раздела «##»
     in_code = False
     first = None
-    for idx, line in enumerate(kept):
+    for idx, (_, line) in enumerate(kept):
         if _is_fence(line):
             in_code = not in_code
         elif not in_code and _SECTION_RE.match(line.strip()):
@@ -285,6 +297,12 @@ def clean_ai_noise(text: str) -> tuple[list[str], dict[str, str]]:
     if first is not None:
         kept = kept[first:]
     return kept, _extract_title_hints(title_lines)
+
+
+def clean_ai_noise(text: str) -> tuple[list[str], dict[str, str]]:
+    """Убрать шум ИИ. Возвращает (строки отчёта, подсказки для титульника)."""
+    kept, hints = _clean_ai_noise_with_lines(text)
+    return [line for _, line in kept], hints
 
 
 # --------------------------------------------------------------------------
@@ -340,21 +358,43 @@ def _inline_meta(text: str) -> tuple[str, dict[str, Any]]:
 def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     """Разобрать Markdown-отчёт. ``work_num`` — номер работы для подписей."""
     work = str(work_num)
-    lines, hints = clean_ai_noise(text)
+    numbered_lines, hints = _clean_ai_noise_with_lines(text)
+    lines = [ln for _, ln in numbered_lines]
+    line_nos = [no for no, _ in numbered_lines]
     n = len(lines)
     blocks: list[DocBlock] = []
     slots: list[AssetSlot] = []
     warnings: list[str] = []
+    warning_items: list[ParserWarning] = []
     counters = {"table": 0, "listing": 0, "figure": 0}
     slot_counters = {"figure": 0, "listing": 0, "table": 0}
     para: list[str] = []
+    para_lines: list[int] = []
     state: dict[str, Any] = {"last_item": None, "hint": "", "caption": None}
 
-    def new_slot(kind: str, label: str, raw: str, language: str = "") -> str:
+    def add_warning(message: str, source_line: int | None = None) -> None:
+        item = ParserWarning(message=message, source_line=source_line)
+        warning_items.append(item)
+        warnings.append(str(item))
+
+    def new_slot(
+        kind: str,
+        label: str,
+        raw: str,
+        language: str = "",
+        source_line: int | None = None,
+    ) -> str:
         slot_counters[kind] += 1
         slot_id = f"{kind}_{slot_counters[kind]}"
         slots.append(
-            AssetSlot(slot_id=slot_id, kind=kind, label=label, raw_marker=raw, language=language)
+            AssetSlot(
+                slot_id=slot_id,
+                kind=kind,
+                label=label,
+                raw_marker=raw,
+                language=language,
+                source_line=source_line,
+            )
         )
         return slot_id
 
@@ -367,9 +407,20 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     def flush_para() -> None:
         if para:
             plain, meta = _inline_meta(" ".join(p.strip() for p in para))
+            start_line = para_lines[0] if para_lines else None
+            end_line = para_lines[-1] if para_lines else None
             para.clear()
+            para_lines.clear()
             if plain:
-                emit(DocBlock(BlockType.PARAGRAPH, text=plain, meta=meta))
+                emit(
+                    DocBlock(
+                        BlockType.PARAGRAPH,
+                        text=plain,
+                        meta=meta,
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
 
     def next_nonblank(j: int) -> int:
         while j < n and not lines[j].strip():
@@ -397,6 +448,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     i = 0
     while i < n:
         raw = lines[i]
+        cur_line = line_nos[i]
         s = raw.strip()
         if not s:
             flush_para()
@@ -407,13 +459,19 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         # --- fenced code ---
         if s.startswith("```"):
             flush_para()
+            start_line = cur_line
             lang = s[3:].strip().split()[0] if s[3:].strip() else ""
             code: list[str] = []
             i += 1
             while i < n and not lines[i].strip().startswith("```"):
                 code.append(lines[i].rstrip())
                 i += 1
-            i += 1
+            if i >= n:
+                add_warning("Незакрытый блок кода ```", source_line=start_line)
+                end_line = line_nos[n - 1]
+            else:
+                end_line = line_nos[i]
+                i += 1
             while code and not code[-1].strip():
                 code.pop()
             cap = state["caption"]
@@ -427,6 +485,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     caption=name,
                     language=lang,
                     meta={"auto_caption": not (cap and cap[0] == "Листинг")},
+                    source_line=start_line,
+                    source_end_line=end_line,
                 )
             )
             continue
@@ -435,8 +495,16 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         m = _SUBSECTION_RE.match(s)
         if m:
             flush_para()
-            emit(DocBlock(BlockType.SUBSECTION, text=strip_inline_markup(m.group(2)),
-                          number=m.group(1) or "", level=2))
+            emit(
+                DocBlock(
+                    BlockType.SUBSECTION,
+                    text=strip_inline_markup(m.group(2)),
+                    number=m.group(1) or "",
+                    level=2,
+                    source_line=cur_line,
+                    source_end_line=cur_line,
+                )
+            )
             i += 1
             continue
         m = _SECTION_RE.match(s)
@@ -445,16 +513,40 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             title = strip_inline_markup(m.group(2)).rstrip(".")
             kind = SPECIAL_SECTIONS.get(title.lower())
             if kind and not m.group(1):
-                emit(DocBlock(BlockType.PAGE_BREAK_SECTION, text=title, meta={"kind": kind}))
+                emit(
+                    DocBlock(
+                        BlockType.PAGE_BREAK_SECTION,
+                        text=title,
+                        meta={"kind": kind},
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
             else:
-                emit(DocBlock(BlockType.SECTION, text=title, number=m.group(1) or ""))
+                emit(
+                    DocBlock(
+                        BlockType.SECTION,
+                        text=title,
+                        number=m.group(1) or "",
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
             i += 1
             continue
         if s.startswith("#"):  # прочие заголовки (# и ####+) — как абзац без #
             flush_para()
             plain, meta = _inline_meta(s.lstrip("#").strip())
             if plain:
-                emit(DocBlock(BlockType.PARAGRAPH, text=plain, meta=meta))
+                emit(
+                    DocBlock(
+                        BlockType.PARAGRAPH,
+                        text=plain,
+                        meta=meta,
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
             i += 1
             continue
 
@@ -477,6 +569,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             )
             if up.startswith("СКРИНШОТ"):
                 flush_para()
+                start_line = cur_line
                 hint = state["hint"]
                 cap = None
                 j = i + 1
@@ -505,13 +598,24 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     explicit, name = cap
                 number = auto_number("figure", explicit)
                 label = f"Рисунок {number}" + (f" – {name}" if name else "")
-                slot_id = new_slot("figure", label, s)
-                emit(DocBlock(BlockType.FIGURE, number=number, caption=name, slot_id=slot_id,
-                              meta={"hint": hint, "is_grouped": False}))
+                slot_id = new_slot("figure", label, s, source_line=start_line)
+                end_line = line_nos[min(max(j - 1, i), n - 1)]
+                emit(
+                    DocBlock(
+                        BlockType.FIGURE,
+                        number=number,
+                        caption=name,
+                        slot_id=slot_id,
+                        meta={"hint": hint, "is_grouped": False},
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
                 i = j
                 continue
             if up.startswith("ТЕКСТ ФАЙЛА"):
                 flush_para()
+                start_line = cur_line
                 cap = state["caption"]
                 if not (cap and cap[0] == "Листинг"):
                     cap, j = take_caption("Листинг", i + 1)
@@ -522,14 +626,31 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 name = cap[2] if cap else ""
                 fm = re.search(r"\.([A-Za-z0-9]+)\b", detail)
                 lang = _LANG_BY_EXT.get(fm.group(1).lower(), "") if fm else ""
-                slot_id = new_slot("listing", f"Листинг {number}" + (f" – {name}" if name else ""), s, lang)
-                emit(DocBlock(BlockType.EXTERNAL_LISTING, number=number, caption=name,
-                              slot_id=slot_id, language=lang,
-                              meta={"auto_caption": cap is None, "file_hint": rest}))
+                slot_id = new_slot(
+                    "listing",
+                    f"Листинг {number}" + (f" – {name}" if name else ""),
+                    s,
+                    lang,
+                    source_line=start_line,
+                )
+                end_line = line_nos[min(max(j - 1, i), n - 1)]
+                emit(
+                    DocBlock(
+                        BlockType.EXTERNAL_LISTING,
+                        number=number,
+                        caption=name,
+                        slot_id=slot_id,
+                        language=lang,
+                        meta={"auto_caption": cap is None, "file_hint": rest},
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
                 i = j
                 continue
             if up.startswith("ТАБЛИЦ"):
                 flush_para()
+                start_line = cur_line
                 cap = state["caption"]
                 if not (cap and cap[0] == "Таблица"):
                     cap, j = take_caption("Таблица", i + 1)
@@ -538,12 +659,28 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     j = i + 1
                 number = auto_number("table", cap[1] if cap else None)
                 name = cap[2] if cap else ""
-                slot_id = new_slot("table", f"Таблица {number}" + (f" – {name}" if name else ""), s)
-                emit(DocBlock(BlockType.EXTERNAL_TABLE, number=number, caption=name,
-                              slot_id=slot_id, meta={"auto_caption": cap is None, "file_hint": rest}))
+                slot_id = new_slot(
+                    "table",
+                    f"Таблица {number}" + (f" – {name}" if name else ""),
+                    s,
+                    source_line=start_line,
+                )
+                end_line = line_nos[min(max(j - 1, i), n - 1)]
+                emit(
+                    DocBlock(
+                        BlockType.EXTERNAL_TABLE,
+                        number=number,
+                        caption=name,
+                        slot_id=slot_id,
+                        meta={"auto_caption": cap is None, "file_hint": rest},
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
                 i = j
                 continue
             # неизвестная метка: оставляем текстом, валидатор сообщит
+            add_warning(f"Нераспознанная метка вставки: {s}", source_line=cur_line)
         # --- подписи таблиц/листингов перед блоком ---
         cm = _CAPTION_RE.match(s)
         if cm and cm.group(1) in ("Таблица", "Листинг"):
@@ -563,20 +700,32 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         # --- таблица ---
         if s.startswith("|"):
             flush_para()
+            start_line = cur_line
             tbl: list[str] = []
             while i < n and lines[i].strip().startswith("|"):
                 tbl.append(lines[i])
                 i += 1
+            end_line = line_nos[i - 1]
             cap = state["caption"]
             ok = cap and cap[0] == "Таблица"
             number = auto_number("table", cap[1] if ok else None)
             plain_rows, raw_rows = _parse_table(tbl)
-            emit(DocBlock(BlockType.TABLE, number=number, caption=cap[2] if ok else "",
-                          rows=plain_rows, meta={"auto_caption": not ok, "header": True, "raw_rows": raw_rows}))
+            emit(
+                DocBlock(
+                    BlockType.TABLE,
+                    number=number,
+                    caption=cap[2] if ok else "",
+                    rows=plain_rows,
+                    meta={"auto_caption": not ok, "header": True, "raw_rows": raw_rows},
+                    source_line=start_line,
+                    source_end_line=end_line,
+                )
+            )
             continue
 
         # --- блочная формула ---
         if s.startswith("$$"):
+            start_line = cur_line
             buf = [s]
             j = i
             if s.count("$$") < 2:
@@ -590,9 +739,19 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             if fm:
                 flush_para()
                 latex, number = _formula_number(fm.group(1).strip(), fm.group(2))
-                emit(DocBlock(BlockType.FORMULA_BLOCK, text=latex, number=number))
+                end_line = line_nos[min(j, n - 1)]
+                emit(
+                    DocBlock(
+                        BlockType.FORMULA_BLOCK,
+                        text=latex,
+                        number=number,
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
                 i = j + 1
                 continue
+            add_warning("Незакрытый блок формулы $$", source_line=start_line)
 
         # --- списки ---
         lm = _LIST_RE.match(raw.replace("\t", "    "))
@@ -603,8 +762,14 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             ordered = marker[0].isdigit()
             plain, meta = _inline_meta(lm.group(3))
             block = DocBlock(
-                BlockType.LIST_ITEM, text=plain, level=2 if indent >= 2 else 1,
-                ordered=ordered, list_index=int(marker[:-1]) if ordered else 0, meta=meta,
+                BlockType.LIST_ITEM,
+                text=plain,
+                level=2 if indent >= 2 else 1,
+                ordered=ordered,
+                list_index=int(marker[:-1]) if ordered else 0,
+                meta=meta,
+                source_line=cur_line,
+                source_end_line=cur_line,
             )
             emit(block)
             state["last_item"] = block
@@ -614,11 +779,13 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             item: DocBlock = state["last_item"]
             plain, meta = _inline_meta(item.text + " " + s)
             item.text, item.meta = plain, meta
+            item.source_end_line = cur_line
             i += 1
             continue
 
         # --- обычный текст ---
         para.append(s[1:].strip() if s.startswith(">") else s)
+        para_lines.append(cur_line)
         i += 1
     flush_para()
 
@@ -627,7 +794,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     doc = ReportDocument(
         title=TitleData(work_number=work), blocks=blocks, slots=slots, references=references
     )
-    return ParseResult(doc, hints, warnings)
+    return ParseResult(doc, hints, warnings, warning_items)
 
 
 def _unused(s: str) -> str:

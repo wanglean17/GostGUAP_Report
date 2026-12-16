@@ -142,6 +142,7 @@ class AssetSlot:
     raw_marker: str = ""
     files: list[str] = field(default_factory=list)
     language: str = ""
+    source_line: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,10 +152,12 @@ class AssetSlot:
             "raw_marker": self.raw_marker,
             "files": list(self.files),
             "language": self.language,
+            "source_line": self.source_line,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AssetSlot:
+        raw_line = data.get("source_line")
         return cls(
             slot_id=str(data["slot_id"]),
             kind=str(data.get("kind", "figure")),
@@ -162,6 +165,7 @@ class AssetSlot:
             raw_marker=str(data.get("raw_marker", "")),
             files=[str(p) for p in data.get("files", [])],
             language=str(data.get("language", "")),
+            source_line=int(raw_line) if raw_line is not None else None,
         )
 
 
@@ -181,6 +185,8 @@ class DocBlock:
     slot_id: str = ""
     items: list[dict[str, Any]] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+    source_line: int | None = None
+    source_end_line: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.block_type, str) and not isinstance(
@@ -202,10 +208,14 @@ class DocBlock:
             "slot_id": self.slot_id,
             "items": [dict(item) for item in self.items],
             "meta": dict(self.meta),
+            "source_line": self.source_line,
+            "source_end_line": self.source_end_line,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DocBlock:
+        raw_line = data.get("source_line")
+        raw_end_line = data.get("source_end_line")
         return cls(
             block_type=BlockType(data["block_type"]),
             text=str(data.get("text", "")),
@@ -219,6 +229,8 @@ class DocBlock:
             slot_id=str(data.get("slot_id", "")),
             items=[dict(item) for item in data.get("items", [])],
             meta=dict(data.get("meta", {})),
+            source_line=int(raw_line) if raw_line is not None else None,
+            source_end_line=int(raw_end_line) if raw_end_line is not None else None,
         )
 
 

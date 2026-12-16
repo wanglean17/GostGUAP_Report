@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QTabWidget,
+    QTextEdit,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -91,6 +92,7 @@ class MainWindow(QMainWindow):
         self,
         presets_path: Path | str = DEFAULT_PRESETS_PATH,
         imported_tables_dir: Path | str = IMPORTED_TABLES_DIR,
+        pasted_images_dir: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -101,6 +103,9 @@ class MainWindow(QMainWindow):
         self._presets_path = Path(presets_path)
         self._presets: PresetsStore = load_presets(self._presets_path)
         self._imported_tables_dir = Path(imported_tables_dir)
+        self._pasted_images_dir = (
+            Path(pasted_images_dir) if pasted_images_dir is not None else None
+        )
 
         self._project_path: Path | None = None
         self._parse_result: ParseResult | None = None
@@ -263,6 +268,7 @@ class MainWindow(QMainWindow):
             "Вставьте сюда Markdown-текст отчёта (например, сгенерированный по промту с вкладки 5)\n"
             "и нажмите «Разобрать текст»."
         )
+        self.markdown_edit.textChanged.connect(self._clear_markdown_highlight)
         left_layout.addWidget(md_lbl)
         left_layout.addWidget(self.markdown_edit, 1)
         splitter.addWidget(left)
@@ -272,12 +278,15 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(6, 0, 0, 0)
         right_layout.setSpacing(6)
-        tree_lbl = QLabel("Распознанная структура документа (слоты подсвечены)")
+        tree_lbl = QLabel("Распознанная структура документа (нажмите на элемент для перехода)")
         tree_lbl.setObjectName("SectionHint")
         self.structure_tree = QTreeWidget()
         self.structure_tree.setHeaderLabels(["Элемент", "Детали"])
         self.structure_tree.setColumnWidth(0, 260)
         self.structure_tree.setAlternatingRowColors(True)
+        self.structure_tree.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.structure_tree.itemClicked.connect(self._on_structure_item_clicked)
+        self.structure_tree.itemDoubleClicked.connect(self._on_structure_item_clicked)
         right_layout.addWidget(tree_lbl)
         right_layout.addWidget(self.structure_tree, 3)
 
@@ -285,6 +294,9 @@ class MainWindow(QMainWindow):
         warn_lbl.setObjectName("SectionHint")
         self.parser_warnings_list = QListWidget()
         self.parser_warnings_list.setMaximumHeight(110)
+        self.parser_warnings_list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.parser_warnings_list.itemClicked.connect(self._on_parser_warning_clicked)
+        self.parser_warnings_list.itemDoubleClicked.connect(self._on_parser_warning_clicked)
         right_layout.addWidget(warn_lbl)
         right_layout.addWidget(self.parser_warnings_list, 1)
 
@@ -296,9 +308,11 @@ class MainWindow(QMainWindow):
     def _build_assets_tab(self) -> QWidget:
         self.assets_panel = AssetsPanel(
             imported_dir=self._imported_tables_dir,
+            pasted_images_dir=self._pasted_images_dir,
             parent=self,
         )
         self.assets_panel.assets_changed.connect(self._refresh_validation)
+        self.assets_panel.status_message.connect(self._show_status_message)
         return self.assets_panel
 
     def _build_export_tab(self) -> QWidget:
@@ -313,7 +327,7 @@ class MainWindow(QMainWindow):
         self.revalidate_btn.clicked.connect(self._refresh_validation)
         self.export_summary_badge = QLabel("Текст не разобран")
         set_badge_style(self.export_summary_badge, "neutral")
-        top.addWidget(QLabel("Результаты pre-flight проверки (validate_report):"))
+        top.addWidget(QLabel("Результаты pre-flight проверки (нажмите на замечание для перехода):"))
         top.addStretch(1)
         top.addWidget(self.export_summary_badge)
         top.addWidget(self.revalidate_btn)
@@ -321,6 +335,9 @@ class MainWindow(QMainWindow):
 
         self.issues_list = QListWidget()
         self.issues_list.setAlternatingRowColors(True)
+        self.issues_list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.issues_list.itemClicked.connect(self._on_issue_item_clicked)
+        self.issues_list.itemDoubleClicked.connect(self._on_issue_item_clicked)
         layout.addWidget(self.issues_list, 1)
 
         self.build_progress = QProgressBar()
@@ -475,9 +492,24 @@ class MainWindow(QMainWindow):
                     item.setForeground(1, slot_color)
                 parent_item.addChild(item)
 
+            item.setData(0, Qt.ItemDataRole.UserRole, block.source_line)
+            if block.source_line is not None:
+                tip = f"Строка {block.source_line} — нажмите для перехода в редактор"
+                item.setToolTip(0, tip)
+                item.setToolTip(1, tip)
+
         self.structure_tree.expandAll()
 
-        if result.warnings:
+        if result.warning_items:
+            for warn_item in result.warning_items:
+                lw_item = QListWidgetItem(f"⚠ {warn_item}")
+                lw_item.setData(Qt.ItemDataRole.UserRole, warn_item.source_line)
+                if warn_item.source_line is not None:
+                    lw_item.setToolTip(
+                        f"Нажмите для перехода к строке {warn_item.source_line} в редакторе"
+                    )
+                self.parser_warnings_list.addItem(lw_item)
+        elif result.warnings:
             for warn in result.warnings:
                 self.parser_warnings_list.addItem(QListWidgetItem(f"⚠ {warn}"))
         else:
@@ -577,7 +609,19 @@ class MainWindow(QMainWindow):
             self.issues_list.addItem(ok_item)
         else:
             for issue in issues:
-                item = QListWidgetItem(str(issue))
+                line_suffix = (
+                    f" (стр. {issue.source_line})" if issue.source_line is not None else ""
+                )
+                item = QListWidgetItem(f"{issue}{line_suffix}")
+                item.setData(Qt.ItemDataRole.UserRole, issue)
+                if issue.target_tab == "text" and issue.source_line is not None:
+                    item.setToolTip(
+                        f"Нажмите, чтобы перейти к строке {issue.source_line} в тексте отчёта"
+                    )
+                elif issue.target_tab == "assets" and issue.slot_id:
+                    item.setToolTip("Нажмите, чтобы перейти к карточке слота во вкладке «Вложения»")
+                elif issue.target_tab == "title":
+                    item.setToolTip("Нажмите, чтобы перейти на вкладку «Титульный лист и настройки»")
                 if issue.level == IssueLevel.ERROR:
                     item.setForeground(QColor("#FCA7B4"))
                 else:
@@ -585,6 +629,83 @@ class MainWindow(QMainWindow):
                 self.issues_list.addItem(item)
 
         return issues
+
+    # ------------------------------------------------------------------
+    # Навигация по замечаниям и дереву структуры
+    # ------------------------------------------------------------------
+
+    def _show_status_message(self, message: str) -> None:
+        self.statusBar().showMessage(message, 4000)
+
+    def _clear_markdown_highlight(self) -> None:
+        if self.markdown_edit.extraSelections():
+            self.markdown_edit.setExtraSelections([])
+
+    def jump_to_markdown_line(
+        self,
+        line_number: int,
+        level: IssueLevel | None = None,
+    ) -> bool:
+        """Перевести курсор на 1-based строку Markdown и подсветить её."""
+        doc = self.markdown_edit.document()
+        if doc is None or doc.blockCount() == 0:
+            return False
+        block_idx = max(0, min(line_number - 1, doc.blockCount() - 1))
+        block = doc.findBlockByNumber(block_idx)
+        if not block.isValid():
+            return False
+
+        cursor = QTextCursor(block)
+        self.markdown_edit.setTextCursor(cursor)
+        self.markdown_edit.centerCursor()
+        self.markdown_edit.setFocus()
+
+        selection = QTextEdit.ExtraSelection()
+        if level == IssueLevel.ERROR:
+            bg = QColor(239, 68, 68, 72)
+        elif level == IssueLevel.WARNING:
+            bg = QColor(245, 158, 11, 72)
+        else:
+            bg = QColor(59, 130, 246, 68)
+        selection.format.setBackground(bg)
+        selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        selection.cursor = cursor
+        selection.cursor.clearSelection()
+        self.markdown_edit.setExtraSelections([selection])
+        self.statusBar().showMessage(f"Переход к строке {block_idx + 1}", 3000)
+        return True
+
+    def navigate_to_issue(self, issue: ValidationIssue) -> bool:
+        """Перейти к проблемному месту по метаданным ValidationIssue."""
+        if issue.target_tab == "text" and issue.source_line is not None:
+            self.tabs.setCurrentIndex(1)
+            return self.jump_to_markdown_line(issue.source_line, level=issue.level)
+        if issue.target_tab == "assets" and issue.slot_id:
+            self.tabs.setCurrentIndex(2)
+            focused = self.assets_panel.focus_slot(issue.slot_id)
+            if focused:
+                self.statusBar().showMessage(f"Переход к слоту {issue.slot_id}", 3000)
+            return focused
+        if issue.target_tab == "title":
+            self.tabs.setCurrentIndex(0)
+            self.statusBar().showMessage("Переход к настройкам титульного листа", 3000)
+            return True
+        return False
+
+    def _on_issue_item_clicked(self, item: QListWidgetItem) -> None:
+        issue = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(issue, ValidationIssue):
+            self.navigate_to_issue(issue)
+
+    def _on_structure_item_clicked(self, item: QTreeWidgetItem, _column: int = 0) -> None:
+        source_line = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(source_line, int):
+            self.jump_to_markdown_line(source_line)
+
+    def _on_parser_warning_clicked(self, item: QListWidgetItem) -> None:
+        source_line = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(source_line, int):
+            self.jump_to_markdown_line(source_line, level=IssueLevel.WARNING)
 
     def _suggested_docx_name(self) -> str:
         t = self.title_form.get_title_data()

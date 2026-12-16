@@ -21,7 +21,9 @@ class ValidationIssue:
     level: IssueLevel
     message: str
     block_index: int = -1
-    slot_id: str = ""
+    slot_id: str | None = None
+    target_tab: str | None = None
+    source_line: int | None = None
 
     def __str__(self) -> str:
         return f"[{self.level.value}] {self.message}"
@@ -89,33 +91,64 @@ def validate_report(
             files = list(assets.get(b.slot_id, []))
             label = f"{_NAMES[b.block_type]} {b.number}".strip()
             if not files:
-                issues.append(ValidationIssue(
-                    IssueLevel.ERROR, f"Не заполнен слот {what}: {label}", idx, b.slot_id))
+                issues.append(
+                    ValidationIssue(
+                        IssueLevel.ERROR,
+                        f"Не заполнен слот {what}: {label}",
+                        idx,
+                        b.slot_id,
+                        target_tab="assets",
+                        source_line=b.source_line,
+                    )
+                )
             else:
                 for f in files:
                     if not Path(f).is_file():
-                        issues.append(ValidationIssue(
-                            IssueLevel.ERROR, f"Файл слота {what} {label} не найден: {f}",
-                            idx, b.slot_id))
+                        issues.append(
+                            ValidationIssue(
+                                IssueLevel.ERROR,
+                                f"Файл слота {what} {label} не найден: {f}",
+                                idx,
+                                b.slot_id,
+                                target_tab="assets",
+                                source_line=b.source_line,
+                            )
+                        )
         # 2. остатки меток
         for t in _block_texts(b):
             if "[ВСТАВИТЬ" in t.upper():
-                issues.append(ValidationIssue(
-                    IssueLevel.ERROR,
-                    f"Нераспознанная метка вставки в тексте: «{t.strip()[:80]}»", idx))
+                issues.append(
+                    ValidationIssue(
+                        IssueLevel.ERROR,
+                        f"Нераспознанная метка вставки в тексте: «{t.strip()[:80]}»",
+                        idx,
+                        target_tab="text",
+                        source_line=b.source_line,
+                    )
+                )
                 break
         # 3. упоминание в тексте
         if b.block_type in _STEMS and not _has_mention(doc.blocks, idx):
             label = f"{_NAMES[b.block_type]} {b.number}".strip()
-            issues.append(ValidationIssue(
-                IssueLevel.WARNING,
-                f"Перед «{label}» нет упоминания в тексте ({_NAMES[b.block_type].lower()[:5]}...)",
-                idx, b.slot_id))
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Перед «{label}» нет упоминания в тексте ({_NAMES[b.block_type].lower()[:5]}...)",
+                    idx,
+                    b.slot_id or None,
+                    target_tab="text",
+                    source_line=b.source_line,
+                )
+            )
 
     if options.include_references and not doc.references:
-        issues.append(ValidationIssue(
-            IssueLevel.WARNING,
-            "Включён список использованных источников, но источники не найдены в тексте"))
+        issues.append(
+            ValidationIssue(
+                IssueLevel.WARNING,
+                "Включён список использованных источников, но источники не найдены в тексте",
+                target_tab="title",
+            )
+        )
     return issues
 
 

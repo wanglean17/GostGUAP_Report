@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Sequence
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QMouseEvent, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -40,6 +41,7 @@ from core.tables_import import (
 from ui.theme import set_badge_style
 
 IMPORTED_TABLES_DIR = get_data_path("imported_tables")
+_CLIPBOARD_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 _IMAGE_FILTER = "Изображения (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;Все файлы (*.*)"
 _CODE_FILTER = (
@@ -64,6 +66,7 @@ class BaseSlotCard(QFrame):
     """Базовая карточка слота вложения."""
 
     changed = Signal()
+    activated = Signal(str)
 
     def __init__(
         self,
@@ -74,9 +77,12 @@ class BaseSlotCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SlotCard")
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.slot_id = block.slot_id
         self.block = block
         self._files: list[str] = []
+        self._active: bool = False
+        self.setProperty("active", "false")
 
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(12, 10, 12, 10)
@@ -108,6 +114,22 @@ class BaseSlotCard(QFrame):
 
         self._update_card_border(False)
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self.activated.emit(self.slot_id)
+        super().mousePressEvent(event)
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self.setProperty("active", "true" if active else "false")
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
     def _update_card_border(self, filled: bool) -> None:
         self.setProperty("filled", "true" if filled else "false")
         style = self.style()
@@ -131,14 +153,26 @@ class BaseSlotCard(QFrame):
 class FigureSlotCard(BaseSlotCard):
     """Карточка слота рисунка с поддержкой нескольких частей, миниатюр и порядка."""
 
-    def __init__(self, index: int, block: DocBlock, parent: QWidget | None = None) -> None:
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        index: int,
+        block: DocBlock,
+        pasted_images_dir: Path | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(index, block, "Рисунок", parent)
+        self._pasted_images_dir = pasted_images_dir
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self.add_btn = QPushButton("Выбрать файл(ы)...")
         self.add_btn.setProperty("variant", "primary")
         self.add_btn.clicked.connect(self._on_pick_files)
+
+        self.paste_btn = QPushButton("Вставить из буфера (Ctrl+V)")
+        self.paste_btn.clicked.connect(self._on_paste_clicked)
 
         self.up_btn = QPushButton("▲ Вверх")
         self.up_btn.clicked.connect(lambda: self._move_selected(-1))
@@ -151,6 +185,7 @@ class FigureSlotCard(BaseSlotCard):
         self.clear_btn.clicked.connect(self._clear_all)
 
         btn_row.addWidget(self.add_btn)
+        btn_row.addWidget(self.paste_btn)
         btn_row.addWidget(self.up_btn)
         btn_row.addWidget(self.down_btn)
         btn_row.addWidget(self.remove_btn)
@@ -158,16 +193,30 @@ class FigureSlotCard(BaseSlotCard):
         btn_row.addStretch(1)
         self._root.addLayout(btn_row)
 
+        self.feedback_label = QLabel("")
+        self.feedback_label.setObjectName("MutedLabel")
+        self.feedback_label.setWordWrap(True)
+        self.feedback_label.setVisible(False)
+        self._root.addWidget(self.feedback_label)
+
         self.list_widget = QListWidget()
         self.list_widget.setIconSize(QSize(72, 48))
         self.list_widget.setMaximumHeight(150)
         self.list_widget.setAlternatingRowColors(True)
         self.list_widget.currentRowChanged.connect(self._sync_buttons)
+        self.list_widget.itemClicked.connect(lambda _item: self.activated.emit(self.slot_id))
         self._root.addWidget(self.list_widget)
 
         self._refresh_view()
 
+    def _set_feedback(self, message: str) -> None:
+        self.feedback_label.setText(message)
+        self.feedback_label.setVisible(bool(message))
+        if message:
+            self.status_message.emit(message)
+
     def _on_pick_files(self) -> None:
+        self.activated.emit(self.slot_id)
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             f"Выберите изображение для {self.title_label.text()}",
@@ -177,8 +226,75 @@ class FigureSlotCard(BaseSlotCard):
         if not paths:
             return
         self._files.extend(paths)
+        self._set_feedback("")
         self._refresh_view()
         self.changed.emit()
+
+    def _on_paste_clicked(self) -> None:
+        self.activated.emit(self.slot_id)
+        self.paste_from_clipboard()
+
+    def paste_from_clipboard(self) -> bool:
+        """Вставить изображение (растр или файлы) из системного буфера обмена."""
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            self._set_feedback("Буфер обмена недоступен.")
+            return False
+
+        mime = clipboard.mimeData()
+        if mime is not None and mime.hasUrls():
+            local_images: list[str] = []
+            for url in mime.urls():
+                if not url.isLocalFile():
+                    continue
+                path = Path(url.toLocalFile())
+                if path.suffix.lower() in _CLIPBOARD_IMAGE_EXTS and path.is_file():
+                    local_images.append(str(path.resolve()))
+            if local_images:
+                self._files.extend(local_images)
+                self._refresh_view()
+                self._set_feedback(f"Добавлено изображений из буфера: {len(local_images)}")
+                self.changed.emit()
+                return True
+
+        image = QImage()
+        if mime is not None and mime.hasImage():
+            img_data = mime.imageData()
+            if isinstance(img_data, QImage):
+                image = img_data
+            elif isinstance(img_data, QPixmap):
+                image = img_data.toImage()
+        if image.isNull():
+            image = clipboard.image()
+
+        if not image.isNull():
+            target_dir = (
+                self._pasted_images_dir
+                if self._pasted_images_dir is not None
+                else get_data_path("pasted_images")
+            )
+            target_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = "".join(
+                ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in self.slot_id
+            )
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            out_path = target_dir / f"{safe_id}_{ts}.png"
+            counter = 1
+            while out_path.exists():
+                out_path = target_dir / f"{safe_id}_{ts}_{counter}.png"
+                counter += 1
+            if not image.save(str(out_path), "PNG") or not out_path.is_file():
+                self._set_feedback("Не удалось сохранить изображение из буфера обмена.")
+                return False
+            self._files.append(str(out_path.resolve()))
+            self._refresh_view()
+            part_note = f" (часть {len(self._files)})" if len(self._files) > 1 else ""
+            self._set_feedback(f"Вставлен скриншот из буфера: {out_path.name}{part_note}")
+            self.changed.emit()
+            return True
+
+        self._set_feedback("В буфере обмена нет изображения.")
+        return False
 
     def _move_selected(self, delta: int) -> None:
         row = self.list_widget.currentRow()
@@ -522,15 +638,19 @@ class AssetsPanel(QWidget):
     """Панель списка всех слотов вложений (скриншоты, листинги, таблицы)."""
 
     assets_changed = Signal()
+    status_message = Signal(str)
 
     def __init__(
         self,
         imported_dir: Path = IMPORTED_TABLES_DIR,
+        pasted_images_dir: Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._imported_dir = imported_dir
+        self._pasted_images_dir = pasted_images_dir
         self._cards: dict[str, BaseSlotCard] = {}
+        self._active_slot_id: str | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -557,8 +677,13 @@ class AssetsPanel(QWidget):
         self.scroll_area.setWidget(self.container)
         root.addWidget(self.scroll_area, 1)
 
+        self._paste_shortcut = QShortcut(QKeySequence.StandardKey.Paste, self)
+        self._paste_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._paste_shortcut.activated.connect(self.paste_into_active_figure)
+
     def _clear_cards(self) -> None:
         self._cards.clear()
+        self._active_slot_id = None
         while self.cards_layout.count() > 0:
             item = self.cards_layout.takeAt(0)
             widget = item.widget()
@@ -594,7 +719,13 @@ class AssetsPanel(QWidget):
 
         for idx, block in enumerate(slot_blocks, start=1):
             if block.block_type == BlockType.FIGURE:
-                card: BaseSlotCard = FigureSlotCard(idx, block, self.container)
+                card: BaseSlotCard = FigureSlotCard(
+                    idx,
+                    block,
+                    pasted_images_dir=self._pasted_images_dir,
+                    parent=self.container,
+                )
+                card.status_message.connect(self.status_message.emit)
             elif block.block_type == BlockType.EXTERNAL_LISTING:
                 card = ListingSlotCard(idx, block, self.container)
             else:
@@ -603,11 +734,54 @@ class AssetsPanel(QWidget):
             if block.slot_id in existing:
                 card.set_files(existing[block.slot_id], emit_signal=False)
             card.changed.connect(self._on_card_changed)
+            card.activated.connect(self.set_active_slot)
             self._cards[block.slot_id] = card
             self.cards_layout.addWidget(card)
 
         self.cards_layout.addStretch(1)
         self._update_summary()
+
+    def set_active_slot(self, slot_id: str | None) -> None:
+        if self._active_slot_id and self._active_slot_id in self._cards:
+            self._cards[self._active_slot_id].set_active(False)
+        if slot_id and slot_id in self._cards:
+            self._active_slot_id = slot_id
+            self._cards[slot_id].set_active(True)
+        else:
+            self._active_slot_id = None
+
+    def active_slot_id(self) -> str | None:
+        return self._active_slot_id
+
+    def focus_slot(self, slot_id: str) -> bool:
+        card = self._cards.get(slot_id)
+        if card is None:
+            return False
+        self.set_active_slot(slot_id)
+        self.scroll_area.ensureWidgetVisible(card, 20, 20)
+        card.setFocus()
+        return True
+
+    def paste_into_active_figure(self) -> bool:
+        """Вставить изображение из буфера в активный (или первый незаполненный) слот FIGURE."""
+        target: FigureSlotCard | None = None
+        if self._active_slot_id:
+            active_card = self._cards.get(self._active_slot_id)
+            if isinstance(active_card, FigureSlotCard):
+                target = active_card
+        if target is None:
+            figure_cards = [c for c in self._cards.values() if isinstance(c, FigureSlotCard)]
+            for card in figure_cards:
+                if not card.files():
+                    target = card
+                    break
+            if target is None and figure_cards:
+                target = figure_cards[0]
+        if target is None:
+            self.status_message.emit("В отчёте нет слотов рисунков для вставки изображения.")
+            return False
+        self.focus_slot(target.slot_id)
+        return target.paste_from_clipboard()
 
     def _on_card_changed(self) -> None:
         self._update_summary()

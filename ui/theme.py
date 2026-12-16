@@ -111,6 +111,11 @@ QFrame#SlotCard[filled="false"] {
     border: 1px solid #7C4E1D;
 }
 
+QFrame#SlotCard[active="true"] {
+    border: 2px solid #5893FF;
+    background-color: #1F2634;
+}
+
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {
     background-color: #101318;
     color: #EEF2F8;
