@@ -23,6 +23,7 @@ OFFICIAL_HEADER_LINES: tuple[str, ...] = (
     "федеральное государственное автономное образовательное учреждение высшего образования",
     "«САНКТ-ПЕТЕРБУРГСКИЙ ГОСУДАРСТВЕННЫЙ УНИВЕРСИТЕТ АЭРОКОСМИЧЕСКОГО ПРИБОРОСТРОЕНИЯ»",
 )
+OFFICIAL_HEADER_FONT_SIZES: tuple[float, ...] = (12.0, 12.0, 10.0)
 
 
 def _remove_leading_empty_paragraphs(doc: DocxDocument) -> None:
@@ -80,7 +81,7 @@ def _normalize_course_label(label: str) -> str:
     return clean
 
 
-def _style_header_paragraph(paragraph: Paragraph, text: str, size_pt: float = 11.0) -> None:
+def _style_header_paragraph(paragraph: Paragraph, text: str, size_pt: float = 12.0) -> None:
     """Format an official header line centered in Times New Roman."""
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     pf = paragraph.paragraph_format
@@ -99,6 +100,15 @@ def _style_header_paragraph(paragraph: Paragraph, text: str, size_pt: float = 11
             rpr.insert(0, rfonts)
         for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
             rfonts.set(qn(attr), "Times New Roman")
+        sz_el = rpr.find(qn("w:sz"))
+        sz_cs = rpr.find(qn("w:szCs"))
+        if sz_cs is None:
+            sz_cs = OxmlElement("w:szCs")
+            if sz_el is not None:
+                sz_el.addnext(sz_cs)
+            else:
+                rpr.append(sz_cs)
+        sz_cs.set(qn("w:val"), str(int(round(size_pt * 2))))
 
 
 def _paragraph_has_page_break(paragraph: Paragraph) -> bool:
@@ -155,10 +165,14 @@ def build_title_document(
     # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
     if is_official and doc.paragraphs:
         header_para = doc.paragraphs[0]
-        for line in OFFICIAL_HEADER_LINES[:-1]:
+        for line, size_pt in zip(OFFICIAL_HEADER_LINES[:-1], OFFICIAL_HEADER_FONT_SIZES[:-1]):
             p = header_para.insert_paragraph_before("")
-            _style_header_paragraph(p, line, size_pt=11.0)
-        _style_header_paragraph(header_para, OFFICIAL_HEADER_LINES[-1], size_pt=11.0)
+            _style_header_paragraph(p, line, size_pt=size_pt)
+        _style_header_paragraph(
+            header_para,
+            OFFICIAL_HEADER_LINES[-1],
+            size_pt=OFFICIAL_HEADER_FONT_SIZES[-1],
+        )
 
     # 1. Department
     dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
@@ -168,15 +182,15 @@ def build_title_document(
             f"КАФЕДРА № {department}",
         )
         if is_official:
-            dept_para.paragraph_format.space_before = Pt(12)
+            dept_para.paragraph_format.space_before = Pt(10)
 
     if is_official:
         grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
         if grade_para is not None:
-            grade_para.paragraph_format.space_before = Pt(28)
+            grade_para.paragraph_format.space_before = Pt(22)
         done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
         if done_para is not None:
-            done_para.paragraph_format.space_before = Pt(48)
+            done_para.paragraph_format.space_before = Pt(40)
 
     # 2. Teacher block (table 0)
     teacher_tbl = doc.tables[0]
@@ -233,7 +247,7 @@ def build_title_document(
             city_para,
             f"Санкт-Петербург {year}",
         )
-        max_city_sb = Pt(36) if is_official else Pt(66)
+        max_city_sb = Pt(30) if is_official else Pt(66)
         if city_para.paragraph_format.space_before is None or city_para.paragraph_format.space_before > max_city_sb:
             city_para.paragraph_format.space_before = max_city_sb
 

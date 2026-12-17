@@ -35,12 +35,16 @@ _SLOT_TYPES = {
     BlockType.EXTERNAL_TABLE: "таблицы",
 }
 _STEMS = {
-    BlockType.FIGURE: r"(?:рисунк\w*|рис\.)",
-    BlockType.TABLE: r"таблиц\w*",
-    BlockType.EXTERNAL_TABLE: r"таблиц\w*",
-    BlockType.LISTING: r"листинг\w*",
-    BlockType.EXTERNAL_LISTING: r"листинг\w*",
+    BlockType.FIGURE: r"(?:рисунк[а-яё]*|рис\.)",
+    BlockType.TABLE: r"(?:таблиц[а-яё]*|табл\.)",
+    BlockType.EXTERNAL_TABLE: r"(?:таблиц[а-яё]*|табл\.)",
+    BlockType.LISTING: r"листинг[а-яё]*",
+    BlockType.EXTERNAL_LISTING: r"листинг[а-яё]*",
 }
+_NUM_TOKEN = r"\d+(?:\.\d+)*"
+_REF_SEP = r"(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+)"
+_NUM_SEQ = rf"(?:№\s*)?{_NUM_TOKEN}(?:{_REF_SEP}{_NUM_TOKEN})*"
+_PAIR_SPLIT_RE = re.compile(rf"({_NUM_TOKEN})|([-–—])")
 _NAMES = {
     BlockType.FIGURE: "Рисунок",
     BlockType.TABLE: "Таблица",
@@ -58,6 +62,45 @@ def _block_texts(b: DocBlock) -> list[str]:
     return texts
 
 
+def _expand_range(start: str, end: str) -> set[str]:
+    """Развернуть диапазон номеров вида 1–3 или 5.1–5.4 в множество номеров."""
+    result = {start, end}
+    if start.isdigit() and end.isdigit():
+        a, b = int(start), int(end)
+        if 0 <= b - a <= 50:
+            result.update(str(v) for v in range(a, b + 1))
+        return result
+    if "." in start and "." in end:
+        p1, n1 = start.rsplit(".", 1)
+        p2, n2 = end.rsplit(".", 1)
+        if p1 == p2 and n1.isdigit() and n2.isdigit():
+            a, b = int(n1), int(n2)
+            if 0 <= b - a <= 50:
+                result.update(f"{p1}.{v}" for v in range(a, b + 1))
+    return result
+
+
+def _extract_mentioned_numbers(text: str, stem: str) -> set[str]:
+    """Извлечь все номера объектов (включая пары, перечисления и диапазоны) после stem."""
+    ref_re = re.compile(rf"(?<!\w){stem}\s*(?P<nums>{_NUM_SEQ})", re.IGNORECASE)
+    mentioned: set[str] = set()
+    for match in ref_re.finditer(text):
+        nums_str = match.group("nums")
+        last_num: str | None = None
+        pending_range = False
+        for part in _PAIR_SPLIT_RE.finditer(nums_str):
+            num, dash = part.group(1), part.group(2)
+            if num is not None:
+                mentioned.add(num)
+                if pending_range and last_num is not None:
+                    mentioned.update(_expand_range(last_num, num))
+                    pending_range = False
+                last_num = num
+            elif dash is not None and last_num is not None:
+                pending_range = True
+    return mentioned
+
+
 def _has_mention(
     blocks: Sequence[DocBlock],
     idx: int,
@@ -65,21 +108,23 @@ def _has_mention(
 ) -> bool:
     block = blocks[idx]
     stem = _STEMS[block.block_type]
-    candidates: list[str] = []
+    candidates: set[str] = set()
     if expected_number:
-        candidates.append(expected_number)
-    if block.number and block.number not in candidates:
-        candidates.append(block.number)
-    if candidates:
-        num_alt = "|".join(re.escape(c) for c in candidates)
-        pattern = re.compile(rf"{stem}\s*(?:{num_alt})(?![\d])", re.IGNORECASE)
-    else:
-        pattern = re.compile(stem, re.IGNORECASE)
+        candidates.add(expected_number.strip())
+    if block.number:
+        candidates.add(block.number.strip())
+    stem_only_re = re.compile(rf"(?<!\w){stem}", re.IGNORECASE)
+
     for k in range(idx - 1, -1, -1):
         prev = blocks[k]
         if prev.block_type in _HEADINGS:
             break
-        if prev.block_type in _TEXT_TYPES and pattern.search(prev.text):
+        if prev.block_type not in _TEXT_TYPES:
+            continue
+        if candidates:
+            if _extract_mentioned_numbers(prev.text, stem) & candidates:
+                return True
+        elif stem_only_re.search(prev.text):
             return True
     return False
 

@@ -218,9 +218,9 @@ def test_validator_slots_and_mentions(parsed, tmp_path):
     warns = [i.message for i in issues if i.level == IssueLevel.WARNING]
     assert not any("Таблица 1" in w or "Листинг 1" in w for w in warns)  # таблица и листинг упомянуты
     assert any("Таблица 2" in w for w in warns)  # внешняя таблица без упоминания
-    # рисунки упомянуты «на рисунках 1 и 2»? номер 2 не рядом со словом -> предупреждение
-    assert any("Рисунок 2" in w for w in warns)
+    # рисунки упомянуты парной ссылкой «на рисунках 1 и 2» -> предупреждений быть не должно
     assert not any("Рисунок 1" in w for w in warns)
+    assert not any("Рисунок 2" in w for w in warns)
     bad = validate_report(doc, {"figure_1": [str(tmp_path / "nope.png")]})
     assert any("не найден" in i.message for i in bad)
 

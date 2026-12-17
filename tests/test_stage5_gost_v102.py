@@ -12,6 +12,7 @@ import pytest
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
+from docx.shared import Pt
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
@@ -112,8 +113,12 @@ def test_title_page_no_auto_quotes_space_after_no_and_header_modes(tmp_path: Pat
     official_doc = build_title_document(title, include_page_break=True, header_mode="official")
     top_texts = [p.text for p in official_doc.paragraphs[:3]]
     assert top_texts == list(OFFICIAL_HEADER_LINES)
-    for p in official_doc.paragraphs[:3]:
+    expected_sizes = [Pt(12), Pt(12), Pt(10)]
+    for p, expected_size in zip(official_doc.paragraphs[:3], expected_sizes):
         assert p.alignment == WD_ALIGN_PARAGRAPH.CENTER
+        assert p.runs
+        assert all(r.font.size == expected_size for r in p.runs)
+        assert all(r.font.name == "Times New Roman" for r in p.runs)
     assert any("КАФЕДРА № 41" == p.text for p in official_doc.paragraphs)
     assert any("Санкт-Петербург 2026" in p.text for p in official_doc.paragraphs)
     assert sum(1 for br in official_doc.element.findall(".//" + qn("w:br")) if br.get(qn("w:type")) == "page") == 1
@@ -362,5 +367,217 @@ def test_prompt_tab_auto_syncs_options_from_tab1(qapp: QApplication, tmp_path: P
         assert "Листинг 5.1" in updated
         assert "(5.1)" in updated
         assert "## ЗАКЛЮЧЕНИЕ" in updated
+    finally:
+        win.close()
+
+
+# --------------------------------------------------------------------------
+# 8. Автосинхронизация ссылок (continuous <-> by_lab) без порчи кода
+# --------------------------------------------------------------------------
+
+
+def test_auto_sync_references_by_lab_to_continuous_preserves_code() -> None:
+    md = (
+        "## 1 Эксперимент\n\n"
+        "Сводка приведена в таблице 5.1, табл. 5.2, в таблицах 5.3 и 5.4, а также таблицы 5.1–5.4. "
+        "Код показан в листинге 5.1, в листингах 5.3 и 5.4 и листинги 5.1–5.2. "
+        "Оценка (5.2) следует из (5.1), а инлайн-код `таблица 5.1 и листинг 5.1 и (5.2)` не меняется.\n\n"
+        "- В пункте списка упоминается таблица 5.2, листинг 5.2 и формула (5.2).\n\n"
+        "Таблица 5.1 – Первая\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+        "Таблица 5.2 – Вторая\n\n| A | B |\n|---|---|\n| 3 | 4 |\n\n"
+        "Таблица 5.3 – Третья\n\n| A | B |\n|---|---|\n| 5 | 6 |\n\n"
+        "Таблица 5.4 – Четвёртая\n\n| A | B |\n|---|---|\n| 7 | 8 |\n\n"
+        "Листинг 5.1 – Код 1\n\n```python\n# таблица 5.1, листинг 5.1, (5.2)\nx = 1\n```\n\n"
+        "Листинг 5.2 – Код 2\n\n```python\ny = 2\n```\n\n"
+        "Листинг 5.3 – Код 3\n\n```python\nz = 3\n```\n\n"
+        "Листинг 5.4 – Код 4\n\n```python\nw = 4\n```\n\n"
+        "$$ a = b + c \\qquad (5.1) $$\n\n"
+        "$$ y = \\frac{a}{b} \\qquad (5.2) $$\n"
+    )
+    parsed = parse_markdown(md, work_num="5")
+    parsed.document.title.work_number = "5"
+    parsed.document.options = ReportOptions(numbering_mode="continuous")
+
+    doc = build_report_document(parsed.document)
+    body = next(p.text for p in doc.paragraphs if p.text.startswith("Сводка приведена"))
+    assert "в таблице 1" in body
+    assert "табл. 2" in body
+    assert "в таблицах 3 и 4" in body
+    assert "таблицы 1–4" in body
+    assert "в листинге 1" in body
+    assert "в листингах 3 и 4" in body
+    assert "листинги 1–2" in body
+    assert "Оценка (2) следует из (1)" in body
+    # Инлайн-код не затронут
+    assert "таблица 5.1 и листинг 5.1 и (5.2)" in body
+
+    list_para = next(p.text for p in doc.paragraphs if "В пункте списка" in p.text)
+    assert "таблица 2, листинг 2 и формула (2)" in list_para
+
+    # Код внутри листинга не затронут
+    cap = next(p for p in doc.paragraphs if p.text == "Листинг 1 – Код 1")
+    code_text = "".join(cap._p.getnext().itertext())
+    assert "# таблица 5.1, листинг 5.1, (5.2)" in code_text
+
+
+def test_auto_sync_references_continuous_to_by_lab_context_and_code() -> None:
+    md = (
+        "## 1 Обратный перевод\n\n"
+        "В таблице 1 и в таблицах 1 и 2 сведены данные, а в листинге 1 и листингах 1–2 дан код. "
+        "По формуле (1) и соотношению (2) получаем ответ. "
+        "Вариант (2) без контекста и функция f(2) не трогаются, как и `таблица 1 и (2)`.\n\n"
+        "Зависимость задаётся в виде (2):\n\n"
+        "Таблица 1 – Первая\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+        "Таблица 2 – Вторая\n\n| A | B |\n|---|---|\n| 3 | 4 |\n\n"
+        "Листинг 1 – Код 1\n\n```python\n# таблица 1, (2)\na = 1\n```\n\n"
+        "Листинг 2 – Код 2\n\n```python\nb = 2\n```\n\n"
+        "$$ x = 1 \\qquad (1) $$\n\n"
+        "$$ y = \\frac{x}{2} \\qquad (2) $$\n"
+    )
+    parsed = parse_markdown(md, work_num="5")
+    parsed.document.title.work_number = "5"
+    parsed.document.options = ReportOptions(numbering_mode="by_lab")
+
+    doc = build_report_document(parsed.document)
+    body = next(p.text for p in doc.paragraphs if p.text.startswith("В таблице "))
+    assert "В таблице 5.1 и в таблицах 5.1 и 5.2" in body
+    assert "в листинге 5.1 и листингах 5.1–5.2" in body
+    assert "По формуле (5.1) и соотношению (5.2)" in body
+    assert "Вариант (2) без контекста" in body
+    assert "f(2)" in body
+    assert "таблица 1 и (2)" in body
+
+    end_para = next(p.text for p in doc.paragraphs if p.text.startswith("Зависимость задаётся"))
+    assert end_para == "Зависимость задаётся в виде (5.2):"
+
+    cap = next(p for p in doc.paragraphs if p.text == "Листинг 5.1 – Код 1")
+    code_text = "".join(cap._p.getnext().itertext())
+    assert "# таблица 1, (2)" in code_text
+
+
+# --------------------------------------------------------------------------
+# 9. Валидатор: переключение numbering_mode и парные/диапазонные ссылки
+# --------------------------------------------------------------------------
+
+
+def test_validator_no_false_warnings_on_numbering_switch_and_paired_refs(tmp_path: Path) -> None:
+    md = (
+        "## 1 Реализация\n\n"
+        "Основные параметры приведены в таблицах 5.1–5.2.\n\n"
+        "Таблица 5.1 – Первая\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+        "Таблица 5.2 – Вторая\n\n| A | B |\n|---|---|\n| 3 | 4 |\n\n"
+        "Алгоритм показан в листингах 5.3 и 5.4.\n\n"
+        "Листинг 5.3 – Первый модуль\n\n```python\nx = 1\n```\n\n"
+        "Листинг 5.4 – Второй модуль\n\n```python\ny = 2\n```\n\n"
+        "Скриншоты показаны на рисунках 1 и 2.\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ — Рисунок 1 – Окно 1]\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ — Рисунок 2 – Окно 2]\n"
+    )
+    img1 = _make_png(tmp_path / "f1.png")
+    img2 = _make_png(tmp_path / "f2.png")
+    assets = {"figure_1": [img1], "figure_2": [img2]}
+
+    parsed = parse_markdown(md, work_num="5")
+    parsed.document.title.work_number = "5"
+
+    # В режиме continuous (автосинхронизация 5.x -> 1..2) ложных WARNING быть не должно
+    issues_c = validate_report(
+        parsed.document,
+        assets=assets,
+        options=ReportOptions(numbering_mode="continuous"),
+    )
+    assert not issues_c
+
+    # И в режиме by_lab ложных WARNING быть не должно
+    issues_l = validate_report(
+        parsed.document,
+        assets=assets,
+        options=ReportOptions(numbering_mode="by_lab"),
+    )
+    assert not issues_l
+
+    # Если второй листинг реально не упомянут, предупреждение должно остаться
+    md_missing_second = (
+        "## 1 Реализация\n\n"
+        "Показано только в листинге 5.1.\n\n"
+        "Листинг 5.1 – Первый\n\n```python\nx = 1\n```\n\n"
+        "Листинг 5.2 – Неупомянутый\n\n```python\ny = 2\n```\n"
+    )
+    parsed_miss = parse_markdown(md_missing_second, work_num="5")
+    parsed_miss.document.title.work_number = "5"
+    warns_miss = [
+        i.message
+        for i in validate_report(
+            parsed_miss.document,
+            options=ReportOptions(numbering_mode="continuous"),
+        )
+        if i.level == IssueLevel.WARNING
+    ]
+    assert not any("Листинг 1" in w for w in warns_miss)
+    assert any("Листинг 2" in w for w in warns_miss)
+
+
+# --------------------------------------------------------------------------
+# 10. Вкладка 2: согласование статуса парсера и замечаний валидатора ГОСТ
+# --------------------------------------------------------------------------
+
+
+def test_tab2_parser_warnings_reflects_validator_issues(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    win = MainWindow(
+        presets_path=tmp_path / "presets.json",
+        imported_tables_dir=tmp_path / "tables",
+    )
+    try:
+        # 1) Синтаксических ошибок парсера нет, но есть замечания валидатора (неупомянутая таблица)
+        md_val_only = (
+            "## 1 Раздел\n\n"
+            "Текст без ссылки.\n\n"
+            "Таблица 1 – Данные\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+        )
+        win.markdown_edit.setPlainText(md_val_only)
+        win.parse_current_markdown()
+
+        items = [
+            win.parser_warnings_list.item(i).text()
+            for i in range(win.parser_warnings_list.count())
+        ]
+        assert len(items) == 1
+        assert items[0] == "Ошибок парсера нет. Замечаний валидатора ГОСТ: 1 (см. вкладку 4)."
+
+        # 2) Есть и предупреждение парсера, и замечания валидатора
+        md_both = (
+            "## 1 Раздел\n\n"
+            "[ВСТАВИТЬ НЕИЗВЕСТНОЕ]\n\n"
+            "Таблица 1 – Данные\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+        )
+        win.markdown_edit.setPlainText(md_both)
+        win.parse_current_markdown()
+
+        items_both = [
+            win.parser_warnings_list.item(i).text()
+            for i in range(win.parser_warnings_list.count())
+        ]
+        assert any(t.startswith("⚠ ") for t in items_both)
+        assert any(
+            t == f"Замечаний валидатора ГОСТ: {len(win._last_issues)} (см. вкладку 4)."
+            for t in items_both
+        )
+
+        # 3) Нет ни ошибок парсера, ни замечаний валидатора
+        md_clean = (
+            "## 1 Раздел\n\n"
+            "В таблице 1 показаны данные.\n\n"
+            "Таблица 1 – Данные\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+        )
+        win.markdown_edit.setPlainText(md_clean)
+        win.parse_current_markdown()
+
+        items_clean = [
+            win.parser_warnings_list.item(i).text()
+            for i in range(win.parser_warnings_list.count())
+        ]
+        assert items_clean == ["Предупреждений парсера нет."]
     finally:
         win.close()

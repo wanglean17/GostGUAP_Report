@@ -495,8 +495,17 @@ class MainWindow(QMainWindow):
                 item.setToolTip(1, tip)
 
         self.structure_tree.expandAll()
+        self._update_parser_warnings_list()
 
+    def _update_parser_warnings_list(self) -> None:
+        self.parser_warnings_list.clear()
+        result = self._parse_result
+        if result is None:
+            return
+
+        has_parser_warnings = False
         if result.warning_items:
+            has_parser_warnings = True
             for warn_item in result.warning_items:
                 lw_item = QListWidgetItem(f"⚠ {warn_item}")
                 lw_item.setData(Qt.ItemDataRole.UserRole, warn_item.source_line)
@@ -506,10 +515,36 @@ class MainWindow(QMainWindow):
                     )
                 self.parser_warnings_list.addItem(lw_item)
         elif result.warnings:
+            has_parser_warnings = True
             for warn in result.warnings:
                 self.parser_warnings_list.addItem(QListWidgetItem(f"⚠ {warn}"))
-        else:
-            self.parser_warnings_list.addItem(QListWidgetItem("Предупреждений парсера нет."))
+
+        validator_count = len(self._last_issues)
+        if not has_parser_warnings:
+            if validator_count > 0:
+                info_item = QListWidgetItem(
+                    f"Ошибок парсера нет. Замечаний валидатора ГОСТ: {validator_count} (см. вкладку 4)."
+                )
+                info_item.setData(Qt.ItemDataRole.UserRole, "open_export_tab")
+                info_item.setToolTip(
+                    "Нажмите, чтобы перейти на вкладку 4 (Проверка и сборка DOCX)"
+                )
+                info_item.setForeground(QColor("#FAD177"))
+                self.parser_warnings_list.addItem(info_item)
+            else:
+                self.parser_warnings_list.addItem(
+                    QListWidgetItem("Предупреждений парсера нет.")
+                )
+        elif validator_count > 0:
+            info_item = QListWidgetItem(
+                f"Замечаний валидатора ГОСТ: {validator_count} (см. вкладку 4)."
+            )
+            info_item.setData(Qt.ItemDataRole.UserRole, "open_export_tab")
+            info_item.setToolTip(
+                "Нажмите, чтобы перейти на вкладку 4 (Проверка и сборка DOCX)"
+            )
+            info_item.setForeground(QColor("#FAD177"))
+            self.parser_warnings_list.addItem(info_item)
 
     @staticmethod
     def _describe_block(block: DocBlock) -> tuple[str, str, bool]:
@@ -578,6 +613,7 @@ class MainWindow(QMainWindow):
             self.issues_list.addItem(
                 QListWidgetItem("Перейдите на вкладку «Текст отчёта» и нажмите «Разобрать текст».")
             )
+            self._update_parser_warnings_list()
             return []
 
         assets = self.assets_panel.get_assets()
@@ -624,6 +660,7 @@ class MainWindow(QMainWindow):
                     item.setForeground(QColor("#FAD177"))
                 self.issues_list.addItem(item)
 
+        self._update_parser_warnings_list()
         return issues
 
     # ------------------------------------------------------------------
@@ -699,9 +736,11 @@ class MainWindow(QMainWindow):
             self.jump_to_markdown_line(source_line)
 
     def _on_parser_warning_clicked(self, item: QListWidgetItem) -> None:
-        source_line = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(source_line, int):
-            self.jump_to_markdown_line(source_line, level=IssueLevel.WARNING)
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, int):
+            self.jump_to_markdown_line(data, level=IssueLevel.WARNING)
+        elif data == "open_export_tab":
+            self.tabs.setCurrentIndex(3)
 
     def _suggested_docx_name(self) -> str:
         t = self.title_form.get_title_data()

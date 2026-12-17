@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -62,6 +63,31 @@ _BULLET_MARKERS = {
 
 _TEXTISH = {"paragraph", "list", "formula"}
 _PIL_NATIVE = {"PNG", "JPEG", "GIF", "BMP", "TIFF"}
+
+_REF_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+_REF_NUM_SEQ = (
+    r"(?:№\s*)?\d+(?:\.\d+)*"
+    r"(?:(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+)\d+(?:\.\d+)*)*"
+)
+_TABLE_REF_RE = re.compile(
+    rf"(?P<prefix>(?<!\w)(?:таблиц[а-яё]*\s+|табл\.\s*))(?P<nums>{_REF_NUM_SEQ})",
+    re.IGNORECASE,
+)
+_LISTING_REF_RE = re.compile(
+    rf"(?P<prefix>(?<!\w)листинг[а-яё]*\s+)(?P<nums>{_REF_NUM_SEQ})",
+    re.IGNORECASE,
+)
+_FORMULA_REF_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
+_FORMULA_CONTEXT_RE = re.compile(
+    r"(?<!\w)(?:формул|выражен|соотношен|уравнен|оцено?к|услови|правил|"
+    r"сложност|равенств|неравенств|зависимост|границ)[а-яё]*",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bсм)(?<!\bср)(?<!\bнапр)(?<!\bт\.е)(?<!\bт\.д)[.!?;]\s+|\n",
+    re.IGNORECASE,
+)
+_PARA_END_PUNCT_RE = re.compile(r"^\s*[:.]\s*$")
 
 
 class ReportBuildError(Exception):
@@ -436,8 +462,115 @@ class _Builder:
         self.formula_counter = 0
         self.list_counters: dict[int, int] = {1: 0, 2: 0}
         self.toc_mode = report.options.include_toc
+        (
+            self.table_num_map,
+            self.listing_num_map,
+            self.formula_num_map,
+        ) = self._build_number_maps()
 
     # -- состояние ---------------------------------------------------------
+
+    def _format_object_number(self, idx: int) -> str:
+        if self.options.numbering_mode == "by_lab":
+            work = (self.report.title.work_number or "1").strip()
+            return f"{work}.{idx}"
+        return str(idx)
+
+    def _build_number_maps(
+        self,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        """Предварительный проход: карты перенумерации old_num -> new_num."""
+        table_map: dict[str, str] = {}
+        listing_map: dict[str, str] = {}
+        formula_map: dict[str, str] = {}
+        t_idx = 0
+        l_idx = 0
+        f_idx = 0
+
+        for block in self.report.blocks:
+            bt = block.block_type
+            old_num = (block.number or "").strip()
+            if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                t_idx += 1
+                new_num = self._format_object_number(t_idx)
+                if old_num and old_num != new_num and old_num not in table_map:
+                    table_map[old_num] = new_num
+            elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                l_idx += 1
+                new_num = self._format_object_number(l_idx)
+                if old_num and old_num != new_num and old_num not in listing_map:
+                    listing_map[old_num] = new_num
+            elif bt == BlockType.FORMULA_BLOCK and old_num:
+                f_idx += 1
+                new_num = self._format_object_number(f_idx)
+                if old_num != new_num and old_num not in formula_map:
+                    formula_map[old_num] = new_num
+
+        return table_map, listing_map, formula_map
+
+    def _rewrite_object_refs(
+        self,
+        text: str,
+        pattern: re.Pattern[str],
+        num_map: dict[str, str],
+    ) -> str:
+        if not num_map:
+            return text
+
+        def _repl(match: re.Match[str]) -> str:
+            nums = _REF_NUM_TOKEN_RE.sub(
+                lambda nm: num_map.get(nm.group(0), nm.group(0)),
+                match.group("nums"),
+            )
+            return f"{match.group('prefix')}{nums}"
+
+        return pattern.sub(_repl, text)
+
+    def _rewrite_formula_refs(
+        self,
+        text: str,
+        *,
+        prefix_before: str = "",
+        suffix_after: str = "",
+    ) -> str:
+        if not self.formula_num_map:
+            return text
+
+        def _repl(match: re.Match[str]) -> str:
+            old_num = match.group("num")
+            new_num = self.formula_num_map.get(old_num)
+            if new_num is None:
+                return match.group(0)
+            if "." in old_num:
+                return f"({new_num})"
+            before_full = prefix_before + text[: match.start()]
+            current_sentence = _SENTENCE_SPLIT_RE.split(before_full)[-1]
+            if _FORMULA_CONTEXT_RE.search(current_sentence):
+                return f"({new_num})"
+            after_full = text[match.end() :] + suffix_after
+            if _PARA_END_PUNCT_RE.match(after_full):
+                return f"({new_num})"
+            return match.group(0)
+
+        return _FORMULA_REF_RE.sub(_repl, text)
+
+    def _rewrite_references(
+        self,
+        text: str,
+        *,
+        prefix_before: str = "",
+        suffix_after: str = "",
+    ) -> str:
+        if not (self.table_num_map or self.listing_num_map or self.formula_num_map):
+            return text
+        text = self._rewrite_object_refs(text, _TABLE_REF_RE, self.table_num_map)
+        text = self._rewrite_object_refs(text, _LISTING_REF_RE, self.listing_num_map)
+        text = self._rewrite_formula_refs(
+            text,
+            prefix_before=prefix_before,
+            suffix_after=suffix_after,
+        )
+        return text
 
     def _fix_dashes(self, text: str) -> str:
         return _apply_em_dash(text, self.options.em_dash_mode)
@@ -454,10 +587,7 @@ class _Builder:
             idx = self.formula_counter
         else:
             raise ValueError(f"Unknown object kind: {kind}")
-        if self.options.numbering_mode == "by_lab":
-            work = (self.report.title.work_number or "1").strip()
-            return f"{work}.{idx}"
-        return str(idx)
+        return self._format_object_number(idx)
 
     def _mark(self, kind: str) -> None:
         self.last_kind = kind
@@ -520,8 +650,22 @@ class _Builder:
         tokens: list[dict[str, Any]],
         *,
         bold: bool | None = None,
+        rewrite_refs: bool = False,
     ) -> None:
-        for tok in tokens:
+        token_texts: list[str] = []
+        if rewrite_refs:
+            for tok in tokens:
+                kind = tok.get("type")
+                if kind == "hyperlink":
+                    token_texts.append(tok.get("text") or tok.get("url", ""))
+                elif kind == "math":
+                    token_texts.append(" [math] ")
+                elif tok.get("code"):
+                    token_texts.append(" [code] ")
+                else:
+                    token_texts.append(tok.get("text", ""))
+
+        for idx, tok in enumerate(tokens):
             kind = tok.get("type")
             if kind == "hyperlink":
                 self._add_hyperlink(paragraph, tok["url"], tok.get("text") or tok["url"])
@@ -534,6 +678,12 @@ class _Builder:
             else:
                 text = tok.get("text", "")
                 if not tok.get("code"):
+                    if rewrite_refs:
+                        text = self._rewrite_references(
+                            text,
+                            prefix_before="".join(token_texts[:idx]),
+                            suffix_after="".join(token_texts[idx + 1 :]),
+                        )
                     text = self._fix_dashes(text)
                 _add_run(
                     paragraph,
@@ -542,11 +692,18 @@ class _Builder:
                     bold=bold,
                 )
 
-    def _add_inlines(self, paragraph, block: DocBlock, *, bold: bool | None = None) -> None:
+    def _add_inlines(
+        self,
+        paragraph,
+        block: DocBlock,
+        *,
+        bold: bool | None = None,
+        rewrite_refs: bool = False,
+    ) -> None:
         tokens = block.meta.get("inlines")
         if not tokens:
             tokens = [{"type": "text", "text": block.text, "italic": False}]
-        self._add_inline_tokens(paragraph, tokens, bold=bold)
+        self._add_inline_tokens(paragraph, tokens, bold=bold, rewrite_refs=rewrite_refs)
 
     def _add_cell_inlines(self, paragraph, raw_text: str) -> None:
         """Разобрать и вставить инлайн-разметку и формулы внутри ячейки таблицы."""
@@ -649,7 +806,7 @@ class _Builder:
         p = self._new_paragraph()
         intro = block.text.rstrip().endswith(":")
         _format_paragraph(p, first_cm=FIRST_LINE_CM, keep_next=intro)
-        self._add_inlines(p, block)
+        self._add_inlines(p, block, rewrite_refs=True)
         self._mark("paragraph")
 
     def list_item(self, block: DocBlock) -> None:
@@ -670,7 +827,7 @@ class _Builder:
             first_cm=FIRST_LINE_CM,
         )
         _add_run(p, f"{marker}\t")
-        self._add_inlines(p, block)
+        self._add_inlines(p, block, rewrite_refs=True)
         self._mark("list")
 
     # -- формулы -----------------------------------------------------------
