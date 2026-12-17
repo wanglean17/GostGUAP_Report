@@ -30,3 +30,5 @@ tmp/
 .vscode/
 .idea/
 .agents/
+
+AGENTS.md
