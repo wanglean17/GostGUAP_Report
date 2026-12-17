@@ -124,7 +124,7 @@ def tokenize_inline(text: str) -> list[InlineToken]:
         elif m.group("ital"):
             for tok in tokenize_inline(m.group("ibody")):
                 if isinstance(tok, TextToken):
-                    tok = TextToken(tok.text, True)
+                    tok = TextToken(tok.text, True, tok.code)
                 tokens.append(tok)
     if pos < len(text):
         tokens.append(TextToken(text[pos:]))
@@ -170,8 +170,10 @@ _LIST_RE = re.compile(r"^(\s*)([-*+•]|\d+[.)])\s+(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
 
 SPECIAL_SECTIONS = {
+    "введение": "introduction",
     "выводы": "conclusions",
     "вывод": "conclusions",
+    "заключение": "conclusions",
     "список использованных источников": "references",
 }
 

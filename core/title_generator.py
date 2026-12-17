@@ -6,9 +6,10 @@ from pathlib import Path
 
 from docx import Document
 from docx.document import Document as DocxDocument
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Pt
+from docx.shared import Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
 from core.models import TitleData
@@ -16,6 +17,12 @@ from core.paths import get_asset_path
 
 
 DEFAULT_TEMPLATE_PATH = get_asset_path("title_template.docx")
+
+OFFICIAL_HEADER_LINES: tuple[str, ...] = (
+    "МИНИСТЕРСТВО НАУКИ И ВЫСШЕГО ОБРАЗОВАНИЯ РОССИЙСКОЙ ФЕДЕРАЦИИ",
+    "федеральное государственное автономное образовательное учреждение высшего образования",
+    "«САНКТ-ПЕТЕРБУРГСКИЙ ГОСУДАРСТВЕННЫЙ УНИВЕРСИТЕТ АЭРОКОСМИЧЕСКОГО ПРИБОРОСТРОЕНИЯ»",
+)
 
 
 def _remove_leading_empty_paragraphs(doc: DocxDocument) -> None:
@@ -34,13 +41,18 @@ def _remove_leading_empty_paragraphs(doc: DocxDocument) -> None:
 def _find_paragraph_containing(
     doc: DocxDocument,
     needle: str,
-    fallback_index: int,
-) -> Paragraph:
+    fallback_index: int | None = None,
+    *,
+    from_end: bool = False,
+) -> Paragraph | None:
     needle_low = needle.lower()
-    for paragraph in doc.paragraphs:
+    paragraphs = reversed(doc.paragraphs) if from_end else doc.paragraphs
+    for paragraph in paragraphs:
         if needle_low in paragraph.text.lower():
             return paragraph
-    return doc.paragraphs[fallback_index]
+    if fallback_index is not None and 0 <= fallback_index < len(doc.paragraphs):
+        return doc.paragraphs[fallback_index]
+    return None
 
 
 def _append_page_break(paragraph: Paragraph) -> None:
@@ -68,11 +80,25 @@ def _normalize_course_label(label: str) -> str:
     return clean
 
 
-def _normalize_course_name(name: str) -> str:
-    clean = name.strip()
-    if clean.startswith("«") and clean.endswith("»") and len(clean) >= 2:
-        clean = clean[1:-1].strip()
-    return clean
+def _style_header_paragraph(paragraph: Paragraph, text: str, size_pt: float = 11.0) -> None:
+    """Format an official header line centered in Times New Roman."""
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    pf = paragraph.paragraph_format
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+    pf.line_spacing = 1.0
+    _set_paragraph_text_preserving_style(paragraph, text)
+    for run in paragraph.runs:
+        run.font.name = "Times New Roman"
+        run.font.size = Pt(size_pt)
+        run.font.color.rgb = RGBColor(0, 0, 0)
+        rpr = run._r.get_or_add_rPr()
+        rfonts = rpr.find(qn("w:rFonts"))
+        if rfonts is None:
+            rfonts = OxmlElement("w:rFonts")
+            rpr.insert(0, rfonts)
+        for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+            rfonts.set(qn(attr), "Times New Roman")
 
 
 def _paragraph_has_page_break(paragraph: Paragraph) -> bool:
@@ -87,20 +113,21 @@ def build_title_document(
     template_path: Path | str = DEFAULT_TEMPLATE_PATH,
     *,
     include_page_break: bool = True,
+    header_mode: str = "short",
 ) -> DocxDocument:
     """Fill the GUAP title page template with TitleData and return a Document.
 
     Template coordinates (assets/title_template.docx):
-      - Department:        doc.paragraphs[1]                           -> "КАФЕДРА № {department}"
+      - Header:            doc.paragraphs[0]                           -> "ГУАП" (short) or 3 official lines
+      - Department:        paragraph containing "КАФЕДРА"              -> "КАФЕДРА № {department}"
       - Teacher position:  doc.tables[0].rows[0].cells[0].paragraphs[0]
       - Teacher name:      doc.tables[0].rows[0].cells[4].paragraphs[0]
-      - Work type & num:   doc.tables[1].rows[0].cells[0].paragraphs[0] -> "ОТЧЕТ О {work_type} РАБОТЕ №{work_number}"
+      - Work type & num:   doc.tables[1].rows[0].cells[0].paragraphs[0] -> "ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
       - Work title:        doc.tables[1].rows[1].cells[0].paragraphs[0]
-      - Course label/name: doc.tables[1].rows[2].cells[0].paragraphs[0] -> "{course_label} «{course_name}»"
+      - Course label/name: doc.tables[1].rows[2].cells[0].paragraphs[0] -> "{course_label} {course_name}"
       - Student group:     doc.tables[2].rows[0].cells[1].paragraphs[0]
       - Student name:      doc.tables[2].rows[0].cells[5].paragraphs[0]
-      - Year:              doc.paragraphs[8]                           -> "Санкт-Петербург {year}"
-      - Trailing break:    doc.paragraphs[9] (<w:br w:type="page"/>)
+      - Year:              paragraph containing "Санкт-Петербург"      -> "Санкт-Петербург {year}"
     """
     tpl_path = Path(template_path)
     if not tpl_path.exists():
@@ -116,19 +143,40 @@ def build_title_document(
     work_number = title.work_number.strip()
     work_title = title.work_title.strip()
     course_label = _normalize_course_label(title.course_label)
-    course_name = _normalize_course_name(title.course_name)
+    course_name = title.course_name.strip()
     teacher_position = title.teacher_position.strip()
     teacher_name = title.teacher_name.strip()
     student_group = title.student_group.strip()
     student_name = title.student_name.strip()
     year = title.year.strip()
 
+    is_official = header_mode == "official"
+
+    # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
+    if is_official and doc.paragraphs:
+        header_para = doc.paragraphs[0]
+        for line in OFFICIAL_HEADER_LINES[:-1]:
+            p = header_para.insert_paragraph_before("")
+            _style_header_paragraph(p, line, size_pt=11.0)
+        _style_header_paragraph(header_para, OFFICIAL_HEADER_LINES[-1], size_pt=11.0)
+
     # 1. Department
     dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
-    _set_paragraph_text_preserving_style(
-        dept_para,
-        f"КАФЕДРА № {department}",
-    )
+    if dept_para is not None:
+        _set_paragraph_text_preserving_style(
+            dept_para,
+            f"КАФЕДРА № {department}",
+        )
+        if is_official:
+            dept_para.paragraph_format.space_before = Pt(12)
+
+    if is_official:
+        grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
+        if grade_para is not None:
+            grade_para.paragraph_format.space_before = Pt(28)
+        done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
+        if done_para is not None:
+            done_para.paragraph_format.space_before = Pt(48)
 
     # 2. Teacher block (table 0)
     teacher_tbl = doc.tables[0]
@@ -143,17 +191,23 @@ def build_title_document(
 
     # 3. Work title & course block (table 1)
     work_tbl = doc.tables[1]
+    work_header = (
+        f"ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
+        if work_number
+        else f"ОТЧЕТ О {work_type} РАБОТЕ"
+    )
     _set_paragraph_text_preserving_style(
         work_tbl.rows[0].cells[0].paragraphs[0],
-        f"ОТЧЕТ О {work_type} РАБОТЕ №{work_number}",
+        work_header,
     )
     _set_paragraph_text_preserving_style(
         work_tbl.rows[1].cells[0].paragraphs[0],
         work_title,
     )
+    course_text = f"{course_label} {course_name}" if course_name else course_label
     _set_paragraph_text_preserving_style(
         work_tbl.rows[2].cells[0].paragraphs[0],
-        f"{course_label} «{course_name}»",
+        course_text,
     )
 
     # 4. Student block (table 2)
@@ -167,14 +221,21 @@ def build_title_document(
         student_name,
     )
 
-    # 5. City & year (keep comfortably on page 1 even with multi-line work titles)
-    city_para = _find_paragraph_containing(doc, "Санкт-Петербург", 8)
-    _set_paragraph_text_preserving_style(
-        city_para,
-        f"Санкт-Петербург {year}",
+    # 5. City & year (keep comfortably on page 1 even with multi-line work titles / official header)
+    city_para = _find_paragraph_containing(
+        doc,
+        "Санкт-Петербург",
+        len(doc.paragraphs) - 1,
+        from_end=True,
     )
-    if city_para.paragraph_format.space_before is None or city_para.paragraph_format.space_before > Pt(66):
-        city_para.paragraph_format.space_before = Pt(66)
+    if city_para is not None:
+        _set_paragraph_text_preserving_style(
+            city_para,
+            f"Санкт-Петербург {year}",
+        )
+        max_city_sb = Pt(36) if is_official else Pt(66)
+        if city_para.paragraph_format.space_before is None or city_para.paragraph_format.space_before > max_city_sb:
+            city_para.paragraph_format.space_before = max_city_sb
 
     # 6. Remove separate trailing empty paragraph with page break so page 1 never overflows
     while doc.paragraphs:
@@ -184,7 +245,7 @@ def build_title_document(
         else:
             break
 
-    if include_page_break:
+    if include_page_break and city_para is not None:
         _append_page_break(city_para)
 
     return doc
@@ -194,6 +255,8 @@ def export_title_only(
     title: TitleData,
     output_path: Path | str,
     template_path: Path | str = DEFAULT_TEMPLATE_PATH,
+    *,
+    header_mode: str = "short",
 ) -> Path:
     """Generate a standalone single-page GUAP title sheet DOCX."""
     out_path = Path(output_path)
@@ -202,6 +265,7 @@ def export_title_only(
         title=title,
         template_path=template_path,
         include_page_break=False,
+        header_mode=header_mode,
     )
     doc.save(str(out_path))
     return out_path

@@ -25,6 +25,39 @@ COURSE_LABELS: tuple[str, ...] = (
     "по курсу:",
 )
 
+TITLE_HEADER_MODES: tuple[tuple[str, str], ...] = (
+    ("short", "Краткая (ГУАП)"),
+    ("official", "Официальная (Минобрнауки / полное название ГУАП)"),
+)
+
+NUMBERING_MODES: tuple[tuple[str, str], ...] = (
+    ("continuous", "Сквозная по ГОСТ (Таблица 1, Листинг 1, (1))"),
+    ("by_lab", "По номеру работы (Таблица N.1, Листинг N.1, (N.1))"),
+)
+
+BULLET_STYLES: tuple[tuple[str, str], ...] = (
+    ("hyphen", "Дефис «-» (по ГОСТ 7.32)"),
+    ("en_dash", "Короткое тире «–»"),
+    ("dot", "Точка «•»"),
+)
+
+EM_DASH_MODES: tuple[tuple[str, str], ...] = (
+    ("en_dash", "Заменять «—» на короткое тире «–»"),
+    ("hyphen", "Заменять «—» на дефис «-»"),
+    ("keep", "Не заменять «—»"),
+)
+
+CONCLUSION_TITLES: tuple[str, ...] = (
+    "Выводы",
+    "ЗАКЛЮЧЕНИЕ",
+)
+
+_VALID_TITLE_HEADER_MODES = {k for k, _ in TITLE_HEADER_MODES}
+_VALID_NUMBERING_MODES = {k for k, _ in NUMBERING_MODES}
+_VALID_BULLET_STYLES = {k for k, _ in BULLET_STYLES}
+_VALID_EM_DASH_MODES = {k for k, _ in EM_DASH_MODES}
+_VALID_CONCLUSION_TITLES = set(CONCLUSION_TITLES)
+
 
 class BlockType(str, Enum):
     """Supported document AST block types."""
@@ -104,6 +137,13 @@ class ReportOptions:
     include_references: bool = False
     include_title_page: bool = True
     syntax_highlight: bool = True
+    title_header_mode: str = "short"  # "short" | "official"
+    numbering_mode: str = "continuous"  # "continuous" | "by_lab"
+    bullet_style: str = "hyphen"  # "hyphen" | "en_dash" | "dot"
+    em_dash_mode: str = "en_dash"  # "en_dash" | "hyphen" | "keep"
+    conclusion_title: str = "Выводы"  # "Выводы" | "ЗАКЛЮЧЕНИЕ"
+    section_page_breaks: bool = False
+    table_continuation: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +151,13 @@ class ReportOptions:
             "include_references": self.include_references,
             "include_title_page": self.include_title_page,
             "syntax_highlight": self.syntax_highlight,
+            "title_header_mode": self.title_header_mode,
+            "numbering_mode": self.numbering_mode,
+            "bullet_style": self.bullet_style,
+            "em_dash_mode": self.em_dash_mode,
+            "conclusion_title": self.conclusion_title,
+            "section_page_breaks": self.section_page_breaks,
+            "table_continuation": self.table_continuation,
         }
 
     @classmethod
@@ -118,6 +165,11 @@ class ReportOptions:
         if not data:
             return cls()
         defaults = cls()
+
+        def _pick(key: str, valid: set[str], default: str) -> str:
+            val = str(data.get(key, default))
+            return val if val in valid else default
+
         return cls(
             include_toc=bool(data.get("include_toc", defaults.include_toc)),
             include_references=bool(
@@ -128,6 +180,27 @@ class ReportOptions:
             ),
             syntax_highlight=bool(
                 data.get("syntax_highlight", defaults.syntax_highlight)
+            ),
+            title_header_mode=_pick(
+                "title_header_mode", _VALID_TITLE_HEADER_MODES, defaults.title_header_mode
+            ),
+            numbering_mode=_pick(
+                "numbering_mode", _VALID_NUMBERING_MODES, defaults.numbering_mode
+            ),
+            bullet_style=_pick(
+                "bullet_style", _VALID_BULLET_STYLES, defaults.bullet_style
+            ),
+            em_dash_mode=_pick(
+                "em_dash_mode", _VALID_EM_DASH_MODES, defaults.em_dash_mode
+            ),
+            conclusion_title=_pick(
+                "conclusion_title", _VALID_CONCLUSION_TITLES, defaults.conclusion_title
+            ),
+            section_page_breaks=bool(
+                data.get("section_page_breaks", defaults.section_page_breaks)
+            ),
+            table_continuation=bool(
+                data.get("table_continuation", defaults.table_continuation)
             ),
         )
 

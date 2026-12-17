@@ -197,7 +197,7 @@ def test_title_generator_lab_and_practical_and_single_page(tmp_path: Path) -> No
     assert doc.tables[0].rows[0].cells[4].paragraphs[0].text == "П. С. Сидоров"
     assert (
         doc.tables[1].rows[0].cells[0].paragraphs[0].text
-        == "ОТЧЕТ О ПРАКТИЧЕСКОЙ РАБОТЕ №5"
+        == "ОТЧЕТ О ПРАКТИЧЕСКОЙ РАБОТЕ № 5"
     )
     assert (
         doc.tables[1].rows[1].cells[0].paragraphs[0].text
@@ -205,7 +205,7 @@ def test_title_generator_lab_and_practical_and_single_page(tmp_path: Path) -> No
     )
     assert (
         doc.tables[1].rows[2].cells[0].paragraphs[0].text
-        == "по курсу: «Компьютерные сети»"
+        == "по курсу: Компьютерные сети"
     )
     assert doc.tables[2].rows[0].cells[1].paragraphs[0].text == "4517"
     assert doc.tables[2].rows[0].cells[5].paragraphs[0].text == "Е. В. Авдошин"
@@ -237,7 +237,7 @@ def test_title_generator_lab_and_practical_and_single_page(tmp_path: Path) -> No
     assert _count_page_breaks(full_doc) == 1
     assert (
         full_doc.tables[1].rows[0].cells[0].paragraphs[0].text
-        == "ОТЧЕТ О ЛАБОРАТОРНОЙ РАБОТЕ №2"
+        == "ОТЧЕТ О ЛАБОРАТОРНОЙ РАБОТЕ № 2"
     )
     assert (
         full_doc.tables[1].rows[2].cells[0].paragraphs[0].text

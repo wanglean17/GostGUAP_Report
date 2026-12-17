@@ -7,8 +7,10 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -17,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import TitleData
+from core.models import TITLE_HEADER_MODES, TitleData
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore
 from core.title_generator import export_title_only
 from ui.theme import set_badge_style
@@ -34,6 +36,7 @@ class TitleStandaloneWindow(QDialog):
         initial_title: TitleData | None = None,
         presets: PresetsStore | None = None,
         presets_path: Path | str = DEFAULT_PRESETS_PATH,
+        header_mode: str = "short",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -66,6 +69,17 @@ class TitleStandaloneWindow(QDialog):
         if initial_title is not None:
             self.title_form.set_title_data(initial_title)
         root.addWidget(self.title_form, 1)
+
+        header_form = QFormLayout()
+        header_form.setSpacing(8)
+        self.header_mode_combo = QComboBox()
+        for value, label in TITLE_HEADER_MODES:
+            self.header_mode_combo.addItem(label, value)
+        idx = self.header_mode_combo.findData(header_mode)
+        if idx >= 0:
+            self.header_mode_combo.setCurrentIndex(idx)
+        header_form.addRow("Шапка титульного листа:", self.header_mode_combo)
+        root.addLayout(header_form)
 
         self.status_label = QLabel("Готово к экспорту")
         set_badge_style(self.status_label, "neutral")
@@ -103,7 +117,8 @@ class TitleStandaloneWindow(QDialog):
 
     def export_to(self, path: Path | str) -> Path:
         data = self.title_form.get_title_data()
-        out = export_title_only(data, path)
+        header_mode = str(self.header_mode_combo.currentData() or "short")
+        out = export_title_only(data, path, header_mode=header_mode)
         self._last_exported = out
         self.open_file_btn.setEnabled(True)
         self.open_dir_btn.setEnabled(True)

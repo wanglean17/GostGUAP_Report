@@ -104,7 +104,8 @@ def test_standalone_title_window_and_export(qapp: QApplication, tmp_path: Path) 
             p.text for t in doc.tables for row in t.rows for c in row.cells for p in c.paragraphs
         )
         assert "Отдельный тест титульника" in all_text
-        assert "«Информатика»" in all_text
+        assert "по дисциплине: Информатика" in all_text
+        assert "«Информатика»" not in all_text
         title_win.close()
     finally:
         win.close()

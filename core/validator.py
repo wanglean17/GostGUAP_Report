@@ -58,13 +58,23 @@ def _block_texts(b: DocBlock) -> list[str]:
     return texts
 
 
-def _has_mention(blocks: Sequence[DocBlock], idx: int) -> bool:
+def _has_mention(
+    blocks: Sequence[DocBlock],
+    idx: int,
+    expected_number: str | None = None,
+) -> bool:
     block = blocks[idx]
     stem = _STEMS[block.block_type]
-    num = re.escape(block.number) if block.number else ""
-    pattern = re.compile(
-        rf"{stem}\s*{num}(?![\d])" if num else stem, re.IGNORECASE
-    )
+    candidates: list[str] = []
+    if expected_number:
+        candidates.append(expected_number)
+    if block.number and block.number not in candidates:
+        candidates.append(block.number)
+    if candidates:
+        num_alt = "|".join(re.escape(c) for c in candidates)
+        pattern = re.compile(rf"{stem}\s*(?:{num_alt})(?![\d])", re.IGNORECASE)
+    else:
+        pattern = re.compile(stem, re.IGNORECASE)
     for k in range(idx - 1, -1, -1):
         prev = blocks[k]
         if prev.block_type in _HEADINGS:
@@ -84,12 +94,38 @@ def validate_report(
     options = options or doc.options
     issues: list[ValidationIssue] = []
 
+    work_num = (doc.title.work_number or "1").strip()
+    fig_slot_idx = 0
+    table_idx = 0
+    listing_idx = 0
+
     for idx, b in enumerate(doc.blocks):
+        expected_num: str | None = None
+        if b.block_type == BlockType.FIGURE:
+            fig_slot_idx += 1
+            expected_num = str(fig_slot_idx)
+        elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            table_idx += 1
+            expected_num = (
+                f"{work_num}.{table_idx}"
+                if options.numbering_mode == "by_lab"
+                else str(table_idx)
+            )
+        elif b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+            listing_idx += 1
+            expected_num = (
+                f"{work_num}.{listing_idx}"
+                if options.numbering_mode == "by_lab"
+                else str(listing_idx)
+            )
+
+        display_num = expected_num or b.number
+
         # 1. незаполненные слоты
         if b.block_type in _SLOT_TYPES:
             what = _SLOT_TYPES[b.block_type]
             files = list(assets.get(b.slot_id, []))
-            label = f"{_NAMES[b.block_type]} {b.number}".strip()
+            label = f"{_NAMES[b.block_type]} {display_num}".strip()
             if not files:
                 issues.append(
                     ValidationIssue(
@@ -128,8 +164,8 @@ def validate_report(
                 )
                 break
         # 3. упоминание в тексте
-        if b.block_type in _STEMS and not _has_mention(doc.blocks, idx):
-            label = f"{_NAMES[b.block_type]} {b.number}".strip()
+        if b.block_type in _STEMS and not _has_mention(doc.blocks, idx, expected_num):
+            label = f"{_NAMES[b.block_type]} {display_num}".strip()
             issues.append(
                 ValidationIssue(
                     IssueLevel.WARNING,

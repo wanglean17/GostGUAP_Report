@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import WORK_TYPES, TitleData
+from core.models import WORK_TYPES, ReportOptions, TitleData
 from core.prompt_builder import PromptParams, build_prompt
 from ui.theme import set_badge_style
 
@@ -32,6 +32,8 @@ class PromptTab(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._numbering_mode: str = "continuous"
+        self._conclusion_title: str = "Выводы"
         self._build_ui()
         self.refresh_preview()
 
@@ -155,9 +157,22 @@ class PromptTab(QWidget):
             variant=self.variant_edit.text().strip(),
             requirements=self.requirements_edit.toPlainText(),
             include_references=self.include_refs_check.isChecked(),
+            numbering_mode=self._numbering_mode,
+            conclusion_title=self._conclusion_title,
         )
 
-    def sync_from_title(self, title: TitleData, include_references: bool) -> None:
+    def sync_options(self, options: ReportOptions) -> None:
+        """Автоматически синхронизировать настройки оформления (нумерация, итог) с вкладкой 1."""
+        self._numbering_mode = options.numbering_mode
+        self._conclusion_title = options.conclusion_title
+        self.refresh_preview()
+
+    def sync_from_title(
+        self,
+        title: TitleData,
+        include_references: bool,
+        options: ReportOptions | None = None,
+    ) -> None:
         idx = self.work_type_combo.findText(title.work_type)
         if idx >= 0:
             self.work_type_combo.setCurrentIndex(idx)
@@ -165,6 +180,9 @@ class PromptTab(QWidget):
         self.discipline_edit.setText(title.course_name)
         self.topic_edit.setText(title.work_title)
         self.include_refs_check.setChecked(include_references)
+        if options is not None:
+            self._numbering_mode = options.numbering_mode
+            self._conclusion_title = options.conclusion_title
         self.refresh_preview()
 
     def refresh_preview(self) -> None:

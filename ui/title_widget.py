@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
@@ -18,7 +19,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import COURSE_LABELS, TEACHER_POSITIONS, WORK_TYPES, TitleData
+from core.models import (
+    BULLET_STYLES,
+    CONCLUSION_TITLES,
+    COURSE_LABELS,
+    EM_DASH_MODES,
+    NUMBERING_MODES,
+    TEACHER_POSITIONS,
+    TITLE_HEADER_MODES,
+    WORK_TYPES,
+    ReportOptions,
+    TitleData,
+)
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets, save_presets
 
 
@@ -401,3 +413,124 @@ class TitleFormWidget(QWidget):
         finally:
             self._updating = False
         self.data_changed.emit()
+
+
+class ReportOptionsWidget(QGroupBox):
+    """Блок «Настройки сборки отчёта» (параметры ГОСТ ГУАП v1.0.2)."""
+
+    options_changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Настройки сборки отчёта", parent)
+        self._updating = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.title_header_mode_combo = QComboBox()
+        for value, label in TITLE_HEADER_MODES:
+            self.title_header_mode_combo.addItem(label, value)
+        form.addRow("Шапка титульного листа:", self.title_header_mode_combo)
+
+        self.numbering_mode_combo = QComboBox()
+        for value, label in NUMBERING_MODES:
+            self.numbering_mode_combo.addItem(label, value)
+        form.addRow("Нумерация таблиц, листингов и формул:", self.numbering_mode_combo)
+
+        self.bullet_style_combo = QComboBox()
+        for value, label in BULLET_STYLES:
+            self.bullet_style_combo.addItem(label, value)
+        form.addRow("Маркер маркированных списков:", self.bullet_style_combo)
+
+        self.em_dash_mode_combo = QComboBox()
+        for value, label in EM_DASH_MODES:
+            self.em_dash_mode_combo.addItem(label, value)
+        form.addRow("Длинное тире «—» в тексте:", self.em_dash_mode_combo)
+
+        self.conclusion_title_combo = QComboBox()
+        for title in CONCLUSION_TITLES:
+            self.conclusion_title_combo.addItem(title, title)
+        form.addRow("Название итогового раздела:", self.conclusion_title_combo)
+
+        root.addLayout(form)
+
+        self.include_toc_check = QCheckBox(
+            "Собрать Содержание (автооглавление Word на 2-й странице)"
+        )
+        self.include_references_check = QCheckBox(
+            "Включить «Список использованных источников»"
+        )
+        self.syntax_highlight_check = QCheckBox("Подсветка синтаксиса в листингах кода")
+        self.syntax_highlight_check.setChecked(True)
+        self.section_page_breaks_check = QCheckBox(
+            "Начинать каждый раздел и структурный элемент с новой страницы (строгий ГОСТ)"
+        )
+        self.table_continuation_check = QCheckBox(
+            "Повтор шапки и нумерация столбцов при переносе длинных таблиц (п. 6.5 ГОСТ)"
+        )
+
+        for chk in (
+            self.include_toc_check,
+            self.include_references_check,
+            self.syntax_highlight_check,
+            self.section_page_breaks_check,
+            self.table_continuation_check,
+        ):
+            root.addWidget(chk)
+            chk.toggled.connect(self._emit_changed)
+
+        for combo in (
+            self.title_header_mode_combo,
+            self.numbering_mode_combo,
+            self.bullet_style_combo,
+            self.em_dash_mode_combo,
+            self.conclusion_title_combo,
+        ):
+            combo.currentIndexChanged.connect(self._emit_changed)
+
+    def _emit_changed(self) -> None:
+        if not self._updating:
+            self.options_changed.emit()
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def get_options(self) -> ReportOptions:
+        return ReportOptions(
+            include_toc=self.include_toc_check.isChecked(),
+            include_references=self.include_references_check.isChecked(),
+            include_title_page=True,
+            syntax_highlight=self.syntax_highlight_check.isChecked(),
+            title_header_mode=str(self.title_header_mode_combo.currentData() or "short"),
+            numbering_mode=str(self.numbering_mode_combo.currentData() or "continuous"),
+            bullet_style=str(self.bullet_style_combo.currentData() or "hyphen"),
+            em_dash_mode=str(self.em_dash_mode_combo.currentData() or "en_dash"),
+            conclusion_title=str(self.conclusion_title_combo.currentData() or "Выводы"),
+            section_page_breaks=self.section_page_breaks_check.isChecked(),
+            table_continuation=self.table_continuation_check.isChecked(),
+        )
+
+    def set_options(self, options: ReportOptions) -> None:
+        self._updating = True
+        try:
+            self.include_toc_check.setChecked(options.include_toc)
+            self.include_references_check.setChecked(options.include_references)
+            self.syntax_highlight_check.setChecked(options.syntax_highlight)
+            self._set_combo_by_data(self.title_header_mode_combo, options.title_header_mode)
+            self._set_combo_by_data(self.numbering_mode_combo, options.numbering_mode)
+            self._set_combo_by_data(self.bullet_style_combo, options.bullet_style)
+            self._set_combo_by_data(self.em_dash_mode_combo, options.em_dash_mode)
+            self._set_combo_by_data(self.conclusion_title_combo, options.conclusion_title)
+            self.section_page_breaks_check.setChecked(options.section_page_breaks)
+            self.table_continuation_check.setChecked(options.table_continuation)
+        finally:
+            self._updating = False
+        self.options_changed.emit()

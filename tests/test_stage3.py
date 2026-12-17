@@ -366,9 +366,9 @@ def test_intro_paragraph_keeps_with_next(built):
 def test_lists_levels_and_markers(built):
     _, doc, _ = built
     first = _find_para(doc, "1)\tПервый")
-    nested = _find_para(doc, "•\tвложенный")
+    nested = _find_para(doc, "-\tвложенный")
     second = _find_para(doc, "2)\tВторой")
-    bullet = _find_para(doc, "•\tмаркер")
+    bullet = _find_para(doc, "-\tмаркер")
     for p in (first, second, bullet):
         assert p.paragraph_format.left_indent == Cm(0)
         assert abs(p.paragraph_format.first_line_indent.cm - 1.25) < 0.01
@@ -384,14 +384,14 @@ def test_lists_levels_and_markers(built):
 
 def test_numbered_formula_layout(built):
     _, doc, _ = built
-    p = next(p for p in doc.paragraphs if p._p.find(f"{{{M_NS}}}oMath") is not None and "(1.1)" in p.text)
+    p = next(p for p in doc.paragraphs if p._p.find(f"{{{M_NS}}}oMath") is not None and "(1)" in p.text)
     assert p._p.find(f".//{{{M_NS}}}f") is not None
     stops = {
         ts.get(qn("w:val")): int(ts.get(qn("w:pos")))
         for ts in p._p.find(qn("w:pPr")).find(qn("w:tabs"))
     }
     assert abs(stops["center"] - 4677) <= 2 and abs(stops["right"] - 9354) <= 2
-    assert p.text.startswith("\t") and p.text.endswith("\t(1.1)")
+    assert p.text.startswith("\t") and p.text.endswith("\t(1)")
     assert p.paragraph_format.line_spacing == 1.5
 
 
@@ -415,8 +415,8 @@ def _next_after(doc, element):
 
 def test_table_gost_layout(built):
     _, doc, _ = built
-    cap = _find_para(doc, "Таблица 1.1")
-    assert cap.text == "Таблица 1.1 – Результаты измерений"
+    cap = _find_para(doc, "Таблица 1")
+    assert cap.text == "Таблица 1 – Результаты измерений"
     assert cap.alignment == WD_ALIGN_PARAGRAPH.RIGHT
     assert cap.paragraph_format.first_line_indent == Cm(0)
     assert cap.runs[0].bold in (None, False)
@@ -449,8 +449,8 @@ def test_table_gost_layout(built):
 
 def test_listing_container_and_code_format(built):
     _, doc, _ = built
-    cap = _find_para(doc, "Листинг 1.1")
-    assert cap.text == "Листинг 1.1 – Пример программы"
+    cap = _find_para(doc, "Листинг 1")
+    assert cap.text == "Листинг 1 – Пример программы"
     assert cap.alignment == WD_ALIGN_PARAGRAPH.LEFT
     assert cap.paragraph_format.first_line_indent == Cm(0)
     assert cap.paragraph_format.keep_with_next is True
@@ -480,11 +480,11 @@ def test_listing_container_and_code_format(built):
 
 def test_external_table_and_listing_slots(built):
     _, doc, _ = built
-    cap_t = _find_para(doc, "Таблица 1.2")
+    cap_t = _find_para(doc, "Таблица 2")
     tbl = cap_t._p.getnext()
     assert tbl.tag == qn("w:tbl")
     assert "".join(tbl.itertext()).replace("\n", "") != ""
-    cap_l = _find_para(doc, "Листинг 1.2")
+    cap_l = _find_para(doc, "Листинг 2")
     code_tbl = cap_l._p.getnext()
     assert code_tbl.tag == qn("w:tbl")
     assert "class" in "".join(code_tbl.itertext())
@@ -507,9 +507,9 @@ def test_figures_parts_numbering_and_sizes(built):
     captions = [p.text for p in doc.paragraphs if p.text.startswith("Рисунок ")]
     assert captions == [
         "Рисунок 1 – Первый экран (часть 1)",
-        "Рисунок 2 – Первый экран (часть 2)",
-        "Рисунок 3 – Второй экран",
-        "Рисунок 4 – Одиночный экран",
+        "Рисунок 1 – Первый экран (часть 2)",
+        "Рисунок 2 – Второй экран",
+        "Рисунок 3 – Одиночный экран",
     ]
     for p in doc.paragraphs:
         if p.text.startswith("Рисунок "):
@@ -522,19 +522,19 @@ def test_figure_wall_has_no_blank_between_and_blank_after(built):
     _, doc, _ = built
     paras = doc.paragraphs
     idx = {p.text: i for i, p in enumerate(paras) if p.text.startswith("Рисунок ")}
-    c2 = idx["Рисунок 2 – Первый экран (часть 2)"]
+    c2 = idx["Рисунок 1 – Первый экран (часть 2)"]
     c1 = idx["Рисунок 1 – Первый экран (часть 1)"]
     # между подписью части 1 и следующей картинкой — пустой строки нет
     assert paras[c1 + 1]._p.findall(".//" + qn("w:drawing"))
     # между рисунками слота 1 и слота 2 (стена): сразу картинка
     assert paras[c2 + 1]._p.findall(".//" + qn("w:drawing"))
-    c3 = idx["Рисунок 3 – Второй экран"]
+    c3 = idx["Рисунок 2 – Второй экран"]
     assert paras[c3 + 1].text == ""  # пустая строка после последнего в группе
     pic = paras[c1 - 1]
     assert pic.alignment == WD_ALIGN_PARAGRAPH.CENTER
     assert pic.paragraph_format.keep_with_next is True
     assert pic.paragraph_format.first_line_indent == Cm(0)
-    c4 = idx["Рисунок 4 – Одиночный экран"]
+    c4 = idx["Рисунок 3 – Одиночный экран"]
     assert paras[c4 + 1].text == ""  # после одиночного
     assert paras[c4 - 2].text == "Текст между рисунками." or paras[c4 - 2].text == ""
 
@@ -603,7 +603,7 @@ def test_missing_slot_file_raises(tmp_path):
         build_report_document(parsed.document, assets={"figure_1": [str(tmp_path / "nope.png")]})
 
 
-def test_figure_numbers_shift_after_multi_file_slot(tmp_path):
+def test_figure_numbers_do_not_shift_after_multi_file_slot(tmp_path):
     md = (
         "## 1 Раздел\n\n[ВСТАВИТЬ СКРИНШОТ — Рисунок 1 – A]\n\nТекст.\n\n"
         "[ВСТАВИТЬ СКРИНШОТ — Рисунок 2 – B]\n"
@@ -615,7 +615,7 @@ def test_figure_numbers_shift_after_multi_file_slot(tmp_path):
     }
     doc = build_report_document(parsed.document, assets=files)
     caps = [p.text for p in doc.paragraphs if p.text.startswith("Рисунок")]
-    assert caps == ["Рисунок 1 – A (часть 1)", "Рисунок 2 – A (часть 2)", "Рисунок 3 – B"]
+    assert caps == ["Рисунок 1 – A (часть 1)", "Рисунок 1 – A (часть 2)", "Рисунок 2 – B"]
 
 
 def test_no_title_page_option(tmp_path):
@@ -707,47 +707,47 @@ def test_em_dash_replaced_in_text_and_tables_but_kept_in_code(tmp_path: Path):
         },
     )
 
-    # Заголовки, списки и подписи не содержат '—'
-    assert any(p.text == "1\tЦель - введение" for p in doc.paragraphs)
-    assert any(p.text == "1.1\tЗадачи - детали" for p in doc.paragraphs)
-    assert any(p.text == "1)\tПункт - один" for p in doc.paragraphs)
-    assert any(p.text == "Таблица 1.1 – Сравнение - методы" for p in doc.paragraphs)
-    assert any(p.text == "Таблица 1.2 – Внешняя - таблица" for p in doc.paragraphs)
-    assert any(p.text == "Листинг 1.1 – Код - пример" for p in doc.paragraphs)
-    assert any(p.text == "Листинг 1.2 – Внешний - файл" for p in doc.paragraphs)
-    assert any(p.text == "Рисунок 1 – Экран - результат" for p in doc.paragraphs)
+    # Заголовки, списки и подписи не содержат '—' (по умолчанию заменены на '–')
+    assert any(p.text == "1\tЦель – введение" for p in doc.paragraphs)
+    assert any(p.text == "1.1\tЗадачи – детали" for p in doc.paragraphs)
+    assert any(p.text == "1)\tПункт – один" for p in doc.paragraphs)
+    assert any(p.text == "Таблица 1 – Сравнение – методы" for p in doc.paragraphs)
+    assert any(p.text == "Таблица 2 – Внешняя – таблица" for p in doc.paragraphs)
+    assert any(p.text == "Листинг 1 – Код – пример" for p in doc.paragraphs)
+    assert any(p.text == "Листинг 2 – Внешний – файл" for p in doc.paragraphs)
+    assert any(p.text == "Рисунок 1 – Экран – результат" for p in doc.paragraphs)
 
-    # В абзаце и списке вне инлайн-кода '—' заменён на '-', а внутри инлайн-кода сохранён
+    # В абзаце и списке вне инлайн-кода '—' заменён на '–', а внутри инлайн-кода сохранён
     body_p = next(p for p in doc.paragraphs if p.text.startswith("Обычный текст"))
-    assert "Обычный текст - с длинным тире" in body_p.text
+    assert "Обычный текст – с длинным тире" in body_p.text
     assert "code — keep" in body_p.text
 
-    bullet_p = next(p for p in doc.paragraphs if p.text.startswith("•\tПункт"))
-    assert "Пункт - два" in bullet_p.text
+    bullet_p = next(p for p in doc.paragraphs if p.text.startswith("-\tПункт"))
+    assert "Пункт – два" in bullet_p.text
     assert "inline — dash" in bullet_p.text
 
-    # Таблицы (Markdown и внешняя): '—' заменён на '-', а внутри инлайн-кода в ячейке сохранён
-    cap_t1 = _find_para(doc, "Таблица 1.1")
+    # Таблицы (Markdown и внешняя): '—' заменён на '–', а внутри инлайн-кода в ячейке сохранён
+    cap_t1 = _find_para(doc, "Таблица 1")
     t1_el = cap_t1._p.getnext()
     t1_text = "".join(t1_el.itertext())
-    assert "Метод - тип" in t1_text
-    assert "Быстрый - сорт" in t1_text
-    assert "Работает - стабильно" in t1_text
+    assert "Метод – тип" in t1_text
+    assert "Быстрый – сорт" in t1_text
+    assert "Работает – стабильно" in t1_text
     assert "tag — 1" in t1_text
 
-    cap_t2 = _find_para(doc, "Таблица 1.2")
+    cap_t2 = _find_para(doc, "Таблица 2")
     t2_el = cap_t2._p.getnext()
     t2_text = "".join(t2_el.itertext())
     assert "\u2014" not in t2_text
-    assert "Колонка - 1" in t2_text and "А - Б" in t2_text
+    assert "Колонка – 1" in t2_text and "А – Б" in t2_text
 
     # Листинги кода (встроенный и внешний): '—' сохранён нетронутым
-    cap_l1 = _find_para(doc, "Листинг 1.1")
+    cap_l1 = _find_para(doc, "Листинг 1")
     l1_text = "".join(cap_l1._p.getnext().itertext())
     assert "разделитель — в коде" in l1_text
     assert "комментарий — тоже в коде" in l1_text
 
-    cap_l2 = _find_para(doc, "Листинг 1.2")
+    cap_l2 = _find_para(doc, "Листинг 2")
     l2_text = "".join(cap_l2._p.getnext().itertext())
     assert "внешний — код" in l2_text
 
@@ -769,7 +769,7 @@ def test_table_cells_inline_math_and_left_alignment(tmp_path: Path):
     parsed = parse_markdown(md, work_num="1")
     doc = build_report_document(parsed.document, assets={"table_1": [str(csv_path)]})
 
-    for cap_prefix in ("Таблица 1.1", "Таблица 1.2"):
+    for cap_prefix in ("Таблица 1", "Таблица 2"):
         cap = _find_para(doc, cap_prefix)
         tbl_el = cap._p.getnext()
         table = doc.tables[next(i for i, t in enumerate(doc.tables) if t._tbl is tbl_el)]

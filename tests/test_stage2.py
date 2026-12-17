@@ -216,8 +216,8 @@ def test_validator_slots_and_mentions(parsed, tmp_path):
     issues = validate_report(doc, ok)
     assert not [i for i in issues if i.level == IssueLevel.ERROR]
     warns = [i.message for i in issues if i.level == IssueLevel.WARNING]
-    assert not any("3.1" in w for w in warns)  # таблица и листинг упомянуты
-    assert any("Таблица 3.2" in w for w in warns)  # внешняя таблица без упоминания
+    assert not any("Таблица 1" in w or "Листинг 1" in w for w in warns)  # таблица и листинг упомянуты
+    assert any("Таблица 2" in w for w in warns)  # внешняя таблица без упоминания
     # рисунки упомянуты «на рисунках 1 и 2»? номер 2 не рядом со словом -> предупреждение
     assert any("Рисунок 2" in w for w in warns)
     assert not any("Рисунок 1" in w for w in warns)
@@ -296,7 +296,12 @@ def test_prompt_builder():
     txt = build_prompt(PromptParams("ЛАБОРАТОРНОЙ", "4", "Графы", "АиСД", "7",
                                     "Реализовать BFS", include_references=True))
     for part in ("№ 4", "Графы", "АиСД", "Вариант: 7", "Реализовать BFS", "LaTeX",
-                 "Листинг 4.1", "Таблица 4.1", "[ВСТАВИТЬ СКРИНШОТ — Рисунок N]",
+                 "Листинг 1", "Таблица 1", "[ВСТАВИТЬ СКРИНШОТ — Рисунок N]",
                  "Markdown", "Список использованных источников"):
         assert part in txt
     assert "Список использованных источников" not in build_prompt(PromptParams())
+    txt_by_lab = build_prompt(PromptParams(
+        "ЛАБОРАТОРНОЙ", "4", "Графы", "АиСД", "7",
+        "Реализовать BFS", include_references=True, numbering_mode="by_lab",
+    ))
+    assert "Листинг 4.1" in txt_by_lab and "Таблица 4.1" in txt_by_lab

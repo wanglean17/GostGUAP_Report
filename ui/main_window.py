@@ -47,7 +47,7 @@ from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
 from ui.title_dialog import TitleStandaloneWindow
-from ui.title_widget import TitleFormWidget
+from ui.title_widget import ReportOptionsWidget, TitleFormWidget
 
 
 class BuildReportWorker(QThread):
@@ -200,23 +200,22 @@ class MainWindow(QMainWindow):
         self.title_form.data_changed.connect(self._on_title_or_options_changed)
         layout.addWidget(self.title_form)
 
-        opts_group = QGroupBox("Настройки сборки отчёта")
-        opts_layout = QVBoxLayout(opts_group)
-        opts_layout.setSpacing(8)
+        self.options_widget = ReportOptionsWidget(parent=page)
+        self.options_widget.options_changed.connect(self._on_title_or_options_changed)
 
-        self.include_toc_check = QCheckBox("Собрать Содержание (автооглавление Word на 2-й странице)")
-        self.include_references_check = QCheckBox("Включить «Список использованных источников»")
-        self.syntax_highlight_check = QCheckBox("Подсветка синтаксиса в листингах кода")
-        self.syntax_highlight_check.setChecked(True)
+        # Прямые ссылки на виджеты опций для удобства доступа и обратной совместимости
+        self.include_toc_check = self.options_widget.include_toc_check
+        self.include_references_check = self.options_widget.include_references_check
+        self.syntax_highlight_check = self.options_widget.syntax_highlight_check
+        self.title_header_mode_combo = self.options_widget.title_header_mode_combo
+        self.numbering_mode_combo = self.options_widget.numbering_mode_combo
+        self.bullet_style_combo = self.options_widget.bullet_style_combo
+        self.em_dash_mode_combo = self.options_widget.em_dash_mode_combo
+        self.conclusion_title_combo = self.options_widget.conclusion_title_combo
+        self.section_page_breaks_check = self.options_widget.section_page_breaks_check
+        self.table_continuation_check = self.options_widget.table_continuation_check
 
-        self.include_toc_check.toggled.connect(self._on_title_or_options_changed)
-        self.include_references_check.toggled.connect(self._on_title_or_options_changed)
-        self.syntax_highlight_check.toggled.connect(self._on_title_or_options_changed)
-
-        opts_layout.addWidget(self.include_toc_check)
-        opts_layout.addWidget(self.include_references_check)
-        opts_layout.addWidget(self.syntax_highlight_check)
-        layout.addWidget(opts_group)
+        layout.addWidget(self.options_widget)
         layout.addStretch(1)
 
         scroll.setWidget(page)
@@ -382,17 +381,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def get_report_options(self) -> ReportOptions:
-        return ReportOptions(
-            include_toc=self.include_toc_check.isChecked(),
-            include_references=self.include_references_check.isChecked(),
-            include_title_page=True,
-            syntax_highlight=self.syntax_highlight_check.isChecked(),
-        )
+        return self.options_widget.get_options()
 
     def set_report_options(self, options: ReportOptions) -> None:
-        self.include_toc_check.setChecked(options.include_toc)
-        self.include_references_check.setChecked(options.include_references)
-        self.syntax_highlight_check.setChecked(options.syntax_highlight)
+        self.options_widget.set_options(options)
 
     def current_document(self) -> ReportDocument | None:
         if self._parse_result is None:
@@ -408,12 +400,16 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Пресеты сохранены", 3000)
 
     def _on_title_or_options_changed(self) -> None:
+        if hasattr(self, "prompt_tab"):
+            self.prompt_tab.sync_options(self.get_report_options())
         self._refresh_validation()
 
     def _sync_prompt_from_title(self) -> None:
+        options = self.get_report_options()
         self.prompt_tab.sync_from_title(
             self.title_form.get_title_data(),
-            self.include_references_check.isChecked(),
+            options.include_references,
+            options=options,
         )
         self.statusBar().showMessage("Параметры промта обновлены из титульного листа", 3000)
 
@@ -928,6 +924,7 @@ class MainWindow(QMainWindow):
             initial_title=self.title_form.get_title_data(),
             presets=self._presets,
             presets_path=self._presets_path,
+            header_mode=self.get_report_options().title_header_mode,
             parent=self,
         )
         win.presets_updated.connect(self._on_presets_updated)

@@ -49,8 +49,16 @@ MAX_FIG_HEIGHT_CM = 13.5
 HYPERLINK_COLOR = "0563C1"
 
 TOC_TITLE = "СОДЕРЖАНИЕ"
+INTRO_TITLE = "ВВЕДЕНИЕ"
 CONCLUSIONS_TITLE = "Выводы"
+CONCLUSIONS_STRICT_TITLE = "ЗАКЛЮЧЕНИЕ"
 REFERENCES_TITLE = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
+
+_BULLET_MARKERS = {
+    "hyphen": "-",
+    "en_dash": "–",
+    "dot": "•",
+}
 
 _TEXTISH = {"paragraph", "list", "formula"}
 _PIL_NATIVE = {"PNG", "JPEG", "GIF", "BMP", "TIFF"}
@@ -151,13 +159,22 @@ def _format_paragraph(
     _mark_font(paragraph)
 
 
+def _apply_em_dash(text: str, mode: str = "en_dash") -> str:
+    """Обработать длинное тире '—' (U+2014) согласно настройке em_dash_mode."""
+    if mode == "en_dash":
+        return text.replace("\u2014", "\u2013")
+    if mode == "hyphen":
+        return text.replace("\u2014", "-")
+    return text
+
+
 def _replace_em_dash(text: str) -> str:
-    """Заменить длинное тире '—' (U+2014) на обычный дефис '-'."""
-    return text.replace("\u2014", "-")
+    """Обратная совместимость: заменить '—' на '–'."""
+    return _apply_em_dash(text, "en_dash")
 
 
-def _caption_text(prefix: str, number: str, caption: str) -> str:
-    clean_caption = _replace_em_dash(caption)
+def _caption_text(prefix: str, number: str, caption: str, em_dash_mode: str = "en_dash") -> str:
+    clean_caption = _apply_em_dash(caption, em_dash_mode)
     return f"{prefix} {number} – {clean_caption}" if clean_caption else f"{prefix} {number}"
 
 
@@ -412,15 +429,41 @@ class _Builder:
         self.assets = {k: list(v) for k, v in (assets or {}).items()}
         self.last_kind: str | None = None
         self.last_blank = False
+        self._has_content = False
         self.figure_counter = 0
+        self.table_counter = 0
+        self.listing_counter = 0
+        self.formula_counter = 0
         self.list_counters: dict[int, int] = {1: 0, 2: 0}
         self.toc_mode = report.options.include_toc
 
     # -- состояние ---------------------------------------------------------
 
+    def _fix_dashes(self, text: str) -> str:
+        return _apply_em_dash(text, self.options.em_dash_mode)
+
+    def _next_object_number(self, kind: str) -> str:
+        if kind == "table":
+            self.table_counter += 1
+            idx = self.table_counter
+        elif kind == "listing":
+            self.listing_counter += 1
+            idx = self.listing_counter
+        elif kind == "formula":
+            self.formula_counter += 1
+            idx = self.formula_counter
+        else:
+            raise ValueError(f"Unknown object kind: {kind}")
+        if self.options.numbering_mode == "by_lab":
+            work = (self.report.title.work_number or "1").strip()
+            return f"{work}.{idx}"
+        return str(idx)
+
     def _mark(self, kind: str) -> None:
         self.last_kind = kind
         self.last_blank = kind == "blank"
+        if kind not in ("toc", "blank"):
+            self._has_content = True
         if kind != "list":
             self.list_counters = {1: 0, 2: 0}
 
@@ -466,7 +509,7 @@ class _Builder:
         link = OxmlElement("w:hyperlink")
         link.set(qn("r:id"), r_id)
         link.set(qn("w:history"), "1")
-        run = paragraph.add_run(_replace_em_dash(text))
+        run = paragraph.add_run(self._fix_dashes(text))
         _style_run(run, color=HYPERLINK_COLOR, underline=True)
         link.append(run._r)  # переносим run внутрь w:hyperlink
         paragraph._p.append(link)
@@ -491,7 +534,7 @@ class _Builder:
             else:
                 text = tok.get("text", "")
                 if not tok.get("code"):
-                    text = _replace_em_dash(text)
+                    text = self._fix_dashes(text)
                 _add_run(
                     paragraph,
                     text,
@@ -535,31 +578,69 @@ class _Builder:
             keep_next=True,
             page_break_before=page_break_before,
         )
-        _add_run(p, _replace_em_dash(text), bold=True)
+        _add_run(p, self._fix_dashes(text), bold=True)
         return p
 
     def section(self, block: DocBlock, level: int) -> None:
-        if not self.last_blank and self.last_kind in _TEXTISH:
+        need_break = (
+            level == 1
+            and self.options.section_page_breaks
+            and self._has_content
+        )
+        if not need_break and not self.last_blank and self.last_kind in _TEXTISH:
             self.blank()
         text = f"{block.number}\t{block.text}" if block.number else block.text
-        self._heading_paragraph(text, level)
+        self._heading_paragraph(text, level, page_break_before=need_break)
         self._mark("section" if level == 1 else "subsection")
 
     def special_section(self, block: DocBlock) -> None:
         kind = block.meta.get("kind")
         if kind == "conclusions":
-            self._heading_paragraph(CONCLUSIONS_TITLE, 1, page_break_before=True)
+            need_break = self._has_content
+            if self.options.conclusion_title == CONCLUSIONS_STRICT_TITLE:
+                self._heading_paragraph(
+                    CONCLUSIONS_STRICT_TITLE,
+                    1,
+                    align=WD_ALIGN_PARAGRAPH.CENTER,
+                    first_cm=0.0,
+                    page_break_before=need_break,
+                )
+            else:
+                self._heading_paragraph(
+                    CONCLUSIONS_TITLE,
+                    1,
+                    page_break_before=need_break,
+                )
+        elif kind == "introduction":
+            need_break = self.options.section_page_breaks and self._has_content
+            strict = (
+                self.options.section_page_breaks
+                or self.options.conclusion_title == CONCLUSIONS_STRICT_TITLE
+                or block.text.isupper()
+            )
+            if strict:
+                self._heading_paragraph(
+                    INTRO_TITLE,
+                    1,
+                    align=WD_ALIGN_PARAGRAPH.CENTER,
+                    first_cm=0.0,
+                    page_break_before=need_break,
+                )
+            else:
+                if not need_break and not self.last_blank and self.last_kind in _TEXTISH:
+                    self.blank()
+                self._heading_paragraph(block.text, 1, page_break_before=need_break)
         else:
-            self.references_heading()
+            self.references_heading(page_break_before=self._has_content)
         self._mark("section")
 
-    def references_heading(self) -> None:
+    def references_heading(self, *, page_break_before: bool = True) -> None:
         self._heading_paragraph(
             REFERENCES_TITLE,
             1,
             align=WD_ALIGN_PARAGRAPH.CENTER,
             first_cm=0.0,
-            page_break_before=True,
+            page_break_before=page_break_before,
         )
 
     # -- текст и списки ----------------------------------------------------
@@ -579,7 +660,7 @@ class _Builder:
             self.list_counters[level] = index
             marker = f"{index})"
         else:
-            marker = "•"
+            marker = _BULLET_MARKERS.get(self.options.bullet_style, "-")
         if level == 1:
             self.list_counters[2] = 0
         p = self._new_paragraph()
@@ -598,7 +679,8 @@ class _Builder:
         p = self._new_paragraph()
         _format_paragraph(p)
         if block.number:
-            fill_numbered_formula_paragraph(p, block.text, block.number)
+            number = self._next_object_number("formula")
+            fill_numbered_formula_paragraph(p, block.text, number)
             _mark_font(p)
         else:
             render = render_block_math(block.text, display=True)
@@ -618,9 +700,10 @@ class _Builder:
         ncols = max(len(r) for r in rows)
         rows = [r + [""] * (ncols - len(r)) for r in rows]
 
+        number = self._next_object_number("table")
         cap = self._new_paragraph()
         _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.RIGHT, keep_next=True)
-        _add_run(cap, _caption_text("Таблица", block.number, block.caption))
+        _add_run(cap, _caption_text("Таблица", number, block.caption, self.options.em_dash_mode))
 
         raw_rows = block.meta.get("raw_rows") if block.block_type == BlockType.TABLE else None
         use_raw = (
@@ -629,18 +712,27 @@ class _Builder:
             and all(isinstance(r, list) for r in raw_rows)
         )
 
-        table = self.doc.add_table(rows=len(rows), cols=ncols)
+        has_header = bool(block.meta.get("header", True))
+        add_col_nums = (
+            self.options.table_continuation
+            and has_header
+            and (len(rows) - 1 > 5)
+        )
+
+        total_rows = len(rows) + (1 if add_col_nums else 0)
+        table = self.doc.add_table(rows=total_rows, cols=ncols)
         _style_table(table, _column_widths(rows, ncols))
+
+        target_row_idx = 0
         for r_idx, row in enumerate(rows):
-            tr = table.rows[r_idx]._tr
+            tr = table.rows[target_row_idx]._tr
             tr_pr = tr.get_or_add_trPr()
-            cant_split = OxmlElement("w:cantSplit")
-            tr_pr.append(cant_split)
-            if r_idx == 0 and block.meta.get("header", True):
+            tr_pr.append(OxmlElement("w:cantSplit"))
+            if r_idx == 0 and has_header and self.options.table_continuation:
                 tr_pr.append(OxmlElement("w:tblHeader"))
             raw_row = raw_rows[r_idx] if use_raw else None
             for c_idx, value in enumerate(row):
-                paragraph = table.cell(r_idx, c_idx).paragraphs[0]
+                paragraph = table.cell(target_row_idx, c_idx).paragraphs[0]
                 _format_paragraph(
                     paragraph,
                     align=WD_ALIGN_PARAGRAPH.LEFT,
@@ -652,6 +744,25 @@ class _Builder:
                     else value
                 )
                 self._add_cell_inlines(paragraph, cell_source)
+            target_row_idx += 1
+
+            # Вторая заголовочная строка с номерами столбцов для длинных таблиц (> 5 строк данных)
+            if r_idx == 0 and add_col_nums:
+                num_tr = table.rows[target_row_idx]._tr
+                num_tr_pr = num_tr.get_or_add_trPr()
+                num_tr_pr.append(OxmlElement("w:cantSplit"))
+                num_tr_pr.append(OxmlElement("w:tblHeader"))
+                for c_idx in range(ncols):
+                    paragraph = table.cell(target_row_idx, c_idx).paragraphs[0]
+                    _format_paragraph(
+                        paragraph,
+                        align=WD_ALIGN_PARAGRAPH.CENTER,
+                        line=None,
+                        keep_together=True,
+                    )
+                    _add_run(paragraph, str(c_idx + 1), size=11)
+                target_row_idx += 1
+
         self._mark("table")
         self.blank()
 
@@ -670,9 +781,10 @@ class _Builder:
     # -- листинги ----------------------------------------------------------
 
     def listing(self, block: DocBlock, code: str, language: str, filename: str = "") -> None:
+        number = self._next_object_number("listing")
         cap = self._new_paragraph()
         _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.LEFT, keep_next=True)
-        _add_run(cap, _caption_text("Листинг", block.number, block.caption))
+        _add_run(cap, _caption_text("Листинг", number, block.caption, self.options.em_dash_mode))
 
         table = self.doc.add_table(rows=1, cols=1)
         _style_table(table, [TEXT_WIDTH_TWIPS])
@@ -697,6 +809,9 @@ class _Builder:
     def figure(self, block: DocBlock) -> None:
         files = self._require_files(block, "скриншот")
         many = len(files) > 1
+        self.figure_counter += 1
+        fig_num = self.figure_counter
+        name = self._fix_dashes(block.caption)
         for idx, path in enumerate(files, start=1):
             stream, w_cm, h_cm = _load_picture(path)
             pic = self._new_paragraph()
@@ -708,9 +823,7 @@ class _Builder:
             )
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
 
-            self.figure_counter += 1
-            name = _replace_em_dash(block.caption)
-            label = f"Рисунок {self.figure_counter}"
+            label = f"Рисунок {fig_num}"
             if name:
                 label += f" – {name}"
             if many:
@@ -773,7 +886,7 @@ class _Builder:
             self._dispatch(block)
 
         if include_refs and not refs_emitted:
-            self.references_heading()
+            self.references_heading(page_break_before=self._has_content)
             self._mark("section")
             for ref in self.report.references:
                 self.list_item(
@@ -827,7 +940,11 @@ def build_report_document(
     разрешаются от ``base_dir``.
     """
     if report.options.include_title_page:
-        doc = build_title_document(report.title, template_path)
+        doc = build_title_document(
+            report.title,
+            template_path,
+            header_mode=report.options.title_header_mode,
+        )
     else:
         doc = Document()
     _setup_section(doc, report.options.include_title_page)
