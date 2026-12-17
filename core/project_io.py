@@ -1,31 +1,446 @@
-"""Save and load .gostrep project draft files."""
+"""Save and load .gostrep project draft files (ZIP v2 container + legacy JSON v1)."""
 
 from __future__ import annotations
 
+import atexit
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import shutil
+import tempfile
+import zipfile
 
 from core.models import ProjectDraft
 
 
 PROJECT_EXTENSION = ".gostrep"
+FORMAT_VERSION = 2
+LEGACY_FORMAT_VERSION = 1
+APP_VERSION = "1.1.0"
+
+MANIFEST_NAME = "manifest.json"
+PROJECT_JSON_NAME = "project.json"
+ASSETS_PREFIX = "assets/"
+
+_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".svg"}
+)
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_ACTIVE_TEMP_DIRS: set[Path] = set()
 
 
-def save_project(draft: ProjectDraft, path: Path | str) -> Path:
-    """Serialize a ProjectDraft to a UTF-8 JSON .gostrep file."""
+class ProjectIOError(ValueError):
+    """Raised when a .gostrep archive is malformed or unsafe."""
+
+
+@dataclass
+class ProjectSaveResult:
+    """Result metadata returned by save_project_bundle()."""
+
+    path: Path
+    format_version: int = FORMAT_VERSION
+    packed_files: int = 0
+    deduplicated_files: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ProjectLoadResult:
+    """Result metadata returned by load_project_bundle()."""
+
+    draft: ProjectDraft
+    path: Path
+    format_version: int = FORMAT_VERSION
+    temp_dir: Path | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def cleanup_temp_dir(temp_dir: Path | str | None) -> None:
+    """Safely remove a managed session extraction directory."""
+    if temp_dir is None:
+        return
+    resolved = Path(temp_dir).resolve()
+    _ACTIVE_TEMP_DIRS.discard(resolved)
+    if resolved.exists():
+        shutil.rmtree(resolved, ignore_errors=True)
+
+
+def cleanup_all_temp_dirs() -> None:
+    """Remove all managed session extraction directories created in this process."""
+    for path in list(_ACTIVE_TEMP_DIRS):
+        cleanup_temp_dir(path)
+
+
+atexit.register(cleanup_all_temp_dirs)
+
+
+def is_zip_project(path: Path | str) -> bool:
+    """Return True if *path* is an existing ZIP-based .gostrep container."""
+    file_path = Path(path)
+    return file_path.is_file() and zipfile.is_zipfile(file_path)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sanitize_filename(name: str) -> str:
+    base = Path(name).name
+    parsed = Path(base)
+    raw_stem = parsed.stem
+    raw_suffix = parsed.suffix
+
+    stem = _UNSAFE_FILENAME_RE.sub("_", raw_stem)
+    stem = _WHITESPACE_RE.sub("_", stem).strip("._")
+    if not stem or stem in {".", ".."}:
+        stem = "file"
+    if len(stem) > 80:
+        stem = stem[:80].rstrip("._") or "file"
+
+    suffix = _UNSAFE_FILENAME_RE.sub("", raw_suffix)
+    suffix = _WHITESPACE_RE.sub("", suffix)
+    if len(suffix) > 16:
+        suffix = suffix[:16]
+
+    return f"{stem}{suffix}"
+
+
+def _asset_category(path: Path) -> str:
+    if path.suffix.lower() in _IMAGE_EXTENSIONS:
+        return "images"
+    return "files"
+
+
+def _make_unique_archive_path(
+    category: str,
+    hash8: str,
+    safe_name: str,
+    used_paths: set[str],
+) -> str:
+    candidate = f"assets/{category}/{hash8}_{safe_name}"
+    if candidate not in used_paths:
+        return candidate
+
+    parsed = PurePosixPath(safe_name)
+    stem = parsed.stem
+    suffix = parsed.suffix
+    counter = 2
+    while True:
+        alt = f"assets/{category}/{hash8}_{stem}_{counter}{suffix}"
+        if alt not in used_paths:
+            return alt
+        counter += 1
+
+
+def _validate_zip_member_path(member_name: str, extract_root: Path) -> Path:
+    """Validate an archive member path against Zip Slip and return its target Path."""
+    if not member_name or "\x00" in member_name:
+        raise ProjectIOError(f"Некорректное имя файла в архиве .gostrep: {member_name!r}")
+
+    normalized = member_name.replace("\\", "/")
+    posix_path = PurePosixPath(normalized)
+    win_path = PureWindowsPath(member_name)
+
+    if normalized.startswith("/") or posix_path.is_absolute() or win_path.is_absolute():
+        raise ProjectIOError(
+            f"Небезопасный абсолютный путь в архиве .gostrep (Zip Slip): {member_name}"
+        )
+
+    for part in posix_path.parts:
+        if part in ("..", ""):
+            raise ProjectIOError(
+                f"Небезопасный путь в архиве .gostrep (Zip Slip): {member_name}"
+            )
+        if ":" in part:
+            raise ProjectIOError(
+                f"Небезопасный путь с диском в архиве .gostrep (Zip Slip): {member_name}"
+            )
+
+    root_resolved = extract_root.resolve()
+    target_resolved = (root_resolved / Path(*posix_path.parts)).resolve()
+    if not target_resolved.is_relative_to(root_resolved):
+        raise ProjectIOError(
+            f"Попытка выхода за пределы каталога распаковки (Zip Slip): {member_name}"
+        )
+    return target_resolved
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    mode = (info.external_attr >> 16) & 0o170000
+    return mode == 0o120000
+
+
+def _resolve_source_file(raw_path: str, base_dir: Path | None) -> Path:
+    candidate = Path(raw_path)
+    if not candidate.is_absolute() and base_dir is not None:
+        return (base_dir / candidate).resolve()
+    return candidate
+
+
+def save_project_bundle(
+    draft: ProjectDraft,
+    path: Path | str,
+    *,
+    base_dir: Path | str | None = None,
+) -> ProjectSaveResult:
+    """Atomically save a ProjectDraft as a self-contained ZIP v2 .gostrep archive."""
     file_path = Path(path)
     if file_path.suffix.lower() != PROJECT_EXTENSION:
         file_path = file_path.with_suffix(PROJECT_EXTENSION)
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(draft.to_dict(), ensure_ascii=False, indent=2)
-    file_path.write_text(payload + "\n", encoding="utf-8")
-    return file_path
+
+    resolved_base = Path(base_dir).resolve() if base_dir is not None else None
+    warnings: list[str] = []
+    packed_files = 0
+    deduplicated_files = 0
+
+    digest_to_arcpath: dict[str, str] = {}
+    used_arcpaths: set[str] = set()
+    files_to_write: list[tuple[Path, str]] = []
+    serialized_assets: dict[str, list[str]] = {}
+
+    for slot_id, paths in draft.assets.items():
+        slot_entries: list[str] = []
+        for raw_p in paths:
+            if not raw_p:
+                continue
+            src = _resolve_source_file(raw_p, resolved_base)
+            if not src.is_file():
+                warnings.append(
+                    f"Файл не найден и не упакован (слот «{slot_id}»): {raw_p}"
+                )
+                slot_entries.append(raw_p)
+                continue
+
+            digest = _sha256_file(src)
+            if digest in digest_to_arcpath:
+                arcpath = digest_to_arcpath[digest]
+                deduplicated_files += 1
+            else:
+                category = _asset_category(src)
+                safe_name = _sanitize_filename(src.name)
+                arcpath = _make_unique_archive_path(
+                    category, digest[:8], safe_name, used_arcpaths
+                )
+                digest_to_arcpath[digest] = arcpath
+                used_arcpaths.add(arcpath)
+                files_to_write.append((src, arcpath))
+                packed_files += 1
+
+            slot_entries.append(arcpath)
+        serialized_assets[slot_id] = slot_entries
+
+    project_payload = draft.to_dict()
+    project_payload["assets"] = serialized_assets
+
+    manifest_payload = {
+        "format_version": FORMAT_VERSION,
+        "app_version": APP_VERSION,
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{file_path.name}.",
+        suffix=".tmp",
+        dir=str(file_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        with zipfile.ZipFile(
+            tmp_path,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=6,
+        ) as zf:
+            zf.writestr(
+                MANIFEST_NAME,
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
+            )
+            zf.writestr(
+                PROJECT_JSON_NAME,
+                json.dumps(project_payload, ensure_ascii=False, indent=2) + "\n",
+            )
+            for src_path, arcpath in files_to_write:
+                zf.write(src_path, arcname=arcpath)
+
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return ProjectSaveResult(
+        path=file_path,
+        format_version=FORMAT_VERSION,
+        packed_files=packed_files,
+        deduplicated_files=deduplicated_files,
+        warnings=warnings,
+    )
+
+
+def _load_zip_project(
+    file_path: Path,
+    *,
+    extract_dir: Path | str | None = None,
+) -> ProjectLoadResult:
+    warnings: list[str] = []
+    created_temp_dir: Path | None = None
+
+    with zipfile.ZipFile(file_path, mode="r") as zf:
+        infos = zf.infolist()
+
+        # First-pass validation of every member before touching the filesystem.
+        probe_root = Path(extract_dir).resolve() if extract_dir is not None else Path(
+            tempfile.gettempdir()
+        ).resolve() / "__gostguap_probe__"
+        for info in infos:
+            if _is_zip_symlink(info):
+                raise ProjectIOError(
+                    f"Символическая ссылка в архиве .gostrep запрещена: {info.filename}"
+                )
+            _validate_zip_member_path(info.filename, probe_root)
+
+        names_set = {info.filename.replace("\\", "/") for info in infos}
+        if PROJECT_JSON_NAME not in names_set:
+            raise ProjectIOError(
+                f"В архиве .gostrep отсутствует {PROJECT_JSON_NAME}: {file_path}"
+            )
+
+        format_version = FORMAT_VERSION
+        if MANIFEST_NAME in names_set:
+            raw_manifest = json.loads(zf.read(MANIFEST_NAME).decode("utf-8"))
+            if not isinstance(raw_manifest, dict):
+                raise ProjectIOError(f"Некорректный {MANIFEST_NAME} в {file_path}")
+            format_version = int(raw_manifest.get("format_version", FORMAT_VERSION))
+
+        raw_project = json.loads(zf.read(PROJECT_JSON_NAME).decode("utf-8"))
+        if not isinstance(raw_project, dict):
+            raise ProjectIOError(f"Некорректный {PROJECT_JSON_NAME} в {file_path}")
+        draft = ProjectDraft.from_dict(raw_project)
+
+        if extract_dir is not None:
+            target_root = Path(extract_dir).resolve()
+            target_root.mkdir(parents=True, exist_ok=True)
+        else:
+            created_temp_dir = Path(
+                tempfile.mkdtemp(prefix="gostguap_project_")
+            ).resolve()
+            _ACTIVE_TEMP_DIRS.add(created_temp_dir)
+            target_root = created_temp_dir
+
+        try:
+            for info in infos:
+                norm_name = info.filename.replace("\\", "/")
+                if info.is_dir() or not norm_name.startswith(ASSETS_PREFIX):
+                    continue
+                dest = _validate_zip_member_path(norm_name, target_root)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_stream, dest.open("wb") as dst_stream:
+                    shutil.copyfileobj(src_stream, dst_stream)
+
+            restored_assets: dict[str, list[str]] = {}
+            for slot_id, paths in draft.assets.items():
+                restored_list: list[str] = []
+                for raw_p in paths:
+                    norm_p = raw_p.replace("\\", "/")
+                    if norm_p.startswith(ASSETS_PREFIX):
+                        dest = _validate_zip_member_path(norm_p, target_root)
+                        if dest.is_file():
+                            restored_list.append(str(dest))
+                        else:
+                            warnings.append(
+                                f"Вложение отсутствует в архиве (слот «{slot_id}»): {raw_p}"
+                            )
+                            restored_list.append(raw_p)
+                    else:
+                        restored_list.append(raw_p)
+                        if raw_p and not Path(raw_p).is_file():
+                            warnings.append(
+                                f"Внешний файл не найден на диске (слот «{slot_id}»): {raw_p}"
+                            )
+                restored_assets[slot_id] = restored_list
+
+            draft.assets = restored_assets
+        except BaseException:
+            if created_temp_dir is not None:
+                cleanup_temp_dir(created_temp_dir)
+            raise
+
+    return ProjectLoadResult(
+        draft=draft,
+        path=file_path,
+        format_version=format_version,
+        temp_dir=target_root,
+        warnings=warnings,
+    )
+
+
+def _load_legacy_json_project(file_path: Path) -> ProjectLoadResult:
+    raw = json.loads(file_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ProjectIOError(f"Invalid .gostrep file format: {file_path}")
+    draft = ProjectDraft.from_dict(raw)
+
+    warnings: list[str] = []
+    base_dir = file_path.parent
+    for slot_id, paths in draft.assets.items():
+        for raw_p in paths:
+            if not raw_p:
+                continue
+            resolved = _resolve_source_file(raw_p, base_dir)
+            if not resolved.is_file():
+                warnings.append(
+                    f"Файл из старого проекта не найден на диске (слот «{slot_id}»): {raw_p}"
+                )
+
+    return ProjectLoadResult(
+        draft=draft,
+        path=file_path,
+        format_version=LEGACY_FORMAT_VERSION,
+        temp_dir=None,
+        warnings=warnings,
+    )
+
+
+def load_project_bundle(
+    path: Path | str,
+    *,
+    extract_dir: Path | str | None = None,
+) -> ProjectLoadResult:
+    """Load a .gostrep project (ZIP v2 container or legacy JSON v1)."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Файл проекта не найден: {file_path}")
+
+    if zipfile.is_zipfile(file_path):
+        return _load_zip_project(file_path, extract_dir=extract_dir)
+    return _load_legacy_json_project(file_path)
+
+
+def save_project(
+    draft: ProjectDraft,
+    path: Path | str,
+    *,
+    base_dir: Path | str | None = None,
+) -> Path:
+    """Serialize a ProjectDraft to a self-contained ZIP .gostrep file."""
+    return save_project_bundle(draft, path, base_dir=base_dir).path
 
 
 def load_project(path: Path | str) -> ProjectDraft:
-    """Load a ProjectDraft from a .gostrep JSON file."""
-    file_path = Path(path)
-    raw = json.loads(file_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Invalid .gostrep file format: {file_path}")
-    return ProjectDraft.from_dict(raw)
+    """Load a ProjectDraft from a .gostrep file (ZIP v2 or legacy JSON v1)."""
+    return load_project_bundle(path).draft

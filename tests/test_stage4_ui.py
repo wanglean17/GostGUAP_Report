@@ -246,9 +246,15 @@ def test_project_save_and_reload_roundtrip(qapp: QApplication, tmp_path: Path) -
         assert win.include_toc_check.isChecked() is True
         assert win.assets_panel.slot_count() == 3
         restored_assets = win.assets_panel.get_assets()
-        assert restored_assets["figure_1"] == [str(img)]
-        assert restored_assets["listing_1"] == [str(code_file)]
-        assert restored_assets["table_1"] == [str(csv_file)]
+        assert len(restored_assets["figure_1"]) == 1
+        assert len(restored_assets["listing_1"]) == 1
+        assert len(restored_assets["table_1"]) == 1
+        restored_fig = Path(restored_assets["figure_1"][0])
+        restored_code = Path(restored_assets["listing_1"][0])
+        restored_csv = Path(restored_assets["table_1"][0])
+        assert restored_fig.is_file() and restored_fig.read_bytes() == img.read_bytes()
+        assert restored_code.is_file() and restored_code.read_bytes() == code_file.read_bytes()
+        assert restored_csv.is_file() and restored_csv.read_bytes() == csv_file.read_bytes()
         assert win.validation_badge.property("badge") == "ok"
     finally:
         win.close()

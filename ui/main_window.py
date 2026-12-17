@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QTextCursor, QTextFormat
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QTextCursor,
+    QTextFormat,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -41,7 +48,13 @@ from core.models import (
 )
 from core.parser import ParseResult, parse_markdown
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets
-from core.project_io import PROJECT_EXTENSION, load_project, save_project
+from core.project_io import (
+    LEGACY_FORMAT_VERSION,
+    PROJECT_EXTENSION,
+    cleanup_temp_dir,
+    load_project_bundle,
+    save_project_bundle,
+)
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.prompt_tab import PromptTab
@@ -108,6 +121,8 @@ class MainWindow(QMainWindow):
         )
 
         self._project_path: Path | None = None
+        self._project_temp_dir: Path | None = None
+        self._last_io_warnings: list[str] = []
         self._parse_result: ParseResult | None = None
         self._last_issues: list[ValidationIssue] = []
         self._last_docx_path: Path | None = None
@@ -860,11 +875,19 @@ class MainWindow(QMainWindow):
             assets=self.assets_panel.get_assets(),
         )
 
+    def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
+        old_dir = self._project_temp_dir
+        self._project_temp_dir = new_temp_dir
+        if old_dir is not None and old_dir != new_temp_dir:
+            cleanup_temp_dir(old_dir)
+
     def load_project_draft(
         self,
         draft: ProjectDraft,
         project_path: Path | None = None,
+        temp_dir: Path | None = None,
     ) -> None:
+        self._replace_project_temp_dir(temp_dir)
         self._project_path = project_path
         self.title_form.set_title_data(draft.title)
         self.set_report_options(draft.options)
@@ -902,6 +925,7 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(base)
 
     def new_project(self) -> None:
+        self._last_io_warnings = []
         default_title = TitleData(
             department=self._presets.student.department,
             student_group=self._presets.student.student_group,
@@ -911,23 +935,47 @@ class MainWindow(QMainWindow):
         self.load_project_draft(
             ProjectDraft(title=default_title, options=ReportOptions()),
             project_path=None,
+            temp_dir=None,
         )
         self.build_result_label.setVisible(False)
         self.statusBar().showMessage("Создан новый проект", 3000)
 
     def save_project_to(self, path: Path | str) -> Path:
-        saved = save_project(self.to_project_draft(), path)
-        self._project_path = saved
+        base_dir = self._project_path.parent if self._project_path else None
+        result = save_project_bundle(self.to_project_draft(), path, base_dir=base_dir)
+        self._last_io_warnings = list(result.warnings)
+        self._project_path = result.path
         self._update_window_title()
-        self.statusBar().showMessage(f"Проект сохранён: {saved.name}", 4000)
-        return saved
+        if result.warnings:
+            self.statusBar().showMessage(
+                f"Проект сохранён с предупреждениями ({len(result.warnings)}): {result.path.name}",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Проект сохранён ({result.packed_files} вложений): {result.path.name}",
+                4000,
+            )
+        return result.path
 
     def open_project_from(self, path: Path | str) -> ProjectDraft:
         p = Path(path)
-        draft = load_project(p)
-        self.load_project_draft(draft, project_path=p)
-        self.statusBar().showMessage(f"Проект загружен: {p.name}", 4000)
-        return draft
+        result = load_project_bundle(p)
+        self._last_io_warnings = list(result.warnings)
+        self.load_project_draft(result.draft, project_path=p, temp_dir=result.temp_dir)
+        if result.format_version == LEGACY_FORMAT_VERSION:
+            self.statusBar().showMessage(
+                f"Открыт проект старого формата (JSON): {p.name} — при сохранении обновится до ZIP",
+                5000,
+            )
+        elif result.warnings:
+            self.statusBar().showMessage(
+                f"Проект загружен с предупреждениями ({len(result.warnings)}): {p.name}",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(f"Проект загружен: {p.name}", 4000)
+        return result.draft
 
     def _on_save_project(self) -> None:
         default_name = str(self._project_path) if self._project_path else f"report{PROJECT_EXTENSION}"
@@ -943,6 +991,17 @@ class MainWindow(QMainWindow):
             self.save_project_to(file_path)
         except OSError as exc:
             QMessageBox.critical(self, "Ошибка сохранения проекта", str(exc))
+            return
+        if self._last_io_warnings:
+            details = "\n".join(f"• {w}" for w in self._last_io_warnings[:15])
+            if len(self._last_io_warnings) > 15:
+                details += f"\n… и ещё {len(self._last_io_warnings) - 15}"
+            QMessageBox.warning(
+                self,
+                "Проект сохранён не полностью",
+                "Некоторые файлы не найдены на диске и не были упакованы в .gostrep:\n\n"
+                + details,
+            )
 
     def _on_open_project(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -957,6 +1016,21 @@ class MainWindow(QMainWindow):
             self.open_project_from(file_path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка открытия проекта", str(exc))
+            return
+        if self._last_io_warnings:
+            details = "\n".join(f"• {w}" for w in self._last_io_warnings[:15])
+            if len(self._last_io_warnings) > 15:
+                details += f"\n… и ещё {len(self._last_io_warnings) - 15}"
+            QMessageBox.warning(
+                self,
+                "Недостающие файлы в проекте",
+                "Проект открыт, но часть прикреплённых файлов не найдена:\n\n"
+                + details,
+            )
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._replace_project_temp_dir(None)
+        super().closeEvent(event)
 
     def open_standalone_title_window(self) -> TitleStandaloneWindow:
         win = TitleStandaloneWindow(
