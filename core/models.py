@@ -52,11 +52,17 @@ CONCLUSION_TITLES: tuple[str, ...] = (
     "ЗАКЛЮЧЕНИЕ",
 )
 
+TABLE_CONTINUATION_ALIGNS: tuple[tuple[str, str], ...] = (
+    ("left", "По левому краю (ГОСТ)"),
+    ("right", "По правому краю (как подпись)"),
+)
+
 _VALID_TITLE_HEADER_MODES = {k for k, _ in TITLE_HEADER_MODES}
 _VALID_NUMBERING_MODES = {k for k, _ in NUMBERING_MODES}
 _VALID_BULLET_STYLES = {k for k, _ in BULLET_STYLES}
 _VALID_EM_DASH_MODES = {k for k, _ in EM_DASH_MODES}
 _VALID_CONCLUSION_TITLES = set(CONCLUSION_TITLES)
+_VALID_TABLE_CONTINUATION_ALIGNS = {k for k, _ in TABLE_CONTINUATION_ALIGNS}
 
 
 class BlockType(str, Enum):
@@ -144,6 +150,7 @@ class ReportOptions:
     conclusion_title: str = "Выводы"  # "Выводы" | "ЗАКЛЮЧЕНИЕ"
     section_page_breaks: bool = False
     table_continuation: bool = False
+    table_continuation_align: str = "left"  # "left" | "right"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +165,7 @@ class ReportOptions:
             "conclusion_title": self.conclusion_title,
             "section_page_breaks": self.section_page_breaks,
             "table_continuation": self.table_continuation,
+            "table_continuation_align": self.table_continuation_align,
         }
 
     @classmethod
@@ -201,6 +209,11 @@ class ReportOptions:
             ),
             table_continuation=bool(
                 data.get("table_continuation", defaults.table_continuation)
+            ),
+            table_continuation_align=_pick(
+                "table_continuation_align",
+                _VALID_TABLE_CONTINUATION_ALIGNS,
+                defaults.table_continuation_align,
             ),
         )
 

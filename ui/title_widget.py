@@ -25,6 +25,7 @@ from core.models import (
     COURSE_LABELS,
     EM_DASH_MODES,
     NUMBERING_MODES,
+    TABLE_CONTINUATION_ALIGNS,
     TEACHER_POSITIONS,
     TITLE_HEADER_MODES,
     WORK_TYPES,
@@ -484,14 +485,36 @@ class ReportOptionsWidget(QGroupBox):
             root.addWidget(chk)
             chk.toggled.connect(self._emit_changed)
 
+        align_row = QHBoxLayout()
+        align_row.setContentsMargins(24, 0, 0, 0)
+        align_row.setSpacing(8)
+        self.table_continuation_align_label = QLabel("Выравнивание «Продолжение таблицы N»:")
+        self.table_continuation_align_label.setObjectName("SectionHint")
+        self.table_continuation_align_combo = QComboBox()
+        for value, label in TABLE_CONTINUATION_ALIGNS:
+            self.table_continuation_align_combo.addItem(label, value)
+        self.table_continuation_align_combo.setEnabled(False)
+        self.table_continuation_align_label.setEnabled(False)
+        align_row.addWidget(self.table_continuation_align_label)
+        align_row.addWidget(self.table_continuation_align_combo)
+        align_row.addStretch(1)
+        root.addLayout(align_row)
+
+        self.table_continuation_check.toggled.connect(self._sync_table_continuation_controls)
+
         for combo in (
             self.title_header_mode_combo,
             self.numbering_mode_combo,
             self.bullet_style_combo,
             self.em_dash_mode_combo,
             self.conclusion_title_combo,
+            self.table_continuation_align_combo,
         ):
             combo.currentIndexChanged.connect(self._emit_changed)
+
+    def _sync_table_continuation_controls(self, enabled: bool) -> None:
+        self.table_continuation_align_label.setEnabled(enabled)
+        self.table_continuation_align_combo.setEnabled(enabled)
 
     def _emit_changed(self) -> None:
         if not self._updating:
@@ -516,6 +539,9 @@ class ReportOptionsWidget(QGroupBox):
             conclusion_title=str(self.conclusion_title_combo.currentData() or "Выводы"),
             section_page_breaks=self.section_page_breaks_check.isChecked(),
             table_continuation=self.table_continuation_check.isChecked(),
+            table_continuation_align=str(
+                self.table_continuation_align_combo.currentData() or "left"
+            ),
         )
 
     def set_options(self, options: ReportOptions) -> None:
@@ -531,6 +557,11 @@ class ReportOptionsWidget(QGroupBox):
             self._set_combo_by_data(self.conclusion_title_combo, options.conclusion_title)
             self.section_page_breaks_check.setChecked(options.section_page_breaks)
             self.table_continuation_check.setChecked(options.table_continuation)
+            self._set_combo_by_data(
+                self.table_continuation_align_combo,
+                options.table_continuation_align,
+            )
+            self._sync_table_continuation_controls(options.table_continuation)
         finally:
             self._updating = False
         self.options_changed.emit()

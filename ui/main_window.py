@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
+import shutil
 from typing import Mapping, Sequence
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
@@ -16,6 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -40,13 +43,26 @@ from PySide6.QtWidgets import (
 
 from core.docx_builder import ReportBuildError, build_report
 from core.models import (
+    TABLE_CONTINUATION_ALIGNS,
     BlockType,
     ProjectDraft,
     ReportDocument,
     ReportOptions,
     TitleData,
 )
+from core.office_backend import (
+    OfficeBackendStatus,
+    PostprocessResult,
+    detect_office_backend,
+    postprocess_docx,
+)
 from core.parser import ParseResult, parse_markdown
+from core.pdf_preview import (
+    PdfPreviewRenderer,
+    cleanup_preview_path,
+    create_preview_temp_dir,
+    is_pymupdf_available,
+)
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets
 from core.project_io import (
     LEGACY_FORMAT_VERSION,
@@ -57,16 +73,30 @@ from core.project_io import (
 )
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
+from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
 from ui.title_dialog import TitleStandaloneWindow
 from ui.title_widget import ReportOptionsWidget, TitleFormWidget
 
 
-class BuildReportWorker(QThread):
-    """Фоновая сборка .docx, чтобы интерфейс оставался отзывчивым."""
+@dataclass
+class BuildWorkerResult:
+    """Результат фоновой сборки DOCX, постобработки и рендера миниатюр PDF."""
 
-    finished_ok = Signal(str)
+    docx_path: Path
+    pdf_path: Path | None = None
+    preview_dir: Path | None = None
+    thumbnails: list[bytes] = field(default_factory=list)
+    postprocess: PostprocessResult | None = None
+    preview_warning: str = ""
+
+
+class BuildReportWorker(QThread):
+    """Фоновая сборка .docx, опциональная постобработка и рендер миниатюр PDF."""
+
+    progress_text = Signal(str)
+    finished_ok = Signal(object)
     failed = Signal(str)
 
     def __init__(
@@ -75,6 +105,9 @@ class BuildReportWorker(QThread):
         output_path: Path,
         assets: Mapping[str, Sequence[str]],
         base_dir: Path | None = None,
+        office_status: OfficeBackendStatus | None = None,
+        use_word_postprocess: bool = False,
+        show_pdf_preview: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -82,19 +115,78 @@ class BuildReportWorker(QThread):
         self._output_path = output_path
         self._assets = {k: list(v) for k, v in assets.items()}
         self._base_dir = base_dir
+        self._office_status = office_status or OfficeBackendStatus()
+        self._use_word_postprocess = use_word_postprocess
+        self._show_pdf_preview = show_pdf_preview
 
     def run(self) -> None:
+        preview_dir: Path | None = None
         try:
+            self.progress_text.emit("Сборка документа .docx...")
             out = build_report(
                 self._report,
                 self._output_path,
                 assets=self._assets,
                 base_dir=self._base_dir,
             )
-            self.finished_ok.emit(str(out))
+
+            need_word = self._use_word_postprocess and self._office_status.word_available
+            need_pdf = self._show_pdf_preview and self._office_status.pdf_available
+
+            postprocess: PostprocessResult | None = None
+            pdf_path: Path | None = None
+            thumbnails: list[bytes] = []
+            preview_warning = ""
+
+            if need_word or need_pdf:
+                if need_pdf:
+                    preview_dir = create_preview_temp_dir()
+                postprocess = postprocess_docx(
+                    out,
+                    self._report.options,
+                    backend_status=self._office_status,
+                    use_word_postprocess=need_word,
+                    export_pdf=need_pdf,
+                    pdf_output_dir=preview_dir,
+                    status_callback=self.progress_text.emit,
+                )
+                pdf_path = postprocess.pdf_path
+
+            if pdf_path is not None and pdf_path.is_file():
+                if self._show_pdf_preview:
+                    if is_pymupdf_available():
+                        self.progress_text.emit("Рендеринг миниатюр страниц PDF...")
+                        try:
+                            with PdfPreviewRenderer(pdf_path) as renderer:
+                                thumbnails = renderer.render_thumbnails()
+                        except Exception as exc:  # noqa: BLE001
+                            preview_warning = (
+                                f"PDF сформирован, но не удалось отрендерить миниатюры: {exc}"
+                            )
+                    else:
+                        preview_warning = (
+                            "PDF сформирован, но пакет PyMuPDF не установлен — "
+                            "миниатюры недоступны (файл можно сохранить кнопкой «Сохранить PDF...»)."
+                        )
+            elif preview_dir is not None:
+                cleanup_preview_path(preview_dir)
+                preview_dir = None
+
+            self.finished_ok.emit(
+                BuildWorkerResult(
+                    docx_path=out,
+                    pdf_path=pdf_path,
+                    preview_dir=preview_dir,
+                    thumbnails=thumbnails,
+                    postprocess=postprocess,
+                    preview_warning=preview_warning,
+                )
+            )
         except (ReportBuildError, OSError, ValueError) as exc:
+            cleanup_preview_path(preview_dir)
             self.failed.emit(str(exc))
         except Exception as exc:  # noqa: BLE001
+            cleanup_preview_path(preview_dir)
             self.failed.emit(f"Непредвиденная ошибка сборки: {exc}")
 
 
@@ -106,6 +198,7 @@ class MainWindow(QMainWindow):
         presets_path: Path | str = DEFAULT_PRESETS_PATH,
         imported_tables_dir: Path | str = IMPORTED_TABLES_DIR,
         pasted_images_dir: Path | str | None = None,
+        office_status: OfficeBackendStatus | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -119,6 +212,9 @@ class MainWindow(QMainWindow):
         self._pasted_images_dir = (
             Path(pasted_images_dir) if pasted_images_dir is not None else None
         )
+        self._office_status: OfficeBackendStatus = (
+            office_status if office_status is not None else detect_office_backend()
+        )
 
         self._project_path: Path | None = None
         self._project_temp_dir: Path | None = None
@@ -126,10 +222,15 @@ class MainWindow(QMainWindow):
         self._parse_result: ParseResult | None = None
         self._last_issues: list[ValidationIssue] = []
         self._last_docx_path: Path | None = None
+        self._last_pdf_path: Path | None = None
+        self._preview_temp_dir: Path | None = None
+        self._pdf_renderer: PdfPreviewRenderer | None = None
+        self._syncing_table_align = False
         self._build_worker: BuildReportWorker | None = None
         self._title_window: TitleStandaloneWindow | None = None
 
         self._build_ui()
+        self._sync_export_table_align_from_options()
         self._refresh_validation()
 
     # ------------------------------------------------------------------
@@ -229,6 +330,7 @@ class MainWindow(QMainWindow):
         self.conclusion_title_combo = self.options_widget.conclusion_title_combo
         self.section_page_breaks_check = self.options_widget.section_page_breaks_check
         self.table_continuation_check = self.options_widget.table_continuation_check
+        self.table_continuation_align_combo = self.options_widget.table_continuation_align_combo
 
         layout.addWidget(self.options_widget)
         layout.addStretch(1)
@@ -333,7 +435,16 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        layout.addWidget(splitter, 1)
+
+        # Верхняя часть: pre-flight проверка, настройки постобработки и кнопки сборки
+        upper = QWidget()
+        upper_layout = QVBoxLayout(upper)
+        upper_layout.setContentsMargins(0, 0, 0, 4)
+        upper_layout.setSpacing(8)
 
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -345,30 +456,91 @@ class MainWindow(QMainWindow):
         top.addStretch(1)
         top.addWidget(self.export_summary_badge)
         top.addWidget(self.revalidate_btn)
-        layout.addLayout(top)
+        upper_layout.addLayout(top)
 
         self.issues_list = QListWidget()
         self.issues_list.setAlternatingRowColors(True)
+        self.issues_list.setMinimumHeight(90)
         self.issues_list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         self.issues_list.itemClicked.connect(self._on_issue_item_clicked)
         self.issues_list.itemDoubleClicked.connect(self._on_issue_item_clicked)
-        layout.addWidget(self.issues_list, 1)
+        upper_layout.addWidget(self.issues_list, 1)
+
+        # Панель движка постобработки и настроек экспорта
+        export_box = QGroupBox("Постобработка и предпросмотр PDF")
+        export_layout = QVBoxLayout(export_box)
+        export_layout.setSpacing(8)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.office_backend_badge = QLabel()
+        self.office_backend_badge.setWordWrap(True)
+        badge_level = (
+            "ok"
+            if self._office_status.mode == "word"
+            else ("warning" if self._office_status.mode == "libreoffice" else "neutral")
+        )
+        set_badge_style(self.office_backend_badge, badge_level, self._office_status.summary)
+        status_row.addWidget(self.office_backend_badge, 1)
+        export_layout.addLayout(status_row)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(14)
+
+        self.use_word_postprocess_check = QCheckBox(
+            "Постобработка в MS Word (обновить оглавление/поля и разбить длинные таблицы)"
+        )
+        self.use_word_postprocess_check.setEnabled(self._office_status.word_available)
+        self.use_word_postprocess_check.setChecked(self._office_status.word_available)
+        if not self._office_status.word_available and self._office_status.word_reason:
+            self.use_word_postprocess_check.setToolTip(self._office_status.word_reason)
+
+        self.show_pdf_preview_check = QCheckBox("Показать предпросмотр страниц (PDF)")
+        self.show_pdf_preview_check.setEnabled(self._office_status.pdf_available)
+        self.show_pdf_preview_check.setChecked(self._office_status.pdf_available)
+        self.show_pdf_preview_check.toggled.connect(self._on_show_pdf_preview_toggled)
+
+        opts_row.addWidget(self.use_word_postprocess_check)
+        opts_row.addWidget(self.show_pdf_preview_check)
+        opts_row.addStretch(1)
+        export_layout.addLayout(opts_row)
+
+        align_row = QHBoxLayout()
+        align_row.setSpacing(8)
+        self.export_table_align_label = QLabel("Выравнивание «Продолжение таблицы N»:")
+        self.export_table_align_label.setObjectName("SectionHint")
+        self.export_table_align_combo = QComboBox()
+        for value, label in TABLE_CONTINUATION_ALIGNS:
+            self.export_table_align_combo.addItem(label, value)
+        self.export_table_align_combo.currentIndexChanged.connect(
+            self._on_export_table_align_changed
+        )
+        align_row.addWidget(self.export_table_align_label)
+        align_row.addWidget(self.export_table_align_combo)
+        align_row.addStretch(1)
+        export_layout.addLayout(align_row)
+
+        upper_layout.addWidget(export_box)
 
         self.build_progress = QProgressBar()
         self.build_progress.setRange(0, 0)
         self.build_progress.setVisible(False)
-        layout.addWidget(self.build_progress)
+        upper_layout.addWidget(self.build_progress)
 
         self.build_result_label = QLabel("")
         self.build_result_label.setWordWrap(True)
         self.build_result_label.setVisible(False)
-        layout.addWidget(self.build_result_label)
+        upper_layout.addWidget(self.build_result_label)
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.build_docx_btn = QPushButton("Сформировать отчёт .docx")
         self.build_docx_btn.setProperty("variant", "primary")
         self.build_docx_btn.clicked.connect(self._on_build_docx)
+
+        self.save_pdf_btn = QPushButton("Сохранить PDF...")
+        self.save_pdf_btn.setEnabled(False)
+        self.save_pdf_btn.clicked.connect(self._on_save_pdf)
 
         self.open_docx_btn = QPushButton("Открыть готовый файл")
         self.open_docx_btn.setEnabled(False)
@@ -379,10 +551,21 @@ class MainWindow(QMainWindow):
         self.open_folder_btn.clicked.connect(self._open_last_folder)
 
         actions.addWidget(self.build_docx_btn)
+        actions.addWidget(self.save_pdf_btn)
         actions.addWidget(self.open_docx_btn)
         actions.addWidget(self.open_folder_btn)
         actions.addStretch(1)
-        layout.addLayout(actions)
+        upper_layout.addLayout(actions)
+
+        splitter.addWidget(upper)
+
+        # Нижняя часть: панель миниатюр PDF
+        self.pdf_preview_panel = PdfPreviewPanel(parent=page)
+        self.pdf_preview_panel.setVisible(
+            self._office_status.pdf_available and self.show_pdf_preview_check.isChecked()
+        )
+        splitter.addWidget(self.pdf_preview_panel)
+        splitter.setSizes([380, 260])
 
         return page
 
@@ -415,9 +598,41 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Пресеты сохранены", 3000)
 
     def _on_title_or_options_changed(self) -> None:
+        self._sync_export_table_align_from_options()
         if hasattr(self, "prompt_tab"):
             self.prompt_tab.sync_options(self.get_report_options())
         self._refresh_validation()
+
+    def _sync_export_table_align_from_options(self) -> None:
+        if not hasattr(self, "export_table_align_combo") or self._syncing_table_align:
+            return
+        self._syncing_table_align = True
+        try:
+            opts = self.get_report_options()
+            enabled = opts.table_continuation
+            self.export_table_align_label.setEnabled(enabled)
+            self.export_table_align_combo.setEnabled(enabled)
+            idx = self.export_table_align_combo.findData(opts.table_continuation_align)
+            if idx >= 0 and self.export_table_align_combo.currentIndex() != idx:
+                self.export_table_align_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_table_align = False
+
+    def _on_export_table_align_changed(self) -> None:
+        if self._syncing_table_align:
+            return
+        value = str(self.export_table_align_combo.currentData() or "left")
+        self._syncing_table_align = True
+        try:
+            idx = self.table_continuation_align_combo.findData(value)
+            if idx >= 0 and self.table_continuation_align_combo.currentIndex() != idx:
+                self.table_continuation_align_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_table_align = False
+
+    def _on_show_pdf_preview_toggled(self, checked: bool) -> None:
+        if hasattr(self, "pdf_preview_panel"):
+            self.pdf_preview_panel.setVisible(checked and self._office_status.pdf_available)
 
     def _sync_prompt_from_title(self) -> None:
         options = self.get_report_options()
@@ -808,41 +1023,131 @@ class MainWindow(QMainWindow):
 
         self._start_build_worker(doc, Path(file_path), self.assets_panel.get_assets())
 
+    def _clear_pdf_preview(self, message: str | None = None) -> None:
+        if self._pdf_renderer is not None:
+            self._pdf_renderer.close()
+            self._pdf_renderer = None
+        old_dir = self._preview_temp_dir
+        self._preview_temp_dir = None
+        self._last_pdf_path = None
+        if old_dir is not None:
+            cleanup_preview_path(old_dir)
+        if hasattr(self, "save_pdf_btn"):
+            self.save_pdf_btn.setEnabled(False)
+        if hasattr(self, "pdf_preview_panel"):
+            if message is not None:
+                self.pdf_preview_panel.clear_preview(message)
+            else:
+                self.pdf_preview_panel.clear_preview()
+
     def _start_build_worker(
         self,
         doc: ReportDocument,
         output_path: Path,
         assets: Mapping[str, Sequence[str]],
     ) -> None:
+        self._clear_pdf_preview("Выполняется сборка документа...")
         self.build_docx_btn.setEnabled(False)
         self.build_progress.setVisible(True)
         self.build_result_label.setVisible(False)
         self.statusBar().showMessage("Сборка документа .docx...")
 
         base_dir = self._project_path.parent if self._project_path else None
-        worker = BuildReportWorker(doc, output_path, assets, base_dir=base_dir, parent=self)
+        worker = BuildReportWorker(
+            doc,
+            output_path,
+            assets,
+            base_dir=base_dir,
+            office_status=self._office_status,
+            use_word_postprocess=(
+                self.use_word_postprocess_check.isEnabled()
+                and self.use_word_postprocess_check.isChecked()
+            ),
+            show_pdf_preview=(
+                self.show_pdf_preview_check.isEnabled()
+                and self.show_pdf_preview_check.isChecked()
+            ),
+            parent=self,
+        )
+        worker.progress_text.connect(self._on_build_progress_text)
         worker.finished_ok.connect(self._on_build_finished)
         worker.failed.connect(self._on_build_failed)
         worker.finished.connect(worker.deleteLater)
         self._build_worker = worker
         worker.start()
 
-    def _on_build_finished(self, path_str: str) -> None:
+    def _on_build_progress_text(self, text: str) -> None:
+        self.statusBar().showMessage(text)
+
+    def _on_build_finished(self, result: BuildWorkerResult) -> None:
         self._build_worker = None
         self.build_docx_btn.setEnabled(True)
         self.build_progress.setVisible(False)
-        self._last_docx_path = Path(path_str)
+        self._last_docx_path = result.docx_path
         self.open_docx_btn.setEnabled(True)
         self.open_folder_btn.setEnabled(True)
 
-        msg = f"Отчёт успешно сформирован: {self._last_docx_path}"
-        if self.include_toc_check.isChecked():
-            msg += (
-                "\nПодсказка: включено автооглавление — при открытии файла в Microsoft Word "
+        # Заменяем временный PDF-предпросмотр новым
+        self._clear_pdf_preview()
+        self._preview_temp_dir = result.preview_dir
+        self._last_pdf_path = result.pdf_path
+
+        if result.pdf_path is not None and result.pdf_path.is_file():
+            self.save_pdf_btn.setEnabled(True)
+            if result.thumbnails and is_pymupdf_available():
+                try:
+                    self._pdf_renderer = PdfPreviewRenderer(result.pdf_path)
+                    self.pdf_preview_panel.set_preview(self._pdf_renderer, result.thumbnails)
+                    self.pdf_preview_panel.setVisible(self.show_pdf_preview_check.isChecked())
+                except Exception as exc:  # noqa: BLE001
+                    self.pdf_preview_panel.clear_preview(
+                        f"Не удалось открыть PDF для предпросмотра: {exc}"
+                    )
+            elif result.preview_warning:
+                self.pdf_preview_panel.clear_preview(result.preview_warning)
+
+        lines = [f"Отчёт успешно сформирован: {self._last_docx_path}"]
+        post = result.postprocess
+        all_warnings: list[str] = []
+
+        if post is not None:
+            details: list[str] = []
+            if post.backend_used == "word":
+                if post.toc_updated:
+                    details.append("оглавление и поля обновлены в MS Word")
+                elif self.use_word_postprocess_check.isChecked():
+                    details.append("поля обновлены в MS Word")
+                if post.tables_split > 0:
+                    details.append(f"выполнено разбиений таблиц: {post.tables_split}")
+                if post.pdf_path is not None:
+                    details.append("PDF сформирован через MS Word")
+            elif post.backend_used == "libreoffice" and post.pdf_path is not None:
+                details.append("предпросмотр PDF сформирован через LibreOffice")
+            if details:
+                lines.append("Постобработка: " + "; ".join(details) + ".")
+            all_warnings.extend(post.warnings)
+
+        if result.preview_warning:
+            all_warnings.append(result.preview_warning)
+
+        toc_was_updated = bool(post and post.toc_updated)
+        if self.include_toc_check.isChecked() and not toc_was_updated:
+            lines.append(
+                "Подсказка: включено автооглавление — при открытии файла в Microsoft Word "
                 "нажмите «Да» в диалоге обновления полей (или F9 на блоке Содержания)."
             )
+
+        if all_warnings:
+            for w in all_warnings:
+                lines.append(f"Предупреждение: {w}")
+
+        msg = "\n".join(lines)
         self.build_result_label.setText(msg)
-        set_badge_style(self.build_result_label, "ok", msg)
+        set_badge_style(
+            self.build_result_label,
+            "warning" if all_warnings else "ok",
+            msg,
+        )
         self.build_result_label.setVisible(True)
         self.statusBar().showMessage(f"Сохранено: {self._last_docx_path.name}", 5000)
 
@@ -850,10 +1155,43 @@ class MainWindow(QMainWindow):
         self._build_worker = None
         self.build_docx_btn.setEnabled(True)
         self.build_progress.setVisible(False)
+        self._clear_pdf_preview("Сборка завершилась с ошибкой.")
         set_badge_style(self.build_result_label, "error", f"Ошибка сборки: {error_text}")
         self.build_result_label.setVisible(True)
         self.statusBar().showMessage("Ошибка сборки DOCX", 5000)
         QMessageBox.critical(self, "Ошибка сборки DOCX", error_text)
+
+    def _on_save_pdf(self) -> None:
+        if self._last_pdf_path is None or not self._last_pdf_path.is_file():
+            QMessageBox.information(
+                self,
+                "PDF не готов",
+                "Сначала сформируйте отчёт с включённым предпросмотром PDF.",
+            )
+            return
+
+        if self._last_docx_path is not None:
+            default_pdf = str(self._last_docx_path.with_suffix(".pdf"))
+        else:
+            default_pdf = str(Path(self._suggested_docx_name()).with_suffix(".pdf"))
+
+        target_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить отчёт PDF",
+            default_pdf,
+            "Документ PDF (*.pdf)",
+        )
+        if not target_path:
+            return
+        if not target_path.lower().endswith(".pdf"):
+            target_path += ".pdf"
+
+        try:
+            shutil.copy2(self._last_pdf_path, target_path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Ошибка сохранения PDF", str(exc))
+            return
+        self.statusBar().showMessage(f"PDF сохранён: {Path(target_path).name}", 5000)
 
     def _open_last_docx(self) -> None:
         if self._last_docx_path and self._last_docx_path.exists():
@@ -887,6 +1225,7 @@ class MainWindow(QMainWindow):
         project_path: Path | None = None,
         temp_dir: Path | None = None,
     ) -> None:
+        self._clear_pdf_preview()
         self._replace_project_temp_dir(temp_dir)
         self._project_path = project_path
         self.title_form.set_title_data(draft.title)
@@ -1029,6 +1368,9 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._build_worker is not None and self._build_worker.isRunning():
+            self._build_worker.wait(3000)
+        self._clear_pdf_preview()
         self._replace_project_temp_dir(None)
         super().closeEvent(event)
 

@@ -5,5 +5,7 @@ Pygments
 openpyxl
 latex2mathml
 Pillow
+pymupdf
+pywin32; sys_platform == "win32"
 pytest
 pyinstaller

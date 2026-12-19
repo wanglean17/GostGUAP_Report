@@ -116,6 +116,24 @@ QFrame#SlotCard[active="true"] {
     background-color: #1F2634;
 }
 
+QToolButton#PdfThumbCard {
+    background-color: #1A1F28;
+    border: 1px solid #2E3748;
+    border-radius: 8px;
+    padding: 8px;
+    color: #DCE4F2;
+    font-weight: 600;
+}
+
+QToolButton#PdfThumbCard:hover {
+    border: 1px solid #5893FF;
+    background-color: #202838;
+}
+
+QToolButton#PdfThumbCard:pressed {
+    background-color: #263147;
+}
+
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {
     background-color: #101318;
     color: #EEF2F8;
