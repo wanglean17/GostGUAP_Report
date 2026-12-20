@@ -240,8 +240,14 @@ def test_section_page_breaks_and_conclusion_strict_title() -> None:
     s2 = next(p for p in doc.paragraphs if p.text == "2\tВторой раздел")
     concl = next(p for p in doc.paragraphs if p.text == "ЗАКЛЮЧЕНИЕ")
 
-    # Первый раздел после титульника не должен плодить пустую страницу
-    assert not s1.paragraph_format.page_break_before
+    # Первый раздел после титульника начинается со 2-й страницы через page_break_before,
+    # без дополнительного w:br[@w:type="page"] на титульнике (пустая страница не плодится)
+    assert s1.paragraph_format.page_break_before is True
+    city = next(p for p in doc.paragraphs if "Санкт-Петербург" in p.text)
+    assert not any(
+        br.get(qn("w:type")) == "page"
+        for br in city._p.findall(".//" + qn("w:br"))
+    )
     # Второй раздел начинается с новой страницы
     assert s2.paragraph_format.page_break_before is True
     # Заключение: КАПСОМ, по центру, с новой страницы

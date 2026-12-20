@@ -128,6 +128,40 @@ _PPR_BEFORE_FRAME_PR: frozenset[str] = frozenset(
 )
 
 
+def _strip_outline_and_heading_styles(doc: DocxDocument) -> None:
+    """Remove outline levels and Heading styles from all title page paragraphs.
+
+    Prevents any title page text (body or table cells) from appearing in
+    Microsoft Word's automatic Table of Contents (TOC \\o "1-2" \\h \\z \\u),
+    while preserving direct run/paragraph formatting.
+    """
+    heading_style_ids: set[str] = set()
+    for style in doc.styles:
+        name = (style.name or "").strip().lower()
+        ppr = style.element.find(qn("w:pPr"))
+        has_outline = ppr is not None and ppr.find(qn("w:outlineLvl")) is not None
+        if name.startswith("heading") or name.startswith("заголовок") or has_outline:
+            if style.style_id:
+                heading_style_ids.add(style.style_id)
+
+    for p_el in doc.element.body.iter(qn("w:p")):
+        ppr = p_el.find(qn("w:pPr"))
+        if ppr is None:
+            continue
+        for ol in list(ppr.findall(qn("w:outlineLvl"))):
+            ppr.remove(ol)
+        pstyle = ppr.find(qn("w:pStyle"))
+        if pstyle is not None:
+            val = pstyle.get(qn("w:val")) or ""
+            val_low = val.strip().lower()
+            if (
+                val in heading_style_ids
+                or val_low.startswith("heading")
+                or val_low.startswith("заголовок")
+            ):
+                ppr.remove(pstyle)
+
+
 def _pin_paragraph_to_bottom_margin(paragraph: Paragraph) -> None:
     """Pin a body paragraph to the bottom margin of page 1 using w:framePr."""
     ppr = paragraph._p.get_or_add_pPr()
@@ -294,8 +328,18 @@ def build_title_document(
         else:
             break
 
-    if include_page_break and city_para is not None:
-        _append_page_break(city_para)
+    # 7. Strip any outlineLvl / Heading styles on the title page so nothing leaks into TOC
+    _strip_outline_and_heading_styles(doc)
+
+    # 8. Optional standalone page break AFTER city_para, outside w:framePr
+    #    (Word ignores w:br[@w:type="page"] placed inside a framed paragraph).
+    if include_page_break:
+        brk_para = doc.add_paragraph()
+        brk_pf = brk_para.paragraph_format
+        brk_pf.space_before = Pt(0)
+        brk_pf.space_after = Pt(0)
+        brk_pf.line_spacing = 1.0
+        _append_page_break(brk_para)
 
     return doc
 

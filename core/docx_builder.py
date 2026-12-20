@@ -446,6 +446,8 @@ class _Builder:
         doc: DocxDocument,
         assets: Mapping[str, Iterable[str]] | None,
         base_dir: Path | None,
+        *,
+        start_on_new_page: bool = False,
     ) -> None:
         self.report = report
         self.doc = doc
@@ -456,6 +458,7 @@ class _Builder:
         self.last_kind: str | None = None
         self.last_blank = False
         self._has_content = False
+        self._pending_page_break = start_on_new_page
         self.figure_counter = 0
         self.table_counter = 0
         self.listing_counter = 0
@@ -598,7 +601,11 @@ class _Builder:
             self.list_counters = {1: 0, 2: 0}
 
     def _new_paragraph(self):
-        return self.doc.add_paragraph()
+        p = self.doc.add_paragraph()
+        if self._pending_page_break:
+            p.paragraph_format.page_break_before = True
+            self._pending_page_break = False
+        return p
 
     def blank(self) -> None:
         p = self._new_paragraph()
@@ -1008,13 +1015,9 @@ class _Builder:
             dirty=True,
         )
         _enable_update_fields(self.doc)
-        br = self._new_paragraph()
-        _format_paragraph(br)
-        run = br.add_run()
-        _style_run(run)
-        br_el = OxmlElement("w:br")
-        br_el.set(qn("w:type"), "page")
-        run._r.append(br_el)
+        # Следующий блок начнётся с новой страницы через page_break_before
+        # (без пустого абзаца ¶ с w:br в самом верху следующей страницы).
+        self._pending_page_break = True
         self._mark("toc")
 
     # -- основной цикл -----------------------------------------------------
@@ -1100,13 +1103,20 @@ def build_report_document(
         doc = build_title_document(
             report.title,
             template_path,
+            include_page_break=False,
             header_mode=report.options.title_header_mode,
         )
     else:
         doc = Document()
     _setup_section(doc, report.options.include_title_page)
     _setup_styles(doc)
-    builder = _Builder(report, doc, assets, Path(base_dir) if base_dir else None)
+    builder = _Builder(
+        report,
+        doc,
+        assets,
+        Path(base_dir) if base_dir else None,
+        start_on_new_page=report.options.include_title_page,
+    )
     builder.run()
     return doc
 

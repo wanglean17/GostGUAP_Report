@@ -273,12 +273,11 @@ def test_toc_block_and_update_fields(built):
     assert p.alignment == WD_ALIGN_PARAGRAPH.CENTER
     assert p.runs[0].bold is True
     assert p.paragraph_format.first_line_indent == Cm(0)
-    # после поля — разрыв страницы
-    assert any(
-        br.get(qn("w:type")) == "page"
-        for q in paras[idx + 1 : idx + 4]
-        for br in q._p.iter(qn("w:br"))
-    )
+    assert p.paragraph_format.page_break_before is True
+    # сразу после поля TOC идёт первый раздел с page_break_before=True, без лишнего пустого ¶
+    next_after_toc = paras[idx + 2]
+    assert next_after_toc.text.strip() != ""
+    assert next_after_toc.paragraph_format.page_break_before is True
 
 
 def test_headings_use_styled_heading_and_gost_params(built):
@@ -798,8 +797,15 @@ def test_title_page_no_leading_empty_paragraph(tmp_path: Path):
     assert first_body_child.tag == qn("w:p")
     assert first_body_child is doc.paragraphs[0]._p
 
-    # Разрыв страницы встроен в строку города/года, без висячего пустого абзаца после неё
-    assert doc.paragraphs[-1].text.startswith("Санкт-Петербург ")
+    # Город/год закреплён внизу через w:framePr и НЕ содержит w:br[@w:type="page"];
+    # при include_page_break=True разрыв вынесен в отдельный абзац вне фрейма
+    city_p = next(p for p in doc.paragraphs if p.text.startswith("Санкт-Петербург "))
+    assert not any(
+        br.get(qn("w:type")) == "page"
+        for br in city_p._p.findall(".//" + qn("w:br"))
+    )
+    assert doc.paragraphs[-1] is not city_p
+    assert doc.paragraphs[-1]._p.find("./" + qn("w:pPr") + "/" + qn("w:framePr")) is None
     assert any(
         br.get(qn("w:type")) == "page"
         for br in doc.paragraphs[-1]._p.findall(".//" + qn("w:br"))

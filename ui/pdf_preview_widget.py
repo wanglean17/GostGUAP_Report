@@ -8,6 +8,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -218,6 +219,11 @@ class PdfPreviewPanel(QGroupBox):
         self._build_ui()
 
     def _build_ui(self) -> None:
+        self.setMinimumHeight(290)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.MinimumExpanding,
+        )
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 12, 10, 10)
         root.setSpacing(6)
@@ -233,9 +239,10 @@ class PdfPreviewPanel(QGroupBox):
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setMinimumHeight(238)
+        self.scroll.setMinimumHeight(232)
 
         self._strip_container = QWidget()
         self._strip_layout = QHBoxLayout(self._strip_container)

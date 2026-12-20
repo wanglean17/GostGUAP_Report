@@ -172,6 +172,10 @@ QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled {
     border-color: #262D3B;
 }
 
+QComboBox {
+    min-height: 20px;
+}
+
 QComboBox::drop-down {
     border: none;
     width: 24px;
@@ -345,6 +349,10 @@ QSplitter::handle:hover {
 
 QScrollArea {
     border: none;
+    background-color: transparent;
+}
+
+QWidget#ExportTabPage {
     background-color: transparent;
 }
 

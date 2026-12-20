@@ -303,7 +303,7 @@ def test_title_city_year_pinned_to_bottom_margin_in_body(
             footer_text = "\n".join(p.text for p in footer.paragraphs)
             assert "Санкт-Петербург" not in footer_text
 
-    # 2. В составе полного отчёта (с разрывом страницы)
+    # 2. В составе полного отчёта (чистый разрыв вне w:framePr)
     parsed = parse_markdown("## 1 Цель\n\nТекст отчёта.\n", work_num="1")
     parsed.document.title = title
     parsed.document.options = ReportOptions(title_header_mode=header_mode)
@@ -312,10 +312,13 @@ def test_title_city_year_pinned_to_bottom_margin_in_body(
     full_frame = full_city._p.find("./" + qn("w:pPr") + "/" + qn("w:framePr"))
     assert full_frame is not None
     assert full_frame.get(qn("w:yAlign")) == "bottom"
-    assert any(
+    # Внутри фрейма w:framePr НЕ должно быть разрыва страницы (Word его игнорирует)
+    assert not any(
         br.get(qn("w:type")) == "page"
         for br in full_city._p.findall(".//" + qn("w:br"))
     )
+    first_section = next(p for p in full_doc.paragraphs if p.text == "1\tЦель")
+    assert first_section.paragraph_format.page_break_before is True
 
 
 # ---------------------------------------------------------------------------
@@ -468,3 +471,172 @@ def test_windows_tray_notification_logic_and_lifecycle(
     assert tray.visible is False
     assert tray.deleted is True
     assert win._tray_icon is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Регрессия: разрыв титульника с СОДЕРЖАНИЕ, отсутствие outlineLvl и вкладка 4
+# ---------------------------------------------------------------------------
+
+
+def test_toc_page_break_outside_frame_and_no_blank_before_section1() -> None:
+    """Баг 1: чистый разрыв между титульником (с w:framePr) и СОДЕРЖАНИЕ, без пустого ¶ перед разделом 1."""
+    title = TitleData(
+        department="41",
+        work_type="ЛАБОРАТОРНОЙ",
+        work_number="3",
+        work_title="Исследование структур данных",
+        course_label="по дисциплине:",
+        course_name="Информатика",
+        student_group="4517",
+        student_name="Е. В. Авдошин",
+        year="2026",
+    )
+    parsed = parse_markdown("## 1 Постановка задачи\n\nТекст раздела.\n", work_num="3")
+    parsed.document.title = title
+    parsed.document.options = ReportOptions(include_toc=True, include_title_page=True)
+
+    doc = build_report_document(parsed.document)
+    paras = doc.paragraphs
+
+    city_idx = next(i for i, p in enumerate(paras) if "Санкт-Петербург 2026" in p.text)
+    toc_idx = next(i for i, p in enumerate(paras) if p.text == "СОДЕРЖАНИЕ")
+    sec1_idx = next(i for i, p in enumerate(paras) if p.text == "1\tПостановка задачи")
+
+    city_p = paras[city_idx]
+    toc_p = paras[toc_idx]
+    sec1_p = paras[sec1_idx]
+
+    # «Санкт-Петербург 2026» прижат к нижнему полю через w:framePr и НЕ содержит w:br[@w:type="page"]
+    frame_pr = city_p._p.find("./" + qn("w:pPr") + "/" + qn("w:framePr"))
+    assert frame_pr is not None
+    assert frame_pr.get(qn("w:yAlign")) == "bottom"
+    assert not any(
+        br.get(qn("w:type")) == "page"
+        for br in city_p._p.findall(".//" + qn("w:br"))
+    )
+
+    # «СОДЕРЖАНИЕ» начинается строго с 2-й страницы (разрыв вне w:framePr)
+    assert toc_p._p.find("./" + qn("w:pPr") + "/" + qn("w:framePr")) is None
+    assert toc_p.paragraph_format.page_break_before is True
+
+    # Между полем TOC (toc_idx + 1) и разделом 1 нет лишнего пустого абзаца ¶
+    assert sec1_idx == toc_idx + 2
+    assert sec1_p.paragraph_format.page_break_before is True
+    assert not any(
+        br.get(qn("w:type")) == "page"
+        for br in paras[toc_idx + 1]._p.findall(".//" + qn("w:br"))
+    )
+
+
+def test_title_page_has_no_outline_lvl_or_heading_styles(tmp_path: Path) -> None:
+    """Баг 2: ни один абзац титульника (в теле и в таблицах) не имеет w:outlineLvl или стиля Heading/Заголовок."""
+    from docx.oxml import OxmlElement
+
+    from core.title_generator import DEFAULT_TEMPLATE_PATH
+
+    title = TitleData(
+        department="41",
+        work_type="ЛАБОРАТОРНОЙ",
+        work_number="2",
+        work_title="Название работы не должно попадать в оглавление",
+        course_label="по дисциплине:",
+        course_name="Алгоритмы и структуры данных",
+        student_group="4517",
+        student_name="Е. В. Авдошин",
+        year="2026",
+    )
+
+    def _assert_no_toc_entries_in_title(title_doc: Document) -> None:
+        all_title_paragraphs = list(title_doc.paragraphs)
+        for tbl in title_doc.tables:
+            for row in tbl.rows:
+                for cell in row.cells:
+                    all_title_paragraphs.extend(cell.paragraphs)
+
+        for p in all_title_paragraphs:
+            style_name = (p.style.name or "").strip().lower() if p.style else ""
+            assert not style_name.startswith("heading"), f"Heading style on title: {p.text!r} ({style_name})"
+            assert not style_name.startswith("заголовок"), f"Заголовок style on title: {p.text!r} ({style_name})"
+            ppr = p._p.find(qn("w:pPr"))
+            if ppr is not None:
+                assert ppr.find(qn("w:outlineLvl")) is None, f"w:outlineLvl left on title: {p.text!r}"
+
+    # 1. Штатный шаблон (short и official)
+    for mode in ("short", "official"):
+        doc = build_title_document(title, include_page_break=False, header_mode=mode)
+        _assert_no_toc_entries_in_title(doc)
+
+    # 2. Шаблон с искусственно проставленным стилем Heading 1 и w:outlineLvl=0 в ячейке названия работы
+    dirty_tpl = tmp_path / "dirty_heading_title.docx"
+    raw = Document(str(DEFAULT_TEMPLATE_PATH))
+    work_p = raw.tables[1].rows[1].cells[0].paragraphs[0]
+    work_p.style = raw.styles["Heading 1"]
+    ppr = work_p._p.get_or_add_pPr()
+    ol = OxmlElement("w:outlineLvl")
+    ol.set(qn("w:val"), "0")
+    ppr.append(ol)
+    raw.save(str(dirty_tpl))
+
+    cleaned = build_title_document(title, template_path=dirty_tpl, include_page_break=False)
+    _assert_no_toc_entries_in_title(cleaned)
+    assert cleaned.tables[1].rows[1].cells[0].paragraphs[0].text == title.work_title
+
+
+def test_export_tab_controls_not_squished_in_default_window(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Баг 3: на вкладке 4 в неразвёрнутом окне баннер движка и QComboBox не сплющиваются ниже sizeHint."""
+    from PySide6.QtWidgets import QScrollArea
+
+    from ui.theme import apply_dark_theme
+
+    apply_dark_theme(qapp)
+
+    status = OfficeBackendStatus(
+        word_available=True,
+        mode="word",
+        summary="MS Word найден: автообновление оглавления, точные таблицы и PDF доступны",
+    )
+    win = MainWindow(
+        presets_path=tmp_path / "presets.json",
+        imported_tables_dir=tmp_path / "imported_tables",
+        pasted_images_dir=tmp_path / "pasted_images",
+        office_status=status,
+    )
+    try:
+        # Вкладка 4 обёрнута в QScrollArea с widgetResizable=True
+        export_tab = win.tabs.widget(3)
+        assert isinstance(export_tab, QScrollArea)
+        assert export_tab.widgetResizable() is True
+
+        # Стартовый неразвёрнутый размер окна (1180x780)
+        win.tabs.setCurrentIndex(3)
+        win.show()
+        qapp.processEvents()
+
+        def _expected_height(w) -> int:
+            if w.hasHeightForWidth() and w.width() > 0:
+                return w.heightForWidth(w.width())
+            return w.sizeHint().height()
+
+        assert win.office_backend_badge.height() >= _expected_height(win.office_backend_badge)
+        assert win.office_backend_badge.height() >= 30
+        assert win.export_table_align_combo.height() >= win.export_table_align_combo.sizeHint().height()
+        assert win.export_postprocess_box.height() >= win.export_postprocess_box.sizeHint().height()
+
+        # Даже при появлении многострочного баннера результата и минимальной высоте окна контролы не сжимаются
+        win.build_result_label.setText(
+            "Отчёт успешно сформирован: C:/Reports/Отчет_ЛР3_4517.docx\n"
+            "Постобработка: оглавление и поля обновлены в MS Word; PDF сформирован через MS Word."
+        )
+        win.build_result_label.setVisible(True)
+        win.resize(940, 620)
+        qapp.processEvents()
+
+        assert win.office_backend_badge.height() >= _expected_height(win.office_backend_badge)
+        assert win.office_backend_badge.height() >= 30
+        assert win.export_table_align_combo.height() >= win.export_table_align_combo.sizeHint().height()
+        assert win.export_postprocess_box.height() >= win.export_postprocess_box.sizeHint().height()
+    finally:
+        win.close()

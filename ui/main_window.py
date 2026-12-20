@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
     QTabWidget,
@@ -467,19 +468,17 @@ class MainWindow(QMainWindow):
         return self.assets_panel
 
     def _build_export_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setObjectName("ExportTabScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
         page = QWidget()
+        page.setObjectName("ExportTabPage")
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        layout.addWidget(splitter, 1)
-
-        # Верхняя часть: pre-flight проверка, настройки постобработки и кнопки сборки
-        upper = QWidget()
-        upper_layout = QVBoxLayout(upper)
-        upper_layout.setContentsMargins(0, 0, 0, 4)
-        upper_layout.setSpacing(8)
+        layout.setSpacing(10)
 
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -491,25 +490,39 @@ class MainWindow(QMainWindow):
         top.addStretch(1)
         top.addWidget(self.export_summary_badge)
         top.addWidget(self.revalidate_btn)
-        upper_layout.addLayout(top)
+        layout.addLayout(top)
 
         self.issues_list = QListWidget()
         self.issues_list.setAlternatingRowColors(True)
-        self.issues_list.setMinimumHeight(90)
+        self.issues_list.setMinimumHeight(110)
+        self.issues_list.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
         self.issues_list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         self.issues_list.itemClicked.connect(self._on_issue_item_clicked)
         self.issues_list.itemDoubleClicked.connect(self._on_issue_item_clicked)
-        upper_layout.addWidget(self.issues_list, 1)
+        layout.addWidget(self.issues_list, 1)
 
-        # Панель движка постобработки и настроек экспорта
-        export_box = QGroupBox("Постобработка и предпросмотр PDF")
-        export_layout = QVBoxLayout(export_box)
+        # Панель движка постобработки и настроек экспорта (не сжимается ниже естественной высоты)
+        self.export_postprocess_box = QGroupBox("Постобработка и предпросмотр PDF")
+        self.export_postprocess_box.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        export_layout = QVBoxLayout(self.export_postprocess_box)
+        export_layout.setContentsMargins(10, 12, 10, 10)
         export_layout.setSpacing(8)
 
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
         self.office_backend_badge = QLabel()
         self.office_backend_badge.setWordWrap(True)
+        self.office_backend_badge.setMinimumHeight(30)
+        self.office_backend_badge.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Minimum,
+        )
         badge_level = (
             "ok"
             if self._office_status.mode == "word"
@@ -525,12 +538,20 @@ class MainWindow(QMainWindow):
         self.use_word_postprocess_check = QCheckBox(
             "Постобработка в MS Word (обновить оглавление/поля и разбить длинные таблицы)"
         )
+        self.use_word_postprocess_check.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Fixed,
+        )
         self.use_word_postprocess_check.setEnabled(self._office_status.word_available)
         self.use_word_postprocess_check.setChecked(self._office_status.word_available)
         if not self._office_status.word_available and self._office_status.word_reason:
             self.use_word_postprocess_check.setToolTip(self._office_status.word_reason)
 
         self.show_pdf_preview_check = QCheckBox("Показать предпросмотр страниц (PDF)")
+        self.show_pdf_preview_check.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Fixed,
+        )
         self.show_pdf_preview_check.setEnabled(self._office_status.pdf_available)
         self.show_pdf_preview_check.setChecked(self._office_status.pdf_available)
         self.show_pdf_preview_check.toggled.connect(self._on_show_pdf_preview_toggled)
@@ -545,6 +566,11 @@ class MainWindow(QMainWindow):
         self.export_table_align_label = QLabel("Выравнивание «Продолжение таблицы N»:")
         self.export_table_align_label.setObjectName("SectionHint")
         self.export_table_align_combo = QComboBox()
+        self.export_table_align_combo.setMinimumHeight(32)
+        self.export_table_align_combo.setSizePolicy(
+            QSizePolicy.Policy.Preferred,
+            QSizePolicy.Policy.Fixed,
+        )
         for value, label in TABLE_CONTINUATION_ALIGNS:
             self.export_table_align_combo.addItem(label, value)
         self.export_table_align_combo.currentIndexChanged.connect(
@@ -555,17 +581,25 @@ class MainWindow(QMainWindow):
         align_row.addStretch(1)
         export_layout.addLayout(align_row)
 
-        upper_layout.addWidget(export_box)
+        layout.addWidget(self.export_postprocess_box)
 
         self.build_progress = QProgressBar()
         self.build_progress.setRange(0, 0)
+        self.build_progress.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
         self.build_progress.setVisible(False)
-        upper_layout.addWidget(self.build_progress)
+        layout.addWidget(self.build_progress)
 
         self.build_result_label = QLabel("")
         self.build_result_label.setWordWrap(True)
+        self.build_result_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Minimum,
+        )
         self.build_result_label.setVisible(False)
-        upper_layout.addWidget(self.build_result_label)
+        layout.addWidget(self.build_result_label)
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -590,19 +624,17 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.open_docx_btn)
         actions.addWidget(self.open_folder_btn)
         actions.addStretch(1)
-        upper_layout.addLayout(actions)
-
-        splitter.addWidget(upper)
+        layout.addLayout(actions)
 
         # Нижняя часть: панель миниатюр PDF
         self.pdf_preview_panel = PdfPreviewPanel(parent=page)
         self.pdf_preview_panel.setVisible(
             self._office_status.pdf_available and self.show_pdf_preview_check.isChecked()
         )
-        splitter.addWidget(self.pdf_preview_panel)
-        splitter.setSizes([380, 260])
+        layout.addWidget(self.pdf_preview_panel, 1)
 
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _build_prompt_tab(self) -> QWidget:
         self.prompt_tab = PromptTab(parent=self)
