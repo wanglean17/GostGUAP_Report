@@ -5,12 +5,14 @@ from __future__ import annotations
 import csv
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QKeySequence, QMouseEvent, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -38,6 +40,7 @@ from core.tables_import import (
     load_table_from_google_sheets,
     load_table_from_xlsx,
 )
+from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style
 
 IMPORTED_TABLES_DIR = get_data_path("imported_tables")
@@ -151,7 +154,7 @@ class BaseSlotCard(QFrame):
 
 
 class FigureSlotCard(BaseSlotCard):
-    """Карточка слота рисунка с поддержкой нескольких частей, миниатюр и порядка."""
+    """Карточка слота рисунка с поддержкой нескольких частей, миниатюр, редактора и порядка."""
 
     status_message = Signal(str)
 
@@ -160,10 +163,13 @@ class FigureSlotCard(BaseSlotCard):
         index: int,
         block: DocBlock,
         pasted_images_dir: Path | None = None,
+        open_editor_on_paste_getter: Callable[[], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(index, block, "Рисунок", parent)
         self._pasted_images_dir = pasted_images_dir
+        self._open_editor_on_paste_getter = open_editor_on_paste_getter
+        self._item_edit_buttons: list[QPushButton] = []
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -173,6 +179,10 @@ class FigureSlotCard(BaseSlotCard):
 
         self.paste_btn = QPushButton("Вставить из буфера (Ctrl+V)")
         self.paste_btn.clicked.connect(self._on_paste_clicked)
+
+        self.edit_btn = QPushButton("✎ Редактировать")
+        self.edit_btn.setToolTip("Открыть встроенный редактор скриншота для выбранного изображения")
+        self.edit_btn.clicked.connect(self._on_edit_selected)
 
         self.up_btn = QPushButton("▲ Вверх")
         self.up_btn.clicked.connect(lambda: self._move_selected(-1))
@@ -186,6 +196,7 @@ class FigureSlotCard(BaseSlotCard):
 
         btn_row.addWidget(self.add_btn)
         btn_row.addWidget(self.paste_btn)
+        btn_row.addWidget(self.edit_btn)
         btn_row.addWidget(self.up_btn)
         btn_row.addWidget(self.down_btn)
         btn_row.addWidget(self.remove_btn)
@@ -201,13 +212,47 @@ class FigureSlotCard(BaseSlotCard):
 
         self.list_widget = QListWidget()
         self.list_widget.setIconSize(QSize(72, 48))
-        self.list_widget.setMaximumHeight(150)
+        self.list_widget.setMaximumHeight(180)
         self.list_widget.setAlternatingRowColors(True)
         self.list_widget.currentRowChanged.connect(self._sync_buttons)
         self.list_widget.itemClicked.connect(lambda _item: self.activated.emit(self.slot_id))
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         self._root.addWidget(self.list_widget)
 
         self._refresh_view()
+
+    def _should_open_editor_on_paste(self) -> bool:
+        if self._open_editor_on_paste_getter is None:
+            return False
+        return bool(self._open_editor_on_paste_getter())
+
+    def _save_managed_png(self, image: QImage, prefix: str = "") -> Path | None:
+        """Сохранить QImage в управляемую папку data/pasted_images/ с уникальным именем."""
+        target_dir = (
+            self._pasted_images_dir
+            if self._pasted_images_dir is not None
+            else get_data_path("pasted_images")
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(
+            ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in self.slot_id
+        )
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        out_path = target_dir / f"{safe_id}_{prefix}{ts}.png"
+        counter = 1
+        while out_path.exists():
+            out_path = target_dir / f"{safe_id}_{prefix}{ts}_{counter}.png"
+            counter += 1
+        if not image.save(str(out_path), "PNG") or not out_path.is_file():
+            return None
+        return out_path.resolve()
+
+    def _run_image_editor(self, image: QImage) -> QImage | None:
+        """Открыть модальный редактор скриншота и вернуть итоговое изображение (или None при отмене)."""
+        dialog = ScreenshotEditorDialog(image, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.result_image()
 
     def _set_feedback(self, message: str) -> None:
         self.feedback_label.setText(message)
@@ -234,12 +279,63 @@ class FigureSlotCard(BaseSlotCard):
         self.activated.emit(self.slot_id)
         self.paste_from_clipboard()
 
+    def _on_edit_selected(self) -> None:
+        self.activated.emit(self.slot_id)
+        if not self._files:
+            return
+        row = self.list_widget.currentRow()
+        if row < 0 or row >= len(self._files):
+            row = 0
+        self.edit_image_at(row)
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        self.activated.emit(self.slot_id)
+        row = self.list_widget.row(item)
+        if 0 <= row < len(self._files):
+            self.edit_image_at(row)
+
+    def edit_image_at(self, index: int, *, edited_image: QImage | None = None) -> bool:
+        """Отредактировать изображение в слоте по индексу, сохраняя новую копию в pasted_images."""
+        if not (0 <= index < len(self._files)):
+            return False
+        src_path = Path(self._files[index])
+        if not src_path.is_file():
+            self._set_feedback(f"Файл не найден на диске: {src_path.name}")
+            return False
+
+        if edited_image is None:
+            src_img = QImage(str(src_path))
+            if src_img.isNull():
+                self._set_feedback(f"Не удалось открыть изображение: {src_path.name}")
+                return False
+            result = self._run_image_editor(src_img)
+            if result is None:
+                return False
+        else:
+            result = edited_image
+
+        saved_path = self._save_managed_png(result, prefix="edited_")
+        if saved_path is None:
+            self._set_feedback("Не удалось сохранить отредактированное изображение.")
+            return False
+
+        self._files[index] = str(saved_path)
+        self._refresh_view()
+        if 0 <= index < self.list_widget.count():
+            self.list_widget.setCurrentRow(index)
+        part_note = f" (часть {index + 1})" if len(self._files) > 1 else ""
+        self._set_feedback(f"Скриншот обновлён{part_note}: {saved_path.name}")
+        self.changed.emit()
+        return True
+
     def paste_from_clipboard(self) -> bool:
         """Вставить изображение (растр или файлы) из системного буфера обмена."""
         clipboard = QApplication.clipboard()
         if clipboard is None:
             self._set_feedback("Буфер обмена недоступен.")
             return False
+
+        open_editor = self._should_open_editor_on_paste()
 
         mime = clipboard.mimeData()
         if mime is not None and mime.hasUrls():
@@ -251,6 +347,22 @@ class FigureSlotCard(BaseSlotCard):
                 if path.suffix.lower() in _CLIPBOARD_IMAGE_EXTS and path.is_file():
                     local_images.append(str(path.resolve()))
             if local_images:
+                if open_editor and len(local_images) == 1:
+                    src_img = QImage(local_images[0])
+                    if not src_img.isNull():
+                        edited = self._run_image_editor(src_img)
+                        if edited is None:
+                            self._set_feedback("Редактирование отменено.")
+                            return False
+                        saved_path = self._save_managed_png(edited, prefix="edited_")
+                        if saved_path is None:
+                            self._set_feedback("Не удалось сохранить отредактированное изображение.")
+                            return False
+                        self._files.append(str(saved_path))
+                        self._refresh_view()
+                        self._set_feedback(f"Добавлен отредактированный скриншот: {saved_path.name}")
+                        self.changed.emit()
+                        return True
                 self._files.extend(local_images)
                 self._refresh_view()
                 self._set_feedback(f"Добавлено изображений из буфера: {len(local_images)}")
@@ -268,25 +380,18 @@ class FigureSlotCard(BaseSlotCard):
             image = clipboard.image()
 
         if not image.isNull():
-            target_dir = (
-                self._pasted_images_dir
-                if self._pasted_images_dir is not None
-                else get_data_path("pasted_images")
-            )
-            target_dir.mkdir(parents=True, exist_ok=True)
-            safe_id = "".join(
-                ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in self.slot_id
-            )
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            out_path = target_dir / f"{safe_id}_{ts}.png"
-            counter = 1
-            while out_path.exists():
-                out_path = target_dir / f"{safe_id}_{ts}_{counter}.png"
-                counter += 1
-            if not image.save(str(out_path), "PNG") or not out_path.is_file():
+            if open_editor:
+                edited = self._run_image_editor(image)
+                if edited is None:
+                    self._set_feedback("Вставка скриншота отменена.")
+                    return False
+                image = edited
+
+            out_path = self._save_managed_png(image)
+            if out_path is None:
                 self._set_feedback("Не удалось сохранить изображение из буфера обмена.")
                 return False
-            self._files.append(str(out_path.resolve()))
+            self._files.append(str(out_path))
             self._refresh_view()
             part_note = f" (часть {len(self._files)})" if len(self._files) > 1 else ""
             self._set_feedback(f"Вставлен скриншот из буфера: {out_path.name}{part_note}")
@@ -323,6 +428,7 @@ class FigureSlotCard(BaseSlotCard):
     def _sync_buttons(self) -> None:
         row = self.list_widget.currentRow()
         count = len(self._files)
+        self.edit_btn.setEnabled(count > 0)
         self.up_btn.setEnabled(row > 0)
         self.down_btn.setEnabled(0 <= row < count - 1)
         self.remove_btn.setEnabled(0 <= row < count)
@@ -330,31 +436,61 @@ class FigureSlotCard(BaseSlotCard):
 
     def _refresh_view(self) -> None:
         self.list_widget.clear()
+        self._item_edit_buttons.clear()
         many = len(self._files) > 1
         missing = 0
-        for idx, file_str in enumerate(self._files, start=1):
+        for idx, file_str in enumerate(self._files):
             path = Path(file_str)
             exists = path.is_file()
             if not exists:
                 missing += 1
-            part = f" (часть {idx})" if many else ""
+            part = f" (часть {idx + 1})" if many else ""
             suffix = "" if exists else "  [ФАЙЛ НЕ НАЙДЕН]"
-            item = QListWidgetItem(f"{path.name}{part}{suffix}")
+            display_text = f"{path.name}{part}{suffix}"
+
+            item = QListWidgetItem(display_text)
             item.setToolTip(str(path))
+            item.setForeground(Qt.GlobalColor.transparent)
+            item.setSizeHint(QSize(0, 56))
+            self.list_widget.addItem(item)
+
+            row_widget = QWidget()
+            row_widget.setStyleSheet("background: transparent;")
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setSpacing(10)
+
+            thumb_label = QLabel()
+            thumb_label.setFixedSize(72, 48)
+            thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            thumb_label.setStyleSheet("background-color: #181C24; border: 1px solid #2A3140; border-radius: 4px;")
             if exists:
                 pix = QPixmap(str(path))
                 if not pix.isNull():
-                    item.setIcon(
-                        QIcon(
-                            pix.scaled(
-                                72,
-                                48,
-                                Qt.AspectRatioMode.KeepAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation,
-                            )
-                        )
+                    scaled = pix.scaled(
+                        70,
+                        46,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
                     )
-            self.list_widget.addItem(item)
+                    thumb_label.setPixmap(scaled)
+                    item.setIcon(QIcon(scaled))
+
+            name_label = QLabel(display_text)
+            name_label.setStyleSheet("background: transparent;")
+            name_label.setToolTip(str(path))
+
+            part_edit_btn = QPushButton("✎ Редактировать")
+            part_edit_btn.setEnabled(exists)
+            part_edit_btn.setToolTip(f"Редактировать {path.name}")
+            part_edit_btn.clicked.connect(lambda _checked=False, i=idx: self._on_part_edit_clicked(i))
+            self._item_edit_buttons.append(part_edit_btn)
+
+            row_layout.addWidget(thumb_label)
+            row_layout.addWidget(name_label, 1)
+            row_layout.addWidget(part_edit_btn)
+
+            self.list_widget.setItemWidget(item, row_widget)
 
         self.list_widget.setVisible(bool(self._files))
         if not self._files:
@@ -368,6 +504,12 @@ class FigureSlotCard(BaseSlotCard):
             set_badge_style(self.status_badge, "ok", lbl)
             self._update_card_border(True)
         self._sync_buttons()
+
+    def _on_part_edit_clicked(self, index: int) -> None:
+        self.activated.emit(self.slot_id)
+        if 0 <= index < self.list_widget.count():
+            self.list_widget.setCurrentRow(index)
+        self.edit_image_at(index)
 
 
 class ListingSlotCard(BaseSlotCard):
@@ -661,9 +803,18 @@ class AssetsPanel(QWidget):
         header = QHBoxLayout()
         self.summary_label = QLabel("Слоты вложений появятся после разбора текста отчёта.")
         self.summary_label.setObjectName("SectionHint")
+
+        self.open_editor_on_paste_check = QCheckBox("Открывать редактор после Ctrl+V")
+        self.open_editor_on_paste_check.setChecked(False)
+        self.open_editor_on_paste_check.setToolTip(
+            "После вставки скриншота из буфера обмена сразу открывать редактор "
+            "(Enter — сохранить без правок, Esc — отменить)."
+        )
+
         self.counter_badge = QLabel("Слотов: 0")
         set_badge_style(self.counter_badge, "neutral")
         header.addWidget(self.summary_label, 1)
+        header.addWidget(self.open_editor_on_paste_check)
         header.addWidget(self.counter_badge)
         root.addLayout(header)
 
@@ -723,6 +874,7 @@ class AssetsPanel(QWidget):
                     idx,
                     block,
                     pasted_images_dir=self._pasted_images_dir,
+                    open_editor_on_paste_getter=self.open_editor_on_paste_check.isChecked,
                     parent=self.container,
                 )
                 card.status_message.connect(self.status_message.emit)

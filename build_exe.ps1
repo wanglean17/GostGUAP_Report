@@ -1,7 +1,8 @@
 ﻿# Сборка автономного Windows-приложения GostGUAP Report через PyInstaller
 [CmdletBinding()]
 param(
-    [switch]$SkipInstall
+    [switch]$SkipInstall,
+    [switch]$SkipZip
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,7 +42,12 @@ if (-not $SkipInstall) {
     }
 }
 
-Write-Host "[build] Запускаю PyInstaller (--onedir --windowed)..."
+$AppVersion = (& $VenvPy -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
+if (-not $AppVersion) {
+    throw "Не удалось определить APP_VERSION из core/version.py."
+}
+
+Write-Host "[build] Запускаю PyInstaller (--onedir --windowed) для GostGUAP Report v$AppVersion..."
 $PyInstallerArgs = @(
     "-m", "PyInstaller",
     "--noconfirm",
@@ -52,8 +58,15 @@ $PyInstallerArgs = @(
     "--add-data", "assets;assets",
     "--collect-submodules", "pygments.lexers",
     "--collect-data", "latex2mathml",
+    "--collect-binaries", "pymupdf",
     "--hidden-import", "pygments.lexers",
     "--hidden-import", "latex2mathml",
+    "--hidden-import", "fitz",
+    "--hidden-import", "pymupdf",
+    "--hidden-import", "win32com",
+    "--hidden-import", "win32com.client",
+    "--hidden-import", "pythoncom",
+    "--hidden-import", "pywintypes",
     "main.py"
 )
 
@@ -62,9 +75,27 @@ if ($LASTEXITCODE -ne 0) {
     throw "Сборка PyInstaller завершилась с кодом $LASTEXITCODE."
 }
 
-$ExePath = Join-Path $ProjectRoot "dist\GostGUAP_Report\GostGUAP_Report.exe"
+$DistAppDir = Join-Path $ProjectRoot "dist\GostGUAP_Report"
+$ExePath = Join-Path $DistAppDir "GostGUAP_Report.exe"
 if (-not (Test-Path $ExePath)) {
     throw "Исполняемый файл не найден после сборки: $ExePath"
 }
 
 Write-Host "[build] Готово! Приложение собрано: $ExePath"
+
+if (-not $SkipZip) {
+    $ZipName = "GostGUAP_Report-v$AppVersion-win64.zip"
+    $ZipPath = Join-Path $ProjectRoot "dist\$ZipName"
+    if (Test-Path $ZipPath) {
+        Remove-Item -LiteralPath $ZipPath -Force
+    }
+    Write-Host "[build] Упаковываю релизный архив: $ZipPath..."
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $DistAppDir,
+        $ZipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $true
+    )
+    Write-Host "[build] Архив создан: $ZipPath"
+}

@@ -13,10 +13,14 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QIcon,
+    QPainter,
+    QPixmap,
     QTextCursor,
     QTextFormat,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -33,6 +37,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
     QTreeWidget,
@@ -72,12 +77,32 @@ from core.project_io import (
     save_project_bundle,
 )
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
+from core.version import APP_NAME, APP_VERSION
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
 from ui.title_dialog import TitleStandaloneWindow
 from ui.title_widget import ReportOptionsWidget, TitleFormWidget
+
+
+def _create_app_icon() -> QIcon:
+    """Создать компактную иконку приложения (для окна и QSystemTrayIcon)."""
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#2F6FEB"))
+        painter.drawRoundedRect(2, 2, 28, 28, 6, 6)
+        painter.setPen(QColor("#FFFFFF"))
+        font = QFont("Segoe UI", 15, QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "G")
+    finally:
+        painter.end()
+    return QIcon(pix)
 
 
 @dataclass
@@ -90,6 +115,7 @@ class BuildWorkerResult:
     thumbnails: list[bytes] = field(default_factory=list)
     postprocess: PostprocessResult | None = None
     preview_warning: str = ""
+    used_external_engine: bool = False
 
 
 class BuildReportWorker(QThread):
@@ -180,6 +206,7 @@ class BuildReportWorker(QThread):
                     thumbnails=thumbnails,
                     postprocess=postprocess,
                     preview_warning=preview_warning,
+                    used_external_engine=bool(need_word or need_pdf),
                 )
             )
         except (ReportBuildError, OSError, ValueError) as exc:
@@ -202,7 +229,9 @@ class MainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("GostGUAP Report — Генератор отчётов ГУАП")
+        self._app_icon = _create_app_icon()
+        self.setWindowIcon(self._app_icon)
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Генератор отчётов ГУАП")
         self.resize(1180, 780)
         self.setMinimumSize(940, 620)
 
@@ -227,6 +256,8 @@ class MainWindow(QMainWindow):
         self._pdf_renderer: PdfPreviewRenderer | None = None
         self._syncing_table_align = False
         self._build_worker: BuildReportWorker | None = None
+        self._last_build_used_external_engine: bool = False
+        self._tray_icon: QSystemTrayIcon | None = None
         self._title_window: TitleStandaloneWindow | None = None
 
         self._build_ui()
@@ -269,9 +300,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(8)
 
-        title = QLabel("GostGUAP Report")
+        title = QLabel(APP_NAME)
         title.setObjectName("AppTitle")
         layout.addWidget(title)
+
+        version_lbl = QLabel(f"v{APP_VERSION}")
+        version_lbl.setObjectName("MutedLabel")
+        layout.addWidget(version_lbl)
 
         layout.addSpacing(12)
 
@@ -1053,20 +1088,26 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Сборка документа .docx...")
 
         base_dir = self._project_path.parent if self._project_path else None
+        use_word = (
+            self.use_word_postprocess_check.isEnabled()
+            and self.use_word_postprocess_check.isChecked()
+        )
+        show_pdf = (
+            self.show_pdf_preview_check.isEnabled()
+            and self.show_pdf_preview_check.isChecked()
+        )
+        self._last_build_used_external_engine = bool(
+            (use_word and self._office_status.word_available)
+            or (show_pdf and self._office_status.pdf_available)
+        )
         worker = BuildReportWorker(
             doc,
             output_path,
             assets,
             base_dir=base_dir,
             office_status=self._office_status,
-            use_word_postprocess=(
-                self.use_word_postprocess_check.isEnabled()
-                and self.use_word_postprocess_check.isChecked()
-            ),
-            show_pdf_preview=(
-                self.show_pdf_preview_check.isEnabled()
-                and self.show_pdf_preview_check.isChecked()
-            ),
+            use_word_postprocess=use_word,
+            show_pdf_preview=show_pdf,
             parent=self,
         )
         worker.progress_text.connect(self._on_build_progress_text)
@@ -1151,6 +1192,24 @@ class MainWindow(QMainWindow):
         self.build_result_label.setVisible(True)
         self.statusBar().showMessage(f"Сохранено: {self._last_docx_path.name}", 5000)
 
+        used_external = bool(result.used_external_engine)
+        if all_warnings:
+            notify_text = (
+                f"Отчёт сформирован с предупреждением: {self._last_docx_path.name}\n"
+                f"{all_warnings[0]}"
+            )
+            self._notify_long_build_finished(
+                used_external_engine=used_external,
+                message=notify_text,
+                is_warning=True,
+            )
+        else:
+            self._notify_long_build_finished(
+                used_external_engine=used_external,
+                message=f"Отчёт готов: {self._last_docx_path.name}",
+                is_warning=False,
+            )
+
     def _on_build_failed(self, error_text: str) -> None:
         self._build_worker = None
         self.build_docx_btn.setEnabled(True)
@@ -1159,7 +1218,57 @@ class MainWindow(QMainWindow):
         set_badge_style(self.build_result_label, "error", f"Ошибка сборки: {error_text}")
         self.build_result_label.setVisible(True)
         self.statusBar().showMessage("Ошибка сборки DOCX", 5000)
+        self._notify_long_build_finished(
+            used_external_engine=self._last_build_used_external_engine,
+            message=f"Ошибка сборки отчёта: {error_text}",
+            is_warning=True,
+        )
         QMessageBox.critical(self, "Ошибка сборки DOCX", error_text)
+
+    def _ensure_tray_icon(self) -> QSystemTrayIcon | None:
+        """Лениво создать QSystemTrayIcon, если системный трей доступен."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        if self._tray_icon is None:
+            tray = QSystemTrayIcon(self._app_icon, self)
+            tray.setToolTip(f"{APP_NAME} v{APP_VERSION}")
+            self._tray_icon = tray
+        if not self._tray_icon.isVisible():
+            self._tray_icon.show()
+        return self._tray_icon
+
+    def _cleanup_tray_icon(self) -> None:
+        """Скрыть и освободить иконку трея при закрытии окна."""
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
+
+    def _notify_long_build_finished(
+        self,
+        *,
+        used_external_engine: bool,
+        message: str,
+        is_warning: bool = False,
+    ) -> bool:
+        """Показать нативное системное уведомление Windows и подсветить окно, если оно не в фокусе."""
+        if not used_external_engine:
+            return False
+        if not (self.isMinimized() or not self.isActiveWindow()):
+            return False
+
+        QApplication.alert(self)
+        tray = self._ensure_tray_icon()
+        if tray is None:
+            return False
+
+        icon = (
+            QSystemTrayIcon.MessageIcon.Warning
+            if is_warning
+            else QSystemTrayIcon.MessageIcon.Information
+        )
+        tray.showMessage(APP_NAME, message, icon, 6000)
+        return True
 
     def _on_save_pdf(self) -> None:
         if self._last_pdf_path is None or not self._last_pdf_path.is_file():
@@ -1257,7 +1366,7 @@ class MainWindow(QMainWindow):
         self._update_window_title()
 
     def _update_window_title(self) -> None:
-        base = "GostGUAP Report — Генератор отчётов ГУАП"
+        base = f"{APP_NAME} v{APP_VERSION} — Генератор отчётов ГУАП"
         if self._project_path:
             self.setWindowTitle(f"{self._project_path.name} — {base}")
         else:
@@ -1370,6 +1479,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._build_worker is not None and self._build_worker.isRunning():
             self._build_worker.wait(3000)
+        self._cleanup_tray_icon()
         self._clear_pdf_preview()
         self._replace_project_temp_dir(None)
         super().closeEvent(event)

@@ -118,6 +118,43 @@ def _paragraph_has_page_break(paragraph: Paragraph) -> bool:
     return False
 
 
+_PPR_BEFORE_FRAME_PR: frozenset[str] = frozenset(
+    {
+        qn("w:pStyle"),
+        qn("w:keepNext"),
+        qn("w:keepLines"),
+        qn("w:pageBreakBefore"),
+    }
+)
+
+
+def _pin_paragraph_to_bottom_margin(paragraph: Paragraph) -> None:
+    """Pin a body paragraph to the bottom margin of page 1 using w:framePr."""
+    ppr = paragraph._p.get_or_add_pPr()
+    existing = ppr.find(qn("w:framePr"))
+    if existing is not None:
+        ppr.remove(existing)
+
+    frame_pr = OxmlElement("w:framePr")
+    frame_pr.set(qn("w:wrap"), "none")
+    frame_pr.set(qn("w:vAnchor"), "margin")
+    frame_pr.set(qn("w:yAlign"), "bottom")
+    frame_pr.set(qn("w:hAnchor"), "margin")
+    frame_pr.set(qn("w:xAlign"), "center")
+
+    insert_idx = 0
+    for idx, child in enumerate(ppr):
+        if child.tag in _PPR_BEFORE_FRAME_PR:
+            insert_idx = idx + 1
+        else:
+            break
+    ppr.insert(insert_idx, frame_pr)
+
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    paragraph.paragraph_format.space_before = Pt(0)
+    paragraph.paragraph_format.space_after = Pt(0)
+
+
 def build_title_document(
     title: TitleData,
     template_path: Path | str = DEFAULT_TEMPLATE_PATH,
@@ -235,7 +272,7 @@ def build_title_document(
         student_name,
     )
 
-    # 5. City & year (keep comfortably on page 1 even with multi-line work titles / official header)
+    # 5. City & year (pinned to bottom margin of page 1 inside document body via w:framePr)
     city_para = _find_paragraph_containing(
         doc,
         "Санкт-Петербург",
@@ -247,9 +284,7 @@ def build_title_document(
             city_para,
             f"Санкт-Петербург {year}",
         )
-        max_city_sb = Pt(30) if is_official else Pt(66)
-        if city_para.paragraph_format.space_before is None or city_para.paragraph_format.space_before > max_city_sb:
-            city_para.paragraph_format.space_before = max_city_sb
+        _pin_paragraph_to_bottom_margin(city_para)
 
     # 6. Remove separate trailing empty paragraph with page break so page 1 never overflows
     while doc.paragraphs:

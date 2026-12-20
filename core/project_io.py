@@ -15,12 +15,12 @@ import tempfile
 import zipfile
 
 from core.models import ProjectDraft
+from core.version import APP_VERSION
 
 
 PROJECT_EXTENSION = ".gostrep"
 FORMAT_VERSION = 2
 LEGACY_FORMAT_VERSION = 1
-APP_VERSION = "1.1.0"
 
 MANIFEST_NAME = "manifest.json"
 PROJECT_JSON_NAME = "project.json"

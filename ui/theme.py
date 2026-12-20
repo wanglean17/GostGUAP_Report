@@ -26,6 +26,23 @@ QFrame#TopBar {
     border-bottom: 1px solid #2A3140;
 }
 
+QFrame#EditorToolbar {
+    background-color: #181C24;
+    border-bottom: 1px solid #2A3140;
+}
+
+QFrame#EditorFooter {
+    background-color: #181C24;
+    border-top: 1px solid #2A3140;
+}
+
+QPushButton[tool="true"]:checked {
+    background-color: #25334D;
+    border: 1px solid #5893FF;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+
 QLabel#AppTitle {
     font-size: 16px;
     font-weight: 700;
