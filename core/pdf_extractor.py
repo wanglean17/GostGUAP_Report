@@ -30,7 +30,7 @@ from docx.shared import Inches, Pt
 
 
 SCAN_PAGE_MIN_CHARS = 30
-HEADER_FOOTER_MARGIN_RATIO = 0.07
+HEADER_FOOTER_MARGIN_RATIO = 0.08
 MIN_IMAGE_DIMENSION_PX = 32
 DEFAULT_SCAN_RENDER_DPI = 200
 
@@ -95,10 +95,22 @@ _ISOLATED_PAGE_NUM_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BULLET_LINE_RE = re.compile(r"^\s*(?:[•▪◦●■□‣⁃]|[-–—]\s+|\*\s+)(.*)$")
-_ORDERED_LINE_RE = re.compile(r"^\s*(\d{1,3}[.)]|[а-яa-z]\))\s+(.*)$", re.IGNORECASE)
-_TRAILING_HYPHEN_WORD_RE = re.compile(r"([A-Za-zА-Яа-яЁё]{2,})[-\u00ad]$")
+_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[\uf000-\uf0ff•▪▫◦●■□‣⁃∙❖➢➤►▸◆◇○]\s*|[-–—]\s+|\*\s+)(.*)$"
+)
+_ORDERED_LINE_RE = re.compile(
+    r"^\s*(?:\d{1,3}(?:\.\d{1,3})*[.)]|[IVXLCDM]{1,4}\.|[а-яА-Яa-zA-Z]\))\s+(.*)$"
+)
+_CAPTION_START_RE = re.compile(
+    r"^\s*(?:рисунок|рис\.|таблица|табл\.|листинг|формула|приложение)(?:\s+|[№\d])",
+    re.IGNORECASE,
+)
+_TRAILING_HYPHEN_WORD_RE = re.compile(r"([0-9A-Za-zА-Яа-яЁё]+)[-\u00ad]$")
 _LEADING_WORD_RE = re.compile(r"^([a-zа-яё]+)")
+_SENTENCE_END_RE = re.compile(r'[.!?:…][»"\'\)\]]*\s*$')
+_CROSS_PAGE_SENTENCE_END_RE = re.compile(r'[.!?:;…][»"\'\)\]]*\s*$')
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_CYRILLIC_CHAR_RE = re.compile(r"[А-Яа-яЁё]")
 
 
 def _import_pymupdf() -> Any:
@@ -285,37 +297,83 @@ def _is_scan_page(page: Any) -> bool:
     return len(non_ws) < SCAN_PAGE_MIN_CHARS
 
 
-def _is_header_or_footer_block(
+def _normalize_edge_text(text: str) -> str:
+    """Нормализовать текст краевой зоны (без цифр) для поиска повторяющихся колонтитулов."""
+    s = _normalize_pdf_text(text)
+    s = re.sub(r"\d+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.strip("-–—|/•·.,:;()[] ")
+    return s.lower()
+
+
+def _get_edge_zone(
+    bbox: tuple[float, float, float, float],
+    page_height: float,
+) -> str | None:
+    """Вернуть ``'top'``, ``'bottom'`` или ``None``, если элемент вне краевой зоны (~8%)."""
+    if page_height <= 0:
+        return None
+    _, y0, _, y1 = bbox
+    top_edge = page_height * HEADER_FOOTER_MARGIN_RATIO
+    bottom_edge = page_height * (1.0 - HEADER_FOOTER_MARGIN_RATIO)
+    if y0 <= top_edge and y1 <= page_height * 0.12:
+        return "top"
+    if y1 >= bottom_edge and y0 >= page_height * 0.88:
+        return "bottom"
+    return None
+
+
+def _is_isolated_page_number(
     bbox: tuple[float, float, float, float],
     text: str,
     page_height: float,
-    line_count: int,
 ) -> bool:
-    """Определить, является ли текстовый блок колонтитулом или номером страницы."""
+    """Проверить, является ли однострочный элемент изолированным номером страницы."""
     if page_height <= 0:
         return False
-    _, y0, _, y1 = bbox
-    top_limit = page_height * HEADER_FOOTER_MARGIN_RATIO
-    bottom_limit = page_height * (1.0 - HEADER_FOOTER_MARGIN_RATIO)
-
-    if y1 <= top_limit * 1.15:
-        return True
-    if y0 >= page_height - top_limit * 1.15:
-        return True
-
-    # Короткий (1-2 строки) блок, начинающийся в верхних 7% или заканчивающийся в нижних 7%
-    if line_count <= 2:
-        if y0 <= top_limit and y1 <= page_height * 0.095:
-            return True
-        if y1 >= bottom_limit and y0 >= page_height * 0.905:
-            return True
-
-    # Изолированный номер страницы в расширенной зоне колонтитулов (12%)
     stripped = text.strip()
-    if stripped and _ISOLATED_PAGE_NUM_RE.match(stripped):
-        if y1 <= page_height * 0.12 or y0 >= page_height * 0.88:
-            return True
+    if not stripped or len(stripped) > 24 or "\n" in stripped:
+        return False
+    if not _ISOLATED_PAGE_NUM_RE.match(stripped):
+        return False
+    _, y0, _, y1 = bbox
+    return y1 <= page_height * 0.12 or y0 >= page_height * 0.88
 
+
+def _is_repeating_edge_line(
+    bbox: tuple[float, float, float, float],
+    text: str,
+    page_height: float,
+    edge_occurrences: dict[tuple[str, str], list[tuple[int, float]]],
+) -> bool:
+    """Проверить, является ли строка повторяющимся колонтитулом на 2+ страницах."""
+    zone = _get_edge_zone(bbox, page_height)
+    if zone is None or page_height <= 0:
+        return False
+    norm = _normalize_edge_text(text)
+    if not norm:
+        return False
+    entries = edge_occurrences.get((zone, norm))
+    if not entries:
+        return False
+    y_mid_ratio = ((bbox[1] + bbox[3]) * 0.5) / page_height
+    matching_pages = {
+        p_idx for p_idx, other_y in entries if abs(other_y - y_mid_ratio) <= 0.025
+    }
+    return len(matching_pages) >= 2
+
+
+def _is_header_or_footer_line(
+    bbox: tuple[float, float, float, float],
+    text: str,
+    page_height: float,
+    edge_occurrences: dict[tuple[str, str], list[tuple[int, float]]] | None = None,
+) -> bool:
+    """Определить, нужно ли удалить строку как номер страницы или повторяющийся колонтитул."""
+    if _is_isolated_page_number(bbox, text, page_height):
+        return True
+    if edge_occurrences and _is_repeating_edge_line(bbox, text, page_height, edge_occurrences):
+        return True
     return False
 
 
@@ -353,23 +411,193 @@ def _clean_table_cell(value: Any) -> str:
     return joined.replace("|", "\\|").strip()
 
 
-def _format_markdown_table(rows: list[list[Any]]) -> str:
-    """Преобразовать матрицу ячеек таблицы в аккуратную Markdown-таблицу."""
+def _normalize_table_matrix(
+    rows: list[list[Any]],
+    cell_bboxes: list[list[tuple[float, float, float, float] | None]] | None = None,
+) -> list[list[str]]:
+    """Очистить матрицу таблицы от пустых и «фантомных» узких столбцов.
+
+    При наличии ``cell_bboxes`` непустые значения из фантомных столбцов
+    (без заголовка в строке шапки) переносятся в ближайший корректный столбец
+    по X-координате центра ячейки.
+    """
     cleaned_rows: list[list[str]] = []
+    aligned_bboxes: list[list[tuple[float, float, float, float] | None]] = []
     max_cols = 0
-    for row in rows:
+
+    use_bboxes = cell_bboxes is not None and len(cell_bboxes) == len(rows)
+    for r_idx, row in enumerate(rows):
         cleaned = [_clean_table_cell(cell) for cell in row]
         if any(cleaned):
             cleaned_rows.append(cleaned)
             max_cols = max(max_cols, len(cleaned))
+            if use_bboxes and cell_bboxes is not None:
+                aligned_bboxes.append(list(cell_bboxes[r_idx]))
 
     if not cleaned_rows or max_cols == 0:
+        return []
+
+    matrix = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
+    if use_bboxes:
+        bbox_grid: list[list[tuple[float, float, float, float] | None]] | None = [
+            b + [None] * (max_cols - len(b)) for b in aligned_bboxes
+        ]
+    else:
+        bbox_grid = None
+
+    # 1. Удаляем полностью пустые столбцы
+    non_empty_cols = [
+        c for c in range(max_cols) if any(row[c] != "" for row in matrix)
+    ]
+    if not non_empty_cols:
+        return []
+    matrix = [[row[c] for c in non_empty_cols] for row in matrix]
+    if bbox_grid is not None:
+        bbox_grid = [[row[c] for c in non_empty_cols] for row in bbox_grid]
+
+    n_cols = len(matrix[0])
+    if n_cols <= 2 or len(matrix) < 2:
+        return matrix
+
+    # 2. Вычисляем геометрию каждого столбца (по узким не-colspan ячейкам)
+    col_x0: list[float] = [0.0] * n_cols
+    col_x1: list[float] = [0.0] * n_cols
+    col_cx: list[float] = [0.0] * n_cols
+    col_w: list[float] = [0.0] * n_cols
+    has_geom = False
+
+    if bbox_grid is not None:
+        for c in range(n_cols):
+            rects = [
+                (float(b[0]), float(b[2]))
+                for r in range(len(bbox_grid))
+                if (b := bbox_grid[r][c]) is not None and float(b[2]) > float(b[0])
+            ]
+            if not rects:
+                continue
+            has_geom = True
+            widths = sorted(x1 - x0 for x0, x1 in rects)
+            min_w = widths[0]
+            # Отсекаем colspan-ячейки, которые намного шире базовой ширины столбца
+            narrow_rects = [pair for pair in rects if (pair[1] - pair[0]) <= max(min_w * 1.6, min_w + 4.0)]
+            sample = narrow_rects or rects
+            x0_med = float(median([p[0] for p in sample]))
+            x1_med = float(median([p[1] for p in sample]))
+            col_x0[c] = x0_med
+            col_x1[c] = x1_med
+            col_cx[c] = 0.5 * (x0_med + x1_med)
+            col_w[c] = max(0.0, x1_med - x0_med)
+
+    # 3. Ищем строку шапки (обычно 0; если 0 — общая colspan-шапка из 1 ячейки, проверяем строку 1)
+    header_row_idx = 0
+    non_empty_row0 = sum(1 for cell in matrix[0] if cell != "")
+    if non_empty_row0 <= 1 and len(matrix) >= 2:
+        non_empty_row1 = sum(1 for cell in matrix[1] if cell != "")
+        if non_empty_row1 >= 2:
+            header_row_idx = 1
+
+    header_cols = [c for c in range(n_cols) if matrix[header_row_idx][c] != ""]
+    if len(header_cols) < 2 or len(header_cols) == n_cols:
+        return matrix
+
+    header_widths = [col_w[c] for c in header_cols if col_w[c] > 0]
+    median_header_w = float(median(header_widths)) if header_widths else 0.0
+
+    # 4. Определяем фантомные столбцы (пустая шапка + узкий или безконфликтный сдвиг рядом с шапкой)
+    phantom_cols: list[int] = []
+    for c in range(n_cols):
+        if c in header_cols:
+            continue
+        non_empty_rows_c = [
+            r for r in range(len(matrix)) if r != header_row_idx and matrix[r][c] != ""
+        ]
+        # Не трогаем первый столбец, если он выглядит как широкий столбец подписей строк
+        if c == 0 and non_empty_rows_c:
+            avg_len = sum(len(matrix[r][0]) for r in non_empty_rows_c) / len(non_empty_rows_c)
+            is_wide_first = (not has_geom) or (median_header_w <= 0) or (col_w[0] >= median_header_w * 0.7)
+            if is_wide_first and avg_len >= 3.0 and len(non_empty_rows_c) >= max(2, len(matrix) // 3):
+                continue
+
+        is_narrow = has_geom and median_header_w > 0 and 0 < col_w[c] <= max(14.0, median_header_w * 0.75)
+
+        # Проверяем, насколько хорошо значения этого столбца ложатся в соседний header-столбец без конфликта
+        adj_headers = [h for h in header_cols if abs(h - c) == 1]
+        if not adj_headers:
+            adj_headers = [min(header_cols, key=lambda h: abs(h - c))]
+
+        conflicts = 0
+        for r in non_empty_rows_c:
+            if all(matrix[r][h] != "" and matrix[r][h] != matrix[r][c] for h in adj_headers):
+                conflicts += 1
+        low_conflict = (not non_empty_rows_c) or (conflicts / len(non_empty_rows_c) <= 0.25)
+
+        if is_narrow or low_conflict:
+            phantom_cols.append(c)
+
+    if not phantom_cols:
+        return matrix
+
+    phantom_set = set(phantom_cols)
+    valid_cols = [c for c in range(n_cols) if c not in phantom_set]
+    if not valid_cols:
+        return matrix
+
+    # 5. Сливаем значения из фантомных столбцов в ближайший корректный столбец по X-координате центра
+    for c in phantom_cols:
+        for r in range(len(matrix)):
+            val = matrix[r][c]
+            if not val:
+                continue
+
+            target_col: int
+            cell_b = bbox_grid[r][c] if bbox_grid is not None else None
+            if has_geom and cell_b is not None:
+                cx = 0.5 * (float(cell_b[0]) + float(cell_b[2]))
+                scored: list[tuple[float, float, int]] = []
+                for t in valid_cols:
+                    if col_x0[t] <= cx <= col_x1[t]:
+                        edge_dist = 0.0
+                    else:
+                        edge_dist = min(abs(cx - col_x0[t]), abs(cx - col_x1[t]))
+                    center_dist = abs(cx - col_cx[t])
+                    scored.append((edge_dist, center_dist, t))
+                scored.sort(key=lambda item: (item[0], item[1]))
+                target_col = scored[0][2]
+                # Если два столбца почти равноудалены, предпочитаем пустую ячейку в этой строке
+                if len(scored) >= 2 and abs(scored[1][1] - scored[0][1]) <= 3.5:
+                    if matrix[r][target_col] != "" and matrix[r][scored[1][2]] == "":
+                        target_col = scored[1][2]
+            else:
+                candidates = sorted(valid_cols, key=lambda t: abs(t - c))
+                target_col = candidates[0]
+                if len(candidates) >= 2 and abs(candidates[1] - c) == abs(candidates[0] - c):
+                    if matrix[r][target_col] != "" and matrix[r][candidates[1]] == "":
+                        target_col = candidates[1]
+
+            if matrix[r][target_col] == "":
+                matrix[r][target_col] = val
+            elif matrix[r][target_col] != val:
+                matrix[r][target_col] = f"{matrix[r][target_col]} {val}"
+
+    matrix = [[row[c] for c in valid_cols] for row in matrix]
+    # Финальная зачистка полностью пустых столбцов (на случай вырожденных строк)
+    final_cols = [c for c in range(len(matrix[0])) if any(row[c] != "" for row in matrix)]
+    return [[row[c] for c in final_cols] for row in matrix] if final_cols else []
+
+
+def _format_markdown_table(
+    rows: list[list[Any]],
+    cell_bboxes: list[list[tuple[float, float, float, float] | None]] | None = None,
+) -> str:
+    """Преобразовать матрицу ячеек таблицы в аккуратную Markdown-таблицу."""
+    padded = _normalize_table_matrix(rows, cell_bboxes=cell_bboxes)
+    if not padded:
         return ""
+    max_cols = len(padded[0])
     # Игнорируем вырожденную рамку 1x1 (часто используется как декоративный блок)
-    if len(cleaned_rows) == 1 and max_cols == 1:
+    if len(padded) == 1 and max_cols == 1:
         return ""
 
-    padded = [r + [""] * (max_cols - len(r)) for r in cleaned_rows]
     header = padded[0]
     sep = ["---"] * max_cols
     lines = [
@@ -411,11 +639,25 @@ def _should_merge_hyphen(prev_line: str, next_line: str) -> tuple[bool, bool]:
     if not m_prev:
         return False, False
 
-    prefix_word = m_prev.group(1).lower()
+    raw_token = m_prev.group(1)
+    prefix_word = raw_token.lower()
     m_next = _LEADING_WORD_RE.match(nxt)
     next_word = m_next.group(1).lower() if m_next else ""
 
-    if prefix_word in _HYPHEN_KEEP_PREFIXES or next_word in _HYPHEN_KEEP_SUFFIXES:
+    # Сохраняем дефис для сложных слов: цифры (3D-), латиница перед кириллицей (CAD-),
+    # аббревиатуры (IT-, USB-), однобуквенные префиксы (в-, C-) и словарные приставки/суффиксы.
+    has_digit = any(ch.isdigit() for ch in raw_token)
+    has_latin = bool(_LATIN_CHAR_RE.search(raw_token))
+    next_is_cyrillic = bool(_CYRILLIC_CHAR_RE.match(nxt[0]))
+    is_acronym = len(raw_token) >= 2 and raw_token.isupper()
+    if (
+        has_digit
+        or (has_latin and next_is_cyrillic)
+        or is_acronym
+        or len(raw_token) == 1
+        or prefix_word in _HYPHEN_KEEP_PREFIXES
+        or next_word in _HYPHEN_KEEP_SUFFIXES
+    ):
         return True, True
 
     return True, False
@@ -435,6 +677,16 @@ def _normalize_list_line(line: str) -> str:
     return s
 
 
+def _join_two_lines(prev: str, nxt: str) -> str:
+    """Склеить две строки с учётом переноса по дефису."""
+    is_hyphen, keep_hyphen = _should_merge_hyphen(prev, nxt)
+    if is_hyphen:
+        if keep_hyphen:
+            return prev[:-1] + "-" + nxt
+        return prev[:-1] + nxt
+    return prev + " " + nxt
+
+
 def join_wrapped_lines(lines: Sequence[str]) -> str:
     """Склеить перенесённые строки одного абзаца, сохраняя списки и дефисные слова."""
     cleaned = [ln.strip() for ln in lines if ln and ln.strip()]
@@ -447,15 +699,7 @@ def join_wrapped_lines(lines: Sequence[str]) -> str:
             out_lines.append(_normalize_list_line(nxt))
             continue
 
-        prev = out_lines[-1]
-        is_hyphen, keep_hyphen = _should_merge_hyphen(prev, nxt)
-        if is_hyphen:
-            if keep_hyphen:
-                out_lines[-1] = prev[:-1] + "-" + nxt
-            else:
-                out_lines[-1] = prev[:-1] + nxt
-        else:
-            out_lines[-1] = prev + " " + nxt
+        out_lines[-1] = _join_two_lines(out_lines[-1], nxt)
 
     return "\n".join(out_lines)
 
@@ -463,20 +707,21 @@ def join_wrapped_lines(lines: Sequence[str]) -> str:
 def _compute_body_font_size(doc: Any, page_indices: Sequence[int]) -> float:
     """Оценить базовый (медианный) размер шрифта основного текста документа."""
     samples: list[float] = []
+    fitz = _import_pymupdf()
     for idx in page_indices:
         page = doc.load_page(idx)
         page_h = float(page.rect.height)
-        page_dict = _get_page_text_dict(page, _import_pymupdf())
+        page_dict = _get_page_text_dict(page, fitz)
         for block in page_dict.get("blocks", []):
             if block.get("type") != 0:
                 continue
-            bbox = tuple(block.get("bbox", (0, 0, 0, 0)))
+            bbox = tuple(float(v) for v in block.get("bbox", (0, 0, 0, 0)))
             lines = block.get("lines", [])
             block_text = " ".join(
                 "".join(sp.get("text", "") for sp in ln.get("spans", []))
                 for ln in lines
             )
-            if _is_header_or_footer_block(bbox, block_text, page_h, len(lines)):
+            if _is_isolated_page_number(bbox, block_text, page_h):
                 continue
             for ln in lines:
                 for sp in ln.get("spans", []):
@@ -491,64 +736,193 @@ def _compute_body_font_size(doc: Any, page_indices: Sequence[int]) -> float:
 
 
 def _extract_image_as_png(doc: Any, fitz: Any, xref: int) -> tuple[bytes, int, int] | None:
-    """Извлечь растровое изображение по ``xref`` в PNG-байты."""
+    """Извлечь растровое изображение по ``xref`` в PNG-байты с устойчивой обработкой smask."""
+    if xref <= 0:
+        return None
     try:
         info = doc.extract_image(xref)
     except Exception:  # noqa: BLE001
-        return None
-    if not info or not info.get("image"):
+        info = None
+
+    width = int(info.get("width") or 0) if info else 0
+    height = int(info.get("height") or 0) if info else 0
+    ext = str(info.get("ext") or "").lower() if info else ""
+    raw_bytes = bytes(info["image"]) if (info and info.get("image")) else b""
+    smask = int(info.get("smask") or 0) if info else 0
+
+    if info and (width < MIN_IMAGE_DIMENSION_PX or height < MIN_IMAGE_DIMENSION_PX):
         return None
 
-    width = int(info.get("width") or 0)
-    height = int(info.get("height") or 0)
-    if width < MIN_IMAGE_DIMENSION_PX or height < MIN_IMAGE_DIMENSION_PX:
-        return None
-
-    ext = str(info.get("ext") or "").lower()
-    raw_bytes = bytes(info["image"])
-    smask = int(info.get("smask") or 0)
-
-    if ext == "png" and smask == 0:
+    if raw_bytes and ext == "png" and smask == 0:
         return raw_bytes, width, height
 
     try:
         pix = fitz.Pixmap(doc, xref)
-        if smask > 0:
-            mask = fitz.Pixmap(doc, smask)
-            pix = fitz.Pixmap(pix, mask)
-        if pix.n - pix.alpha >= 4:  # CMYK -> RGB
+        if pix.width < MIN_IMAGE_DIMENSION_PX or pix.height < MIN_IMAGE_DIMENSION_PX:
+            return None
+        if pix.colorspace is None or (pix.n - pix.alpha) >= 4:
             pix = fitz.Pixmap(fitz.csRGB, pix)
+        if smask > 0:
+            try:
+                mask = fitz.Pixmap(doc, smask)
+                if pix.alpha:
+                    pix = fitz.Pixmap(pix, 0)
+                if mask.width == pix.width and mask.height == pix.height:
+                    pix = fitz.Pixmap(pix, mask)
+            except Exception:  # noqa: BLE001
+                # При несовместимой альфа-маске сохраняем RGB-изображение вместо его потери
+                pass
         png_bytes = bytes(pix.tobytes("png"))
         return png_bytes, int(pix.width), int(pix.height)
     except Exception:  # noqa: BLE001
+        pass
+
+    if raw_bytes:
         if ext == "png":
             return raw_bytes, width, height
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                if im.width < MIN_IMAGE_DIMENSION_PX or im.height < MIN_IMAGE_DIMENSION_PX:
+                    return None
+                buf = io.BytesIO()
+                mode = "RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB"
+                im.convert(mode).save(buf, format="PNG")
+                return buf.getvalue(), int(im.width), int(im.height)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return None
+
+
+def _render_bbox_as_png(
+    page: Any,
+    fitz: Any,
+    bbox: tuple[float, float, float, float],
+    dpi: int = 150,
+) -> tuple[bytes, int, int] | None:
+    """Отрендерить область изображения со страницы в PNG (fallback при xref=0 или ошибке extract_image)."""
+    try:
+        clip = fitz.Rect(bbox) & page.rect
+        if clip.is_empty or clip.width < 24.0 or clip.height < 24.0:
+            return None
+        pix = page.get_pixmap(clip=clip, dpi=dpi, alpha=False)
+        if pix.width < MIN_IMAGE_DIMENSION_PX or pix.height < MIN_IMAGE_DIMENSION_PX:
+            return None
+        return bytes(pix.tobytes("png")), int(pix.width), int(pix.height)
+    except Exception:  # noqa: BLE001
         return None
 
 
+def _extract_page_images(
+    doc: Any,
+    page: Any,
+    fitz: Any,
+    seen_xrefs: set[int],
+    seen_hashes: set[str],
+) -> list[tuple[float, float, int, int, bytes, str]]:
+    """Извлечь все растровые изображения со страницы (включая Form XObject, smask и xref=0)."""
+    page_h = float(page.rect.height)
+    candidates: list[tuple[int, tuple[float, float, float, float] | None]] = []
+    info_xrefs: set[int] = set()
+
+    if hasattr(page, "get_image_info"):
+        try:
+            for info in page.get_image_info(xrefs=True) or []:
+                xref = int(info.get("xref") or 0)
+                raw_bbox = info.get("bbox")
+                bbox = (
+                    tuple(float(v) for v in raw_bbox)
+                    if raw_bbox and len(raw_bbox) == 4
+                    else None
+                )
+                candidates.append((xref, bbox))
+                if xref > 0:
+                    info_xrefs.add(xref)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        for img_info in page.get_images(full=True) or []:
+            xref = int(img_info[0])
+            if xref > 0 and xref in info_xrefs:
+                continue
+            bbox = None
+            try:
+                rects = page.get_image_rects(xref)
+                if rects:
+                    r0 = rects[0]
+                    bbox = (float(r0.x0), float(r0.y0), float(r0.x1), float(r0.y1))
+            except Exception:  # noqa: BLE001
+                pass
+            candidates.append((xref, bbox))
+    except Exception:  # noqa: BLE001
+        pass
+
+    extracted_items: list[tuple[float, float, int, int, bytes, str]] = []
+    for xref, bbox in candidates:
+        if xref > 0 and xref in seen_xrefs:
+            continue
+
+        extracted = _extract_image_as_png(doc, fitz, xref) if xref > 0 else None
+        if extracted is None and bbox is not None:
+            extracted = _render_bbox_as_png(page, fitz, bbox)
+        if extracted is None:
+            continue
+
+        png_bytes, width, height = extracted
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        if xref > 0:
+            seen_xrefs.add(xref)
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+
+        y_pos = float(bbox[1]) if bbox is not None else page_h
+        x_pos = float(bbox[0]) if bbox is not None else 0.0
+        extracted_items.append((y_pos, x_pos, width, height, png_bytes, digest))
+
+    return extracted_items
+
+
 def _extract_page_tables(page: Any) -> list[tuple[tuple[float, float, float, float], list[list[Any]], str]]:
-    """Извлечь таблицы со страницы через ``page.find_tables()``."""
+    """Извлечь и нормализовать таблицы со страницы через ``page.find_tables()``."""
     results: list[tuple[tuple[float, float, float, float], list[list[Any]], str]] = []
     if not hasattr(page, "find_tables"):
         return results
     try:
-        finder = page.find_tables()
+        finder = page.find_tables(snap_x_tolerance=4, join_x_tolerance=4)
+    except TypeError:
+        try:
+            finder = page.find_tables()
+        except Exception:  # noqa: BLE001
+            return results
     except Exception:  # noqa: BLE001
         return results
 
     tables = getattr(finder, "tables", None) or []
     for tbl in tables:
         try:
-            rows = tbl.extract()
+            raw_rows = tbl.extract()
         except Exception:  # noqa: BLE001
             continue
-        if not rows:
+        if not raw_rows:
             continue
-        md = _format_markdown_table(rows)
+
+        cell_bboxes: list[list[tuple[float, float, float, float] | None]] | None = None
+        tbl_rows = getattr(tbl, "rows", None)
+        if tbl_rows and len(tbl_rows) == len(raw_rows):
+            cell_bboxes = [list(getattr(r, "cells", []) or []) for r in tbl_rows]
+
+        norm_rows = _normalize_table_matrix(raw_rows, cell_bboxes=cell_bboxes)
+        if not norm_rows:
+            continue
+        md = _format_markdown_table(norm_rows)
         if not md:
             continue
         bbox = tuple(float(v) for v in tbl.bbox)
-        results.append((bbox, rows, md))
+        results.append((bbox, norm_rows, md))
     return results
 
 
@@ -576,6 +950,398 @@ def _classify_heading_level(
     return 0
 
 
+@dataclass
+class _VisualLine:
+    """Визуальная строка текста на странице PDF."""
+
+    text: str
+    bbox: tuple[float, float, float, float]
+    font_size: float
+    max_font_size: float
+    is_bold: bool
+    char_count: int
+
+
+@dataclass
+class _PageFlowBlock:
+    """Логический блок потока документа (абзац, заголовок, список, таблица, картинка)."""
+
+    kind: str  # "paragraph" | "heading" | "list" | "table" | "image" | "scan_comment"
+    text: str
+    font_size: float = 12.0
+    is_bold: bool = False
+
+
+def _is_pua_or_bullet_only(text: str) -> bool:
+    """Проверить, состоит ли фрагмент только из символа-маркера списка."""
+    s = text.strip()
+    if len(s) != 1:
+        return False
+    code = ord(s)
+    return (0xF000 <= code <= 0xF0FF) or s in "•▪▫◦●■□‣⁃∙❖➢➤►▸◆◇○–—-*"
+
+
+def _extract_visual_lines(
+    page_dict: dict[str, Any],
+    table_rects: list[tuple[float, float, float, float]],
+    body_font_size: float,
+) -> list[_VisualLine]:
+    """Извлечь визуальные строки страницы, склеивая фрагменты на одной горизонтали."""
+    raw_frags: list[_VisualLine] = []
+
+    for block in page_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        block_bbox = tuple(float(v) for v in block.get("bbox", (0, 0, 0, 0)))
+        for ln in block.get("lines", []):
+            ln_bbox = tuple(float(v) for v in ln.get("bbox", block_bbox))
+            if table_rects and _rect_inside_any(ln_bbox, table_rects):
+                continue
+
+            parts: list[str] = []
+            max_font = 0.0
+            bold_chars = 0
+            total_chars = 0
+            weighted_sizes: list[tuple[float, int]] = []
+
+            for sp in ln.get("spans", []):
+                txt = _normalize_pdf_text(sp.get("text") or "")
+                if not txt:
+                    continue
+                parts.append(txt)
+                stripped = txt.strip()
+                if stripped:
+                    sz = float(sp.get("size") or 0.0)
+                    flags = int(sp.get("flags") or 0)
+                    font_name = str(sp.get("font") or "").lower()
+                    is_span_bold = bool(flags & 16) or ("bold" in font_name)
+                    if not _is_pua_or_bullet_only(stripped):
+                        if sz > max_font:
+                            max_font = sz
+                        if sz >= 4.0:
+                            weighted_sizes.append((sz, len(stripped)))
+                        total_chars += len(stripped)
+                        if is_span_bold:
+                            bold_chars += len(stripped)
+                    elif max_font == 0.0 and sz >= 4.0:
+                        max_font = sz
+
+            ln_text = "".join(parts).strip()
+            if not ln_text:
+                continue
+
+            if weighted_sizes:
+                w_sum = sum(w for _, w in weighted_sizes)
+                dom_size = sum(sz * w for sz, w in weighted_sizes) / max(1, w_sum)
+            else:
+                dom_size = max_font or body_font_size
+
+            is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
+            raw_frags.append(
+                _VisualLine(
+                    text=ln_text,
+                    bbox=ln_bbox,
+                    font_size=dom_size,
+                    max_font_size=max_font or dom_size,
+                    is_bold=is_bold,
+                    char_count=max(1, total_chars),
+                )
+            )
+
+    if not raw_frags:
+        return []
+
+    raw_frags.sort(key=lambda item: (round(item.bbox[1], 1), round(item.bbox[0], 1)))
+
+    # Склеиваем фрагменты, лежащие на одной визуальной строке (например, маркер Symbol + текст)
+    rows: list[list[_VisualLine]] = []
+    for frag in raw_frags:
+        placed = False
+        fy0, fy1 = frag.bbox[1], frag.bbox[3]
+        fh = max(1.0, fy1 - fy0)
+        f_mid = 0.5 * (fy0 + fy1)
+        for row in reversed(rows[-4:]):
+            ref = row[0]
+            ry0, ry1 = ref.bbox[1], ref.bbox[3]
+            rh = max(1.0, ry1 - ry0)
+            r_mid = 0.5 * (ry0 + ry1)
+            y_overlap = min(fy1, ry1) - max(fy0, ry0)
+            min_h = min(fh, rh)
+            if y_overlap >= 0.45 * min_h or abs(f_mid - r_mid) <= 0.35 * min_h:
+                row.append(frag)
+                placed = True
+                break
+        if not placed:
+            rows.append([frag])
+
+    merged_lines: list[_VisualLine] = []
+    for row in rows:
+        row.sort(key=lambda item: item.bbox[0])
+        if len(row) == 1:
+            merged_lines.append(row[0])
+            continue
+
+        text_acc = row[0].text
+        prev_x1 = row[0].bbox[2]
+        for frag in row[1:]:
+            gap_x = frag.bbox[0] - prev_x1
+            if gap_x > 1.5 and not text_acc.endswith(" ") and not frag.text.startswith(" "):
+                text_acc += " " + frag.text
+            else:
+                text_acc += frag.text
+            prev_x1 = max(prev_x1, frag.bbox[2])
+
+        x0 = min(f.bbox[0] for f in row)
+        y0 = min(f.bbox[1] for f in row)
+        x1 = max(f.bbox[2] for f in row)
+        y1 = max(f.bbox[3] for f in row)
+
+        non_bullet = [f for f in row if not _is_pua_or_bullet_only(f.text)]
+        style_src = non_bullet or row
+        total_c = sum(f.char_count for f in style_src)
+        dom_sz = sum(f.font_size * f.char_count for f in style_src) / max(1, total_c)
+        max_sz = max(f.max_font_size for f in style_src)
+        bold_c = sum(f.char_count for f in style_src if f.is_bold)
+        merged_lines.append(
+            _VisualLine(
+                text=text_acc.strip(),
+                bbox=(x0, y0, x1, y1),
+                font_size=dom_sz,
+                max_font_size=max_sz,
+                is_bold=total_c > 0 and (bold_c / total_c) >= 0.7,
+                char_count=total_c,
+            )
+        )
+
+    merged_lines.sort(key=lambda item: (round(item.bbox[1], 1), round(item.bbox[0], 1)))
+    return merged_lines
+
+
+def _collect_edge_occurrences(
+    doc: Any,
+    page_indices: Sequence[int],
+    fitz: Any,
+    body_font_size: float,
+) -> dict[tuple[str, str], list[tuple[int, float]]]:
+    """Собрать кандидатов на повторяющиеся колонтитулы в краевых зонах (верх/низ ~8%)."""
+    occurrences: dict[tuple[str, str], list[tuple[int, float]]] = {}
+    if len(page_indices) < 2:
+        return occurrences
+
+    for page_idx in page_indices:
+        page = doc.load_page(page_idx)
+        page_h = float(page.rect.height)
+        if page_h <= 0:
+            continue
+        page_dict = _get_page_text_dict(page, fitz)
+        vlines = _extract_visual_lines(page_dict, [], body_font_size)
+        for ln in vlines:
+            zone = _get_edge_zone(ln.bbox, page_h)
+            if zone is None:
+                continue
+            norm = _normalize_edge_text(ln.text)
+            if not norm:
+                continue
+            y_mid_ratio = ((ln.bbox[1] + ln.bbox[3]) * 0.5) / page_h
+            occurrences.setdefault((zone, norm), []).append((page_idx, y_mid_ratio))
+
+    return occurrences
+
+
+def _should_merge_visual_lines(
+    para_lines: list[_VisualLine],
+    cur: _VisualLine,
+    *,
+    body_font_size: float,
+    page_left_margin: float,
+    page_right_edge: float,
+) -> bool:
+    """Определить, принадлежит ли ``cur`` тому же абзацу, что и ``para_lines``."""
+    prev = para_lines[-1]
+
+    avg_h = max(
+        6.0,
+        0.5 * ((prev.bbox[3] - prev.bbox[1]) + (cur.bbox[3] - cur.bbox[1])),
+    )
+    gap = cur.bbox[1] - prev.bbox[3]
+    if gap > 0.65 * avg_h or gap < -0.35 * avg_h:
+        return False
+
+    # Разный кегль -> новый блок
+    if abs(cur.font_size - prev.font_size) > max(1.2, 0.12 * prev.font_size):
+        return False
+
+    # Переход между заголовком и обычным текстом -> новый блок
+    prev_heading = (
+        _classify_heading_level(
+            prev.text, prev.max_font_size, prev.is_bold, body_font_size, 1
+        )
+        > 0
+    )
+    cur_heading = (
+        _classify_heading_level(
+            cur.text, cur.max_font_size, cur.is_bold, body_font_size, 1
+        )
+        > 0
+    )
+    if prev_heading != cur_heading:
+        return False
+
+    if prev.is_bold != cur.is_bold:
+        if prev.is_bold and len(para_lines) <= 2 and not prev.text.rstrip().endswith((",", "-", "\u00ad")):
+            return False
+        if cur.is_bold and not _is_list_start(cur.text) and len(cur.text) <= 100 and not cur.text.endswith("."):
+            return False
+
+    # Новая строка начинается с маркера списка, нумерации или подписи рисунка/таблицы
+    if _is_list_start(cur.text) or _CAPTION_START_RE.match(cur.text):
+        return False
+
+    # Красная строка (заметный сдвиг x0 вправо относительно левого поля абзаца)
+    para_min_x0 = min(ln.bbox[0] for ln in para_lines)
+    indent_threshold = max(8.0, 0.75 * cur.font_size)
+    if cur.bbox[0] - para_min_x0 >= indent_threshold:
+        return False
+
+    # Два последовательных однострочных абзаца с одинаковой красной строкой
+    if (
+        len(para_lines) == 1
+        and (cur.bbox[0] - page_left_margin) >= indent_threshold
+        and abs(cur.bbox[0] - prev.bbox[0]) <= 4.0
+        and _SENTENCE_END_RE.search(prev.text)
+    ):
+        return False
+
+    # Короткая завершённая строка с финальной пунктуацией
+    text_width = max(100.0, page_right_edge - page_left_margin)
+    short_margin = max(35.0, 0.12 * text_width)
+    if _SENTENCE_END_RE.search(prev.text) and prev.bbox[2] < (page_right_edge - short_margin):
+        return False
+    if prev.text.rstrip().endswith(":"):
+        return False
+
+    return True
+
+
+def _assemble_text_segment(
+    lines: list[_VisualLine],
+    *,
+    body_font_size: float,
+    page_left_margin: float,
+    page_right_edge: float,
+) -> list[_PageFlowBlock]:
+    """Собрать последовательность визуальных строк в логические абзацы, списки и заголовки."""
+    if not lines:
+        return []
+
+    groups: list[list[_VisualLine]] = [[lines[0]]]
+    for cur in lines[1:]:
+        if _should_merge_visual_lines(
+            groups[-1],
+            cur,
+            body_font_size=body_font_size,
+            page_left_margin=page_left_margin,
+            page_right_edge=page_right_edge,
+        ):
+            groups[-1].append(cur)
+        else:
+            groups.append([cur])
+
+    blocks: list[_PageFlowBlock] = []
+    for grp in groups:
+        merged = join_wrapped_lines([ln.text for ln in grp])
+        if not merged:
+            continue
+
+        total_c = sum(ln.char_count for ln in grp)
+        dom_sz = sum(ln.font_size * ln.char_count for ln in grp) / max(1, total_c)
+        max_sz = max(ln.max_font_size for ln in grp)
+        bold_c = sum(ln.char_count for ln in grp if ln.is_bold)
+        is_bold = total_c > 0 and (bold_c / total_c) >= 0.7
+
+        if _is_list_start(grp[0].text):
+            blocks.append(
+                _PageFlowBlock(
+                    kind="list",
+                    text=merged,
+                    font_size=dom_sz,
+                    is_bold=is_bold,
+                )
+            )
+            continue
+
+        heading_lvl = _classify_heading_level(
+            merged,
+            max_font_size=max_sz or body_font_size,
+            is_bold=is_bold,
+            body_font_size=body_font_size,
+            line_count=len(grp),
+        )
+        if heading_lvl == 2:
+            blocks.append(
+                _PageFlowBlock(
+                    kind="heading",
+                    text=f"## {merged}",
+                    font_size=max_sz,
+                    is_bold=is_bold,
+                )
+            )
+        elif heading_lvl == 3:
+            blocks.append(
+                _PageFlowBlock(
+                    kind="heading",
+                    text=f"### {merged}",
+                    font_size=max_sz,
+                    is_bold=is_bold,
+                )
+            )
+        else:
+            blocks.append(
+                _PageFlowBlock(
+                    kind="paragraph",
+                    text=merged,
+                    font_size=dom_sz,
+                    is_bold=is_bold,
+                )
+            )
+
+    return blocks
+
+
+def _can_merge_across_pages(prev: _PageFlowBlock, nxt: _PageFlowBlock) -> bool:
+    """Проверить, является ли ``nxt`` продолжением абзаца ``prev`` через границу страницы."""
+    if prev.kind != "paragraph" or nxt.kind != "paragraph":
+        return False
+    prev_text = prev.text.rstrip()
+    nxt_text = nxt.text.lstrip()
+    if not prev_text or not nxt_text:
+        return False
+    if _CROSS_PAGE_SENTENCE_END_RE.search(prev_text):
+        return False
+    if not nxt_text[0].islower():
+        return False
+    if abs(prev.font_size - nxt.font_size) > max(1.2, 0.12 * prev.font_size):
+        return False
+    if prev.is_bold != nxt.is_bold:
+        return False
+    return True
+
+
+def _render_flow_blocks(blocks: list[_PageFlowBlock]) -> str:
+    """Собрать список блоков документа в итоговый Markdown (списки — через ``\\n``, блоки — через ``\\n\\n``)."""
+    if not blocks:
+        return ""
+    parts: list[str] = [blocks[0].text]
+    prev_kind = blocks[0].kind
+    for blk in blocks[1:]:
+        if prev_kind == "list" and blk.kind == "list":
+            parts.append("\n" + blk.text)
+        else:
+            parts.append("\n\n" + blk.text)
+        prev_kind = blk.kind
+    return "".join(parts).strip()
+
+
 def extract_pdf_to_markdown(
     pdf_path: Path | str,
     *,
@@ -595,6 +1361,11 @@ def extract_pdf_to_markdown(
         total_pages = int(len(doc))
         page_indices = _resolve_pages(pages, total_pages)
         body_font_size = _compute_body_font_size(doc, page_indices)
+        edge_occurrences = (
+            _collect_edge_occurrences(doc, page_indices, fitz, body_font_size)
+            if strip_headers_footers
+            else {}
+        )
 
         result = PdfMarkdownResult(
             markdown="",
@@ -605,7 +1376,7 @@ def extract_pdf_to_markdown(
         seen_xrefs: set[int] = set()
         seen_hashes: set[str] = set()
         image_counter = 0
-        page_sections: list[str] = []
+        all_blocks: list[_PageFlowBlock] = []
         total_selected = len(page_indices)
 
         for step_idx, page_idx in enumerate(page_indices, 1):
@@ -630,107 +1401,41 @@ def extract_pdf_to_markdown(
                 result.tables_count += len(table_items)
             table_rects = [bbox for bbox, _, _ in table_items]
 
-            # Собираем элементы страницы с вертикальной позицией y0 для правильного порядка
-            flow_items: list[tuple[float, float, str]] = []
+            # Собираем элементы страницы с координатами (y0, x0) для сохранения порядка потока
+            raw_flow: list[tuple[float, float, str, Any]] = []
             for bbox, _, md_table in table_items:
-                flow_items.append((bbox[1], bbox[0], md_table))
+                raw_flow.append((bbox[1], bbox[0], "table", md_table))
 
-            # 2. Текстовые блоки
+            # 2. Визуальные строки текста
             page_dict = _get_page_text_dict(page, fitz)
-            for block in page_dict.get("blocks", []):
-                if block.get("type") != 0:
-                    continue
-                bbox = tuple(float(v) for v in block.get("bbox", (0, 0, 0, 0)))
-                raw_lines = block.get("lines", [])
-                if not raw_lines:
-                    continue
+            vlines = _extract_visual_lines(page_dict, table_rects, body_font_size)
+            if strip_headers_footers:
+                vlines = [
+                    ln
+                    for ln in vlines
+                    if not _is_header_or_footer_line(
+                        ln.bbox, ln.text, page_h, edge_occurrences
+                    )
+                ]
 
-                full_block_text = " ".join(
-                    "".join(sp.get("text", "") for sp in ln.get("spans", []))
-                    for ln in raw_lines
-                )
-                if strip_headers_footers and _is_header_or_footer_block(
-                    bbox, full_block_text, page_h, len(raw_lines)
-                ):
-                    continue
+            if vlines:
+                x0s = sorted(ln.bbox[0] for ln in vlines)
+                x1s = sorted(ln.bbox[2] for ln in vlines)
+                page_left_margin = x0s[len(x0s) // 6] if len(x0s) >= 4 else x0s[0]
+                page_right_edge = x1s[int(len(x1s) * 0.9)] if len(x1s) >= 4 else x1s[-1]
+            else:
+                page_left_margin = 0.0
+                page_right_edge = float(page.rect.width)
 
-                kept_lines: list[str] = []
-                max_font = 0.0
-                bold_chars = 0
-                total_chars = 0
-                first_y0: float | None = None
-                first_x0: float = bbox[0]
+            for ln in vlines:
+                raw_flow.append((ln.bbox[1], ln.bbox[0], "line", ln))
 
-                for ln in raw_lines:
-                    ln_bbox = tuple(float(v) for v in ln.get("bbox", bbox))
-                    if table_rects and _rect_inside_any(ln_bbox, table_rects):
-                        continue
-                    ln_text_parts: list[str] = []
-                    for sp in ln.get("spans", []):
-                        txt = _normalize_pdf_text(sp.get("text") or "")
-                        if not txt:
-                            continue
-                        ln_text_parts.append(txt)
-                        stripped = txt.strip()
-                        if stripped:
-                            sz = float(sp.get("size") or 0.0)
-                            if sz > max_font:
-                                max_font = sz
-                            flags = int(sp.get("flags") or 0)
-                            font_name = str(sp.get("font") or "").lower()
-                            is_span_bold = bool(flags & 16) or ("bold" in font_name)
-                            total_chars += len(stripped)
-                            if is_span_bold:
-                                bold_chars += len(stripped)
-
-                    ln_text = "".join(ln_text_parts).strip()
-                    if ln_text:
-                        if first_y0 is None:
-                            first_y0 = ln_bbox[1]
-                            first_x0 = ln_bbox[0]
-                        kept_lines.append(ln_text)
-
-                if not kept_lines:
-                    continue
-
-                merged = join_wrapped_lines(kept_lines)
-                if not merged:
-                    continue
-
-                is_block_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.7
-                heading_lvl = _classify_heading_level(
-                    merged,
-                    max_font_size=max_font or body_font_size,
-                    is_bold=is_block_bold,
-                    body_font_size=body_font_size,
-                    line_count=len(kept_lines),
-                )
-                if heading_lvl == 2:
-                    rendered = f"## {merged}"
-                elif heading_lvl == 3:
-                    rendered = f"### {merged}"
-                else:
-                    rendered = merged
-
-                flow_items.append((first_y0 if first_y0 is not None else bbox[1], first_x0, rendered))
-
-            # 3. Встроенные изображения
+            # 3. Встроенные изображения (фильтр колонтитулов к изображениям не применяется)
             if extract_images:
                 page_img_idx = 0
-                for img_info in page.get_images(full=True):
-                    xref = int(img_info[0])
-                    if xref in seen_xrefs:
-                        continue
-                    extracted = _extract_image_as_png(doc, fitz, xref)
-                    if extracted is None:
-                        continue
-                    png_bytes, width, height = extracted
-                    digest = hashlib.sha256(png_bytes).hexdigest()
-                    seen_xrefs.add(xref)
-                    if digest in seen_hashes:
-                        continue
-                    seen_hashes.add(digest)
-
+                for y_pos, x_pos, width, height, png_bytes, digest in _extract_page_images(
+                    doc, page, fitz, seen_xrefs, seen_hashes
+                ):
                     image_counter += 1
                     page_img_idx += 1
                     filename = f"page_{page_num:03d}_img_{page_img_idx:02d}.png"
@@ -745,30 +1450,53 @@ def extract_pdf_to_markdown(
                             sha256=digest,
                         )
                     )
-
-                    y_pos = page_h
-                    x_pos = 0.0
-                    try:
-                        rects = page.get_image_rects(xref)
-                        if rects:
-                            y_pos = float(rects[0].y0)
-                            x_pos = float(rects[0].x0)
-                    except Exception:  # noqa: BLE001
-                        pass
-
                     marker = (
                         f"![Изображение {image_counter} (стр. {page_num})]"
                         f"(images/{filename})"
                     )
-                    flow_items.append((y_pos, x_pos, marker))
+                    raw_flow.append((y_pos, x_pos, "image", marker))
 
-            flow_items.sort(key=lambda item: (round(item[0], 1), round(item[1], 1)))
-            if flow_items:
-                page_sections.append("\n\n".join(item[2] for item in flow_items))
-            elif page_num in result.scan_pages:
-                page_sections.append(
-                    f"<!-- Страница {page_num}: текстовый слой отсутствует (скан) -->"
+            raw_flow.sort(key=lambda item: (round(item[0], 1), round(item[1], 1)))
+
+            # Группируем последовательные визуальные строки между таблицами/картинками в абзацы
+            page_blocks: list[_PageFlowBlock] = []
+            pending_lines: list[_VisualLine] = []
+
+            def _flush_pending() -> None:
+                if not pending_lines:
+                    return
+                page_blocks.extend(
+                    _assemble_text_segment(
+                        pending_lines,
+                        body_font_size=body_font_size,
+                        page_left_margin=page_left_margin,
+                        page_right_edge=page_right_edge,
+                    )
                 )
+                pending_lines.clear()
+
+            for _, _, kind, payload in raw_flow:
+                if kind == "line":
+                    pending_lines.append(payload)
+                else:
+                    _flush_pending()
+                    page_blocks.append(_PageFlowBlock(kind=kind, text=str(payload)))
+            _flush_pending()
+
+            if not page_blocks and page_num in result.scan_pages:
+                page_blocks.append(
+                    _PageFlowBlock(
+                        kind="scan_comment",
+                        text=f"<!-- Страница {page_num}: текстовый слой отсутствует (скан) -->",
+                    )
+                )
+
+            # Аккуратная склейка абзаца, разорванного границей страницы
+            if all_blocks and page_blocks and _can_merge_across_pages(all_blocks[-1], page_blocks[0]):
+                all_blocks[-1].text = _join_two_lines(all_blocks[-1].text, page_blocks[0].text)
+                page_blocks = page_blocks[1:]
+
+            all_blocks.extend(page_blocks)
 
             if progress_callback is not None:
                 progress_callback(
@@ -777,7 +1505,7 @@ def extract_pdf_to_markdown(
                     f"Обработана страница {page_num} ({step_idx}/{total_selected})",
                 )
 
-        result.markdown = "\n\n".join(s for s in page_sections if s.strip()).strip()
+        result.markdown = _render_flow_blocks(all_blocks)
         if result.scan_pages:
             pages_str = ", ".join(str(n) for n in result.scan_pages)
             result.warnings.append(

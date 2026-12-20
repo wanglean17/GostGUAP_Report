@@ -17,6 +17,8 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.pdf_extractor import (
+    _format_markdown_table,
+    _normalize_table_matrix,
     convert_pdf_to_docx,
     extract_pdf_to_markdown,
     get_pdf_page_count,
@@ -127,25 +129,31 @@ def test_extract_markdown_strips_headers_footers_and_joins_hyphens(tmp_path: Pat
     font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
 
     doc = fitz.open()
-    page = doc.new_page(width=595, height=842)
-    # Верхний колонтитул (y < 7% от 842 ≈ 59)
-    page.insert_text((72, 30), "ГУАП Методические указания", fontsize=9, **font_kw)
+    page1 = doc.new_page(width=595, height=842)
+    # Повторяющийся верхний колонтитул на 2 страницах
+    page1.insert_text((72, 30), "ГУАП Методические указания", fontsize=9, **font_kw)
     # Заголовок
-    page.insert_text((72, 120), "1 Лабораторная работа", fontsize=18, **font_kw)
+    page1.insert_text((72, 120), "1 Лабораторная работа", fontsize=18, **font_kw)
     # Основной абзац с переносом слова и обычным дефисным словом
-    page.insert_text((72, 170), "Необходимо реализовать алго-", fontsize=11, **font_kw)
-    page.insert_text((72, 185), "ритм для веб-", fontsize=11, **font_kw)
-    page.insert_text((72, 200), "приложения на языке Python.", fontsize=11, **font_kw)
-    # Нижний колонтитул / номер страницы (y > 93% от 842 ≈ 783)
-    page.insert_text((285, 818), "- 1 -", fontsize=10, **font_kw)
+    page1.insert_text((72, 170), "Необходимо реализовать алго-", fontsize=11, **font_kw)
+    page1.insert_text((72, 185), "ритм для веб-", fontsize=11, **font_kw)
+    page1.insert_text((72, 200), "приложения на языке Python.", fontsize=11, **font_kw)
+    # Нижний колонтитул / номер страницы
+    page1.insert_text((285, 818), "- 1 -", fontsize=10, **font_kw)
+
+    page2 = doc.new_page(width=595, height=842)
+    page2.insert_text((72, 30), "ГУАП Методические указания", fontsize=9, **font_kw)
+    page2.insert_text((72, 120), "Вторая страница методических указаний.", fontsize=11, **font_kw)
+    page2.insert_text((285, 818), "- 2 -", fontsize=10, **font_kw)
     doc.save(str(pdf_path))
     doc.close()
 
-    assert get_pdf_page_count(pdf_path) == 1
+    assert get_pdf_page_count(pdf_path) == 2
 
     res_clean = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
     assert "ГУАП Методические указания" not in res_clean.markdown
     assert "- 1 -" not in res_clean.markdown
+    assert "- 2 -" not in res_clean.markdown
     assert "## 1 Лабораторная работа" in res_clean.markdown
     assert "алгоритм" in res_clean.markdown
     assert "веб-приложения" in res_clean.markdown
@@ -371,6 +379,9 @@ def test_ui_pdf_extractor_dialog_and_main_window_integration(
         dlg.start_markdown_extraction()
         _wait_for(qapp, lambda: dlg._md_worker is None and dlg._md_result is not None)
         assert "Implement sorting benchmark" in dlg.markdown_preview.toPlainText()
+        assert dlg.copy_md_btn.isEnabled() is True
+        assert dlg.save_md_btn.isEnabled() is True
+        assert dlg.send_to_prompt_btn.isEnabled() is True
 
         # Отправка во вкладку 5 (поле пустое -> подставляется сразу и открывается вкладка 5)
         dlg.send_to_prompt_btn.click()
@@ -395,3 +406,255 @@ def test_ui_pdf_extractor_dialog_and_main_window_integration(
     finally:
         win.close()
         qapp.processEvents()
+
+
+# ------------------------------------------------------------------
+# 8. Регрессионные тесты на 5 багов PDF-экстрактора (методичка Word -> PDF)
+# ------------------------------------------------------------------
+
+
+def test_regression_bug1_preserves_top_body_text_strips_repeating_header_and_page_nums(
+    tmp_path: Path,
+) -> None:
+    """Баг 1: текст в верхних 6% страницы сохраняется, а номер страницы и повтор на 3 стр. удаляются."""
+    pdf_path = tmp_path / "bug1_headers.pdf"
+    fontfile = _find_cyrillic_font()
+    font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
+
+    doc = fitz.open()
+    unique_top_lines = [
+        "Раздел 1. Введение в компьютерную графику",
+        "Раздел 2. Построение трехмерных моделей",
+        "Раздел 3. Контрольные вопросы и задания",
+    ]
+    for i, top_line in enumerate(unique_top_lines, start=1):
+        p = doc.new_page(width=595, height=842)
+        # Повторяющийся колонтитул в верхних 3% страницы
+        p.insert_text((72, 24), f"Кафедра 42 — Методические указания {i}", fontsize=9, **font_kw)
+        # Уникальная первая строка тела в верхних ~6% страницы (y ≈ 50 / 842 = 5.9%)
+        p.insert_text((72, 52), top_line, fontsize=12, **font_kw)
+        p.insert_text((72, 90), f"Основной текст страницы номер {i} с подробным описанием.", fontsize=12, **font_kw)
+        # Изолированный номер страницы внизу
+        p.insert_text((290, 815), f"{i}", fontsize=10, **font_kw)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res_all = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    for top_line in unique_top_lines:
+        assert top_line in res_all.markdown
+    assert "Кафедра 42 — Методические указания" not in res_all.markdown
+    # Изолированные номера страниц не попали отдельными строками
+    lines = [ln.strip() for ln in res_all.markdown.splitlines()]
+    assert "1" not in lines
+    assert "2" not in lines
+    assert "3" not in lines
+
+    # При выборе 1 страницы удаляется только изолированный номер страницы,
+    # а произвольный текст в верхних 6% сохраняется.
+    res_one = extract_pdf_to_markdown(pdf_path, pages="1", strip_headers_footers=True)
+    assert unique_top_lines[0] in res_one.markdown
+    one_lines = [ln.strip() for ln in res_one.markdown.splitlines()]
+    assert "1" not in one_lines
+
+
+def test_regression_bug2_merges_multiline_paragraph_blocks_hyphens_and_cross_page(
+    tmp_path: Path,
+) -> None:
+    """Баг 2: строки абзаца склеиваются без пустых строк, 3D-моделирования сохраняет дефис, абзац склеивается через границу страницы."""
+    pdf_path = tmp_path / "bug2_paragraphs.pdf"
+    fontfile = _find_cyrillic_font()
+    font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
+
+    doc = fitz.open()
+    p1 = doc.new_page(width=595, height=842)
+    # Абзац 1 с красной строкой и переносами (в PyMuPDF может дробиться на отдельные блоки/строки)
+    p1.insert_text((107, 100), "В данной лабораторной работе рассматриваются основы 3D-", fontsize=12, **font_kw)
+    p1.insert_text((72, 117), "моделирования и построения алго-", fontsize=12, **font_kw)
+    p1.insert_text((72, 134), "ритма визуализации объектов.", fontsize=12, **font_kw)
+
+    # Абзац 2 начинается с красной строки и обрывается на конце страницы без точки
+    p1.insert_text((107, 154), "Студент должен подготовить отчет, который содержит подробное", fontsize=12, **font_kw)
+
+    p2 = doc.new_page(width=595, height=842)
+    # Продолжение абзаца 2 со строчной буквы на следующей странице
+    p2.insert_text((72, 60), "описание выполненных экспериментов и итоговые графики.", fontsize=12, **font_kw)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    assert "3D-моделирования" in res.markdown
+    assert "3D- моделирования" not in res.markdown
+    assert "алгоритма" in res.markdown
+    assert "алго-ритма" not in res.markdown
+
+    # Первый абзац должен быть единым (без пустой строки между его строками)
+    paragraphs = [p.strip() for p in res.markdown.split("\n\n") if p.strip()]
+    assert len(paragraphs) == 2
+    assert "основы 3D-моделирования и построения алгоритма визуализации объектов." in paragraphs[0]
+    # Абзац 2 склеен через границу страниц
+    assert "подробное описание выполненных экспериментов и итоговые графики." in paragraphs[1]
+
+
+def test_regression_bug3_wide_21col_table_colspan_and_shifted_pluses(tmp_path: Path) -> None:
+    """Баг 3: таблица 21 столбец (Вариант + 1..20) с colspan и '+' не плодит пустые столбцы и сохраняет позиции '+'."""
+    # 1. Прямая проверка пост-обработчика на смоделированной «расползшейся» 41-колоночной матрице с bbox
+    header_21 = ["Вариант"] + [str(i) for i in range(1, 21)]
+    # Строим 41 колонку: реальные на чётных индексах 0, 2, 4, ..., 40; фантомные узкие на нечётных 1, 3, ..., 39
+    real_x = [(40.0, 120.0)] + [(120.0 + (i - 1) * 20.0, 120.0 + i * 20.0) for i in range(1, 21)]
+    raw_rows: list[list[str | None]] = []
+    raw_bboxes: list[list[tuple[float, float, float, float] | None]] = []
+
+    # Строка 0: шапка (нечётные столбцы пустые)
+    r0: list[str | None] = []
+    b0: list[tuple[float, float, float, float] | None] = []
+    for idx, label in enumerate(header_21):
+        x0, x1 = real_x[idx]
+        r0.append(label)
+        b0.append((x0, 100.0, x1 - 2.0, 120.0))
+        if idx < len(header_21) - 1:
+            r0.append(None)
+            b0.append((x1 - 2.0, 100.0, x1, 120.0))
+    raw_rows.append(r0)
+    raw_bboxes.append(b0)
+
+    # Строка 1: colspan-подзаголовок
+    r1: list[str | None] = ["Раздел А: Базовые задания"] + [None] * (len(r0) - 1)
+    b1: list[tuple[float, float, float, float] | None] = [(40.0, 120.0, 520.0, 140.0)] + [None] * (len(r0) - 1)
+    raw_rows.append(r1)
+    raw_bboxes.append(b1)
+
+    # Строка 2: задание 1 с '+' в вариантах 1, 5, 12, 20; часть '+' сдвинута в соседний фантомный столбец
+    r2: list[str | None] = [None] * len(r0)
+    b2: list[tuple[float, float, float, float] | None] = [None] * len(r0)
+    r2[0] = "Задание 1"
+    b2[0] = (40.0, 140.0, 118.0, 160.0)
+    # Вариант 1 -> в своём столбце (индекс 2)
+    r2[2] = "+"
+    b2[2] = (120.0, 140.0, 138.0, 160.0)
+    # Вариант 5 -> сдвинут в фантомный столбец справа от 5 (индекс 11), но bbox-центр ближе к столбцу 5
+    r2[11] = "+"
+    b2[11] = (real_x[5][1] - 3.0, 140.0, real_x[5][1] - 1.0, 160.0)
+    # Вариант 12 -> сдвинут в фантомный столбец справа от 12 (индекс 25)
+    r2[25] = "+"
+    b2[25] = (real_x[12][1] - 3.0, 140.0, real_x[12][1] - 1.0, 160.0)
+    # Вариант 20 -> в своём столбце (индекс 40)
+    r2[40] = "+"
+    b2[40] = (real_x[20][0], 140.0, real_x[20][1], 160.0)
+    raw_rows.append(r2)
+    raw_bboxes.append(b2)
+
+    norm = _normalize_table_matrix(raw_rows, cell_bboxes=raw_bboxes)
+    assert len(norm) == 3
+    assert len(norm[0]) == 21
+    assert norm[0] == header_21
+    assert norm[1][0] == "Раздел А: Базовые задания"
+    assert len(norm[1]) == 21
+    assert norm[2][0] == "Задание 1"
+    plus_variants = [i for i in range(1, 21) if norm[2][i] == "+"]
+    assert plus_variants == [1, 5, 12, 20]
+
+    md = _format_markdown_table(raw_rows, cell_bboxes=raw_bboxes)
+    md_lines = md.splitlines()
+    assert len(md_lines) == 4  # header, sep, colspan row, data row
+    for ln in md_lines:
+        # 21 колонка => 22 разделителя '|'
+        assert ln.count("|") == 22
+
+    # 2. Проверка на реальном PDF с 21-колоночной сеткой и colspan-строкой
+    pdf_path = tmp_path / "bug3_table_21.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    x_cols = [35.0, 115.0] + [115.0 + i * 22.0 for i in range(1, 21)]
+    y_rows = [100.0, 124.0, 148.0, 172.0]
+    shape = page.new_shape()
+    for y in y_rows:
+        shape.draw_line((x_cols[0], y), (x_cols[-1], y))
+    # Вертикальные линии для шапки (row 0) и строки данных (row 2), а row 1 — colspan без внутренних вертикалей
+    for x in x_cols:
+        shape.draw_line((x, y_rows[0]), (x, y_rows[1]))
+        shape.draw_line((x, y_rows[2]), (x, y_rows[3]))
+    # Внешние границы для colspan-строки (row 1)
+    shape.draw_line((x_cols[0], y_rows[1]), (x_cols[0], y_rows[2]))
+    shape.draw_line((x_cols[-1], y_rows[1]), (x_cols[-1], y_rows[2]))
+    shape.finish(color=(0, 0, 0), width=0.8)
+    shape.commit()
+
+    page.insert_text((x_cols[0] + 4, y_rows[0] + 16), "Var", fontsize=9)
+    for i in range(1, 21):
+        page.insert_text((x_cols[i] + 5, y_rows[0] + 16), str(i), fontsize=8)
+    page.insert_text((x_cols[0] + 4, y_rows[1] + 16), "Group 1", fontsize=9)
+    page.insert_text((x_cols[0] + 4, y_rows[2] + 16), "Task A", fontsize=9)
+    for v in (2, 7, 15, 20):
+        page.insert_text((x_cols[v] + 7, y_rows[2] + 16), "+", fontsize=9)
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res_pdf = extract_pdf_to_markdown(pdf_path, extract_tables=True, extract_images=False)
+    assert res_pdf.tables_count == 1
+    table_lines = [ln for ln in res_pdf.markdown.splitlines() if ln.startswith("|")]
+    assert len(table_lines) == 4
+    assert all(ln.count("|") == 22 for ln in table_lines)
+    data_cells = [c.strip() for c in table_lines[3].strip("|").split("|")]
+    assert len(data_cells) == 21
+    assert [i for i in range(1, 21) if data_cells[i] == "+"] == [2, 7, 15, 20]
+
+
+def test_regression_bug4_normalizes_symbol_pua_bullets() -> None:
+    """Баг 4: маркеры Private Use Area (\\uf0b7, \\uf0a7 и др.) и типографские маркеры приводятся к '- '."""
+    lines = [
+        "\uf0b7 Первый пункт списка",
+        "\uf0a7 Второй пункт списка",
+        "\uf0d8 Третий пункт списка",
+        "\uf0fc Четвертый пункт списка",
+        "• Пятый пункт списка",
+        "▪ Шестой пункт списка",
+        "– Седьмой пункт списка",
+    ]
+    joined = join_wrapped_lines(lines)
+    assert "\uf0b7" not in joined
+    assert "\uf0a7" not in joined
+    assert "\uf0d8" not in joined
+    assert "\uf0fc" not in joined
+    assert joined.splitlines() == [
+        "- Первый пункт списка",
+        "- Второй пункт списка",
+        "- Третий пункт списка",
+        "- Четвертый пункт списка",
+        "- Пятый пункт списка",
+        "- Шестой пункт списка",
+        "- Седьмой пункт списка",
+    ]
+
+
+def test_regression_bug5_images_with_alpha_and_in_top_margin_preserved(tmp_path: Path) -> None:
+    """Баг 5: картинки (включая RGBA с smask и картинки в верхнем поле) не теряются."""
+    pdf_path = tmp_path / "bug5_images.pdf"
+    # RGBA-картинка (в PDF сохраняется с альфа-маской smask)
+    rgba_img = Image.new("RGBA", (120, 80), color=(30, 140, 220, 200))
+    rgba_buf = io.BytesIO()
+    rgba_img.save(rgba_buf, format="PNG")
+    rgba_bytes = rgba_buf.getvalue()
+
+    top_img_bytes = _make_png_bytes(90, 50, (200, 100, 50))
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Картинка в верхних 6% страницы (не должна отбрасываться фильтром колонтитулов)
+    page.insert_image(fitz.Rect(72, 10, 162, 55), stream=top_img_bytes)
+    page.insert_text(
+        (72, 100),
+        "Основной текст страницы методички с описанием рисунка Л1.7.",
+        fontsize=12,
+    )
+    # Крупный скриншот с альфа-каналом (smask)
+    page.insert_image(fitz.Rect(72, 140, 420, 360), stream=rgba_bytes)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(
+        pdf_path, strip_headers_footers=True, extract_images=True
+    )
+    assert len(res.images) == 2
+    assert "![Изображение 1 (стр. 1)](images/page_001_img_01.png)" in res.markdown
+    assert "![Изображение 2 (стр. 1)](images/page_001_img_02.png)" in res.markdown

@@ -132,6 +132,8 @@ class PdfExtractorDialog(QDialog):
         self._docx_result: PdfDocxResult | None = None
         self._md_worker: MarkdownExtractWorker | None = None
         self._docx_worker: PdfToDocxWorker | None = None
+        self._md_busy: bool = False
+        self._docx_busy: bool = False
 
         self._build_ui()
         self._update_controls_state()
@@ -264,6 +266,7 @@ class PdfExtractorDialog(QDialog):
         self.markdown_preview.setPlaceholderText(
             "Здесь появится очищенный текст методички в формате Markdown..."
         )
+        self.markdown_preview.textChanged.connect(self._update_controls_state)
         md_box_layout.addWidget(md_title)
         md_box_layout.addWidget(self.markdown_preview, 1)
         splitter.addWidget(md_box)
@@ -433,8 +436,12 @@ class PdfExtractorDialog(QDialog):
             return False
 
     def _is_busy(self) -> bool:
-        md_busy = self._md_worker is not None and self._md_worker.isRunning()
-        docx_busy = self._docx_worker is not None and self._docx_worker.isRunning()
+        md_busy = self._md_busy or (
+            self._md_worker is not None and self._md_worker.isRunning()
+        )
+        docx_busy = self._docx_busy or (
+            self._docx_worker is not None and self._docx_worker.isRunning()
+        )
         return md_busy or docx_busy
 
     def _update_controls_state(self) -> None:
@@ -442,19 +449,24 @@ class PdfExtractorDialog(QDialog):
         pages_ok = has_pdf and self._is_pages_valid()
         busy = self._is_busy()
         has_md = bool(self.markdown_preview.toPlainText().strip())
+        has_exportable = has_md or (
+            self._md_result is not None and bool(self._md_result.images)
+        )
 
         self.choose_pdf_btn.setEnabled(not busy)
         self.pages_edit.setEnabled(has_pdf and not busy)
         self.extract_md_btn.setEnabled(pages_ok and not busy)
         self.save_docx_btn.setEnabled(pages_ok and not busy)
         self.copy_md_btn.setEnabled(has_md and not busy)
-        self.save_md_btn.setEnabled(has_md and not busy)
+        self.save_md_btn.setEnabled(has_exportable and not busy)
         self.send_to_prompt_btn.setEnabled(has_md and not busy)
         self.open_docx_btn.setEnabled(
             self._docx_result is not None
             and self._docx_result.docx_path.is_file()
             and not busy
         )
+        for btn in (self.copy_md_btn, self.save_md_btn, self.send_to_prompt_btn):
+            btn.update()
 
     # ------------------------------------------------------------------
     # Вкладка 1: Методичка -> Markdown + картинки
@@ -469,6 +481,7 @@ class PdfExtractorDialog(QDialog):
         self.md_status_label.setText("Извлечение текста, таблиц и картинок...")
         self.scan_warning_frame.setVisible(False)
 
+        self._md_busy = True
         self._md_worker = MarkdownExtractWorker(
             pdf_path=self._pdf_path,
             pages_spec=self.pages_edit.text().strip(),
@@ -490,6 +503,7 @@ class PdfExtractorDialog(QDialog):
         self.md_status_label.setText(message)
 
     def _on_md_finished(self, result: PdfMarkdownResult) -> None:
+        self._md_busy = False
         self._md_result = result
         self.md_progress_bar.setVisible(False)
         self.markdown_preview.setPlainText(result.markdown)
@@ -523,15 +537,23 @@ class PdfExtractorDialog(QDialog):
             f"Готово: обработано стр. {len(result.processed_pages)}, "
             f"таблиц: {result.tables_count}, картинок: {len(result.images)}."
         )
+        # Поток может завершаться миллисекундой позже сигнала finished_ok — явно активируем кнопки
+        has_md = bool(self.markdown_preview.toPlainText().strip())
+        has_exportable = has_md or bool(result.images)
+        self.copy_md_btn.setEnabled(has_md)
+        self.save_md_btn.setEnabled(has_exportable)
+        self.send_to_prompt_btn.setEnabled(has_md)
         self._update_controls_state()
 
     def _on_md_failed(self, error_text: str) -> None:
+        self._md_busy = False
         self.md_progress_bar.setVisible(False)
         self.md_status_label.setText(f"Ошибка: {error_text}")
         QMessageBox.critical(self, "Ошибка извлечения PDF", error_text)
         self._update_controls_state()
 
     def _on_md_worker_cleanup(self) -> None:
+        self._md_busy = False
         self._md_worker = None
         self._update_controls_state()
 
@@ -648,6 +670,7 @@ class PdfExtractorDialog(QDialog):
         self.docx_status_label.setText("Конвертация PDF → DOCX...")
         self.docx_log_edit.clear()
 
+        self._docx_busy = True
         self._docx_worker = PdfToDocxWorker(
             pdf_path=self._pdf_path,
             output_path=Path(output_path),
@@ -668,6 +691,7 @@ class PdfExtractorDialog(QDialog):
         self.docx_status_label.setText(message)
 
     def _on_docx_finished(self, result: PdfDocxResult) -> None:
+        self._docx_busy = False
         self._docx_result = result
         self.docx_progress_bar.setVisible(False)
         self.docx_status_label.setText(
@@ -687,6 +711,7 @@ class PdfExtractorDialog(QDialog):
         self._update_controls_state()
 
     def _on_docx_failed(self, error_text: str) -> None:
+        self._docx_busy = False
         self.docx_progress_bar.setVisible(False)
         self.docx_status_label.setText(f"Ошибка конвертации: {error_text}")
         self.docx_log_edit.setPlainText(f"Ошибка: {error_text}")
@@ -694,6 +719,7 @@ class PdfExtractorDialog(QDialog):
         self._update_controls_state()
 
     def _on_docx_worker_cleanup(self) -> None:
+        self._docx_busy = False
         self._docx_worker = None
         self._update_controls_state()
 

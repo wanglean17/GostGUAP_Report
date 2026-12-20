@@ -191,27 +191,27 @@ QComboBox QAbstractItemView {
 }
 
 QPushButton {
-    background-color: #232A36;
-    color: #EDF2FA;
-    border: 1px solid #394458;
+    background-color: #2A3344;
+    color: #F4F7FC;
+    border: 1px solid #4A5873;
     border-radius: 6px;
     padding: 6px 12px;
-    font-weight: 500;
+    font-weight: 600;
 }
 
 QPushButton:hover {
-    background-color: #2D3646;
-    border-color: #4D5C78;
+    background-color: #344056;
+    border-color: #5D7094;
 }
 
 QPushButton:pressed {
-    background-color: #1D232E;
+    background-color: #1F2633;
 }
 
 QPushButton:disabled {
-    background-color: #1A1E26;
-    color: #646F82;
-    border-color: #282F3D;
+    background-color: #181C24;
+    color: #606B7D;
+    border-color: #262D3B;
 }
 
 QPushButton[variant="primary"] {
