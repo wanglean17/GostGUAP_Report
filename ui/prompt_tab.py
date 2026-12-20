@@ -1,42 +1,120 @@
-"""Вкладка «Конструктор промта для ИИ»."""
+"""Вкладка «Конструктор промта для ИИ» + опциональная генерация через API (BYOK)."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from pathlib import Path
+import threading
+from typing import Callable, Sequence
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from core.ai_client import (
+    DEFAULT_SOURCE_MAX_CHARS,
+    AICancelledError,
+    AIConfig,
+    AIConfigStore,
+    AIError,
+    AIGenerationResult,
+    format_source_files_for_prompt,
+    generate_report_markdown,
+)
 from core.models import WORK_TYPES, ReportOptions, TitleData
 from core.prompt_builder import PromptParams, build_prompt
+from ui.ai_settings_dialog import AISettingsDialog
 from ui.theme import set_badge_style
 
 
+_SOURCE_FILES_FILTER = (
+    "Исходный код (*.py *.cpp *.cc *.cxx *.c *.h *.hpp *.cs *.js *.ts *.java "
+    "*.go *.rs *.sql *.html *.css *.json *.xml *.yaml *.yml *.txt);;"
+    "Все файлы (*.*)"
+)
+
+
+class AIGenerationWorker(QThread):
+    """Фоновый поток генерации черновика отчёта через API нейросети."""
+
+    finished_ok = Signal(object)  # AIGenerationResult
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(
+        self,
+        config: AIConfig,
+        system_prompt: str,
+        user_message: str,
+        cancel_event: threading.Event,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._system_prompt = system_prompt
+        self._user_message = user_message
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        try:
+            result = generate_report_markdown(
+                self._config,
+                system_prompt=self._system_prompt,
+                user_message=self._user_message,
+                cancel_event=self._cancel_event,
+            )
+            self.finished_ok.emit(result)
+        except AICancelledError:
+            self.cancelled.emit()
+        except AIError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"Непредвиденная ошибка API: {exc}")
+
+
 class PromptTab(QWidget):
-    """Конструктор системного промта для ИИ с живым превью."""
+    """Конструктор системного промта для ИИ с живым превью и опциональным API."""
 
     sync_requested = Signal()
     pdf_extract_requested = Signal()
+    draft_generated = Signal(str, list)  # (markdown, attached_source_paths)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        ai_config_store: AIConfigStore | None = None,
+        code_sources_provider: Callable[[], list[str]] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._numbering_mode: str = "continuous"
         self._conclusion_title: str = "Выводы"
+        self._ai_store: AIConfigStore = ai_config_store or AIConfigStore()
+        self._ai_config: AIConfig = self._ai_store.load()
+        self._code_sources_provider = code_sources_provider
+        self._attached_sources: list[str] = []
+        self._gen_worker: AIGenerationWorker | None = None
+        self._cancel_event: threading.Event | None = None
         self._build_ui()
         self.refresh_preview()
+        self._refresh_ai_status()
+        self._refresh_sources_summary()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -120,7 +198,7 @@ class PromptTab(QWidget):
 
         splitter.addWidget(left_panel)
 
-        # Правая колонка: живое превью и копирование
+        # Правая колонка: живое превью, копирование и опциональная генерация через API
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(6, 0, 0, 0)
@@ -150,6 +228,69 @@ class PromptTab(QWidget):
         copy_row.addWidget(self.copy_btn)
         right_layout.addLayout(copy_row)
 
+        # Компактная панель генерации через API (опционально)
+        api_group = QGroupBox("Генерация черновика через API (опционально)")
+        api_layout = QVBoxLayout(api_group)
+        api_layout.setSpacing(8)
+
+        provider_row = QHBoxLayout()
+        provider_row.setSpacing(8)
+        self.ai_provider_badge = QLabel("API не настроен (офлайн-режим)")
+        set_badge_style(self.ai_provider_badge, "neutral")
+        self.ai_settings_btn = QPushButton("Настройки API...")
+        self.ai_settings_btn.clicked.connect(self.open_ai_settings_dialog)
+        provider_row.addWidget(self.ai_provider_badge, 1)
+        provider_row.addWidget(self.ai_settings_btn)
+        api_layout.addLayout(provider_row)
+
+        src_row = QHBoxLayout()
+        src_row.setSpacing(6)
+        self.attach_sources_btn = QPushButton("Прикрепить исходники к запросу...")
+        self.attach_sources_btn.clicked.connect(self._on_attach_sources_dialog)
+        self.pull_sources_btn = QPushButton("Из вкладки 3")
+        self.pull_sources_btn.setToolTip(
+            "Подтянуть файлы исходного кода, уже прикреплённые к слотам листингов на вкладке 3"
+        )
+        self.pull_sources_btn.clicked.connect(self.pull_code_sources_from_assets)
+        self.clear_sources_btn = QPushButton("Очистить")
+        self.clear_sources_btn.clicked.connect(self.clear_attached_sources)
+        self.sources_summary_label = QLabel("Исходники не прикреплены")
+        self.sources_summary_label.setObjectName("MutedLabel")
+        src_row.addWidget(self.attach_sources_btn)
+        src_row.addWidget(self.pull_sources_btn)
+        src_row.addWidget(self.clear_sources_btn)
+        src_row.addWidget(self.sources_summary_label, 1)
+        api_layout.addLayout(src_row)
+
+        self.attached_sources_list = QListWidget()
+        self.attached_sources_list.setMaximumHeight(68)
+        self.attached_sources_list.setVisible(False)
+        api_layout.addWidget(self.attached_sources_list)
+
+        gen_row = QHBoxLayout()
+        gen_row.setSpacing(8)
+        self.generate_ai_btn = QPushButton("Сгенерировать черновик через ИИ")
+        self.generate_ai_btn.setProperty("variant", "primary")
+        self.generate_ai_btn.clicked.connect(self.start_ai_generation)
+        self.cancel_ai_btn = QPushButton("Отмена")
+        self.cancel_ai_btn.setEnabled(False)
+        self.cancel_ai_btn.setVisible(False)
+        self.cancel_ai_btn.clicked.connect(self.cancel_ai_generation)
+        self.ai_progress = QProgressBar()
+        self.ai_progress.setRange(0, 0)
+        self.ai_progress.setMaximumHeight(16)
+        self.ai_progress.setVisible(False)
+        self.ai_status_label = QLabel("")
+        self.ai_status_label.setObjectName("MutedLabel")
+        self.ai_status_label.setWordWrap(True)
+        gen_row.addWidget(self.generate_ai_btn)
+        gen_row.addWidget(self.cancel_ai_btn)
+        gen_row.addWidget(self.ai_progress, 1)
+        gen_row.addWidget(self.ai_status_label, 1)
+        api_layout.addLayout(gen_row)
+
+        right_layout.addWidget(api_group)
+
         splitter.addWidget(right_panel)
         splitter.setSizes([420, 580])
 
@@ -162,6 +303,10 @@ class PromptTab(QWidget):
         self.include_refs_check.toggled.connect(self.refresh_preview)
         self.include_diagrams_check.toggled.connect(self.refresh_preview)
         self.requirements_edit.textChanged.connect(self.refresh_preview)
+
+    # ------------------------------------------------------------------
+    # Параметры и превью промта
+    # ------------------------------------------------------------------
 
     def get_params(self) -> PromptParams:
         return PromptParams(
@@ -233,3 +378,239 @@ class PromptTab(QWidget):
     def _reset_copy_badge(self) -> None:
         set_badge_style(self.copy_status, "neutral", "Готов к копированию")
         self.copy_btn.setText("Скопировать промт в буфер обмена")
+
+    # ------------------------------------------------------------------
+    # Опциональная генерация черновика через API (BYOK)
+    # ------------------------------------------------------------------
+
+    def set_code_sources_provider(
+        self, provider: Callable[[], list[str]] | None
+    ) -> None:
+        self._code_sources_provider = provider
+
+    def get_attached_sources(self) -> list[str]:
+        return list(self._attached_sources)
+
+    def add_attached_sources(self, paths: Sequence[str | Path]) -> int:
+        existing_norm = {str(Path(p)).lower() for p in self._attached_sources}
+        added = 0
+        for item in paths:
+            p = Path(item)
+            key = str(p).lower()
+            if p.is_file() and key not in existing_norm:
+                self._attached_sources.append(str(p))
+                existing_norm.add(key)
+                added += 1
+        self._refresh_sources_summary()
+        return added
+
+    def clear_attached_sources(self) -> None:
+        self._attached_sources.clear()
+        self._refresh_sources_summary()
+
+    def _on_attach_sources_dialog(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Выберите файлы исходного кода для контекста ИИ",
+            "",
+            _SOURCE_FILES_FILTER,
+        )
+        if files:
+            self.add_attached_sources(files)
+
+    def pull_code_sources_from_assets(self) -> int:
+        if self._code_sources_provider is None:
+            return 0
+        paths = self._code_sources_provider()
+        if not paths:
+            self.ai_status_label.setText("На вкладке 3 нет прикреплённых файлов кода.")
+            return 0
+        added = self.add_attached_sources(paths)
+        if added:
+            self.ai_status_label.setText(f"Подтянуто файлов из вкладки 3: {added}.")
+        else:
+            self.ai_status_label.setText("Все файлы кода из вкладки 3 уже прикреплены.")
+        return added
+
+    def _refresh_sources_summary(self) -> None:
+        self.attached_sources_list.clear()
+        if not self._attached_sources:
+            self.attached_sources_list.setVisible(False)
+            self.clear_sources_btn.setEnabled(False)
+            self.sources_summary_label.setText("Исходники не прикреплены")
+            self.sources_summary_label.setStyleSheet("")
+            return
+
+        self.attached_sources_list.setVisible(True)
+        self.clear_sources_btn.setEnabled(True)
+        total_bytes = 0
+        for raw in self._attached_sources:
+            p = Path(raw)
+            size = p.stat().st_size if p.is_file() else 0
+            total_bytes += size
+            self.attached_sources_list.addItem(
+                f"{p.name} ({max(1, round(size / 1024))} КБ) — {p}"
+            )
+
+        res = format_source_files_for_prompt(
+            self._attached_sources,
+            max_chars=DEFAULT_SOURCE_MAX_CHARS,
+            truncate=False,
+        )
+        kb = total_bytes / 1024.0
+        if res.exceeded_limit:
+            self.sources_summary_label.setText(
+                f"Файлов: {len(self._attached_sources)} · {kb:.1f} КБ "
+                f"({res.total_chars} симв. > {DEFAULT_SOURCE_MAX_CHARS})"
+            )
+            self.sources_summary_label.setStyleSheet("color: #FAD177; font-weight: 600;")
+        else:
+            self.sources_summary_label.setText(
+                f"Файлов: {len(self._attached_sources)} · {kb:.1f} КБ ({res.total_chars} симв.)"
+            )
+            self.sources_summary_label.setStyleSheet("")
+
+    def _refresh_ai_status(self) -> None:
+        self._ai_config = self._ai_store.load()
+        if self._ai_config.is_ready():
+            set_badge_style(self.ai_provider_badge, "ok", self._ai_config.summary_label())
+        else:
+            set_badge_style(
+                self.ai_provider_badge, "neutral", "API не настроен (офлайн-режим)"
+            )
+
+    def open_ai_settings_dialog(self) -> bool:
+        dlg = AISettingsDialog(store=self._ai_store, parent=self)
+        accepted = dlg.exec() == AISettingsDialog.DialogCode.Accepted
+        self._refresh_ai_status()
+        return accepted
+
+    def build_api_messages(
+        self, *, truncate_sources: bool = True
+    ) -> tuple[str, str]:
+        """Сформировать (system_prompt, user_message) для отправки в API."""
+        system_prompt = self.current_prompt()
+        if not self._attached_sources:
+            user_message = (
+                "Сгенерируй готовый отчёт в формате Markdown строго по требованиям выше."
+            )
+            return system_prompt, user_message
+
+        formatted = format_source_files_for_prompt(
+            self._attached_sources,
+            max_chars=DEFAULT_SOURCE_MAX_CHARS,
+            truncate=truncate_sources,
+        )
+        user_message = (
+            "Сгенерируй готовый отчёт в формате Markdown строго по требованиям выше.\n"
+            "Ниже приложены исходные файлы проекта с нумерацией строк — при необходимости "
+            "ссылайся на нужные фрагменты через `[ВСТАВИТЬ ТЕКСТ ФАЙЛА имя:от-до]`.\n\n"
+            f"{formatted.text}"
+        )
+        return system_prompt, user_message
+
+    def start_ai_generation(self) -> None:
+        if self._gen_worker is not None and self._gen_worker.isRunning():
+            return
+
+        self._refresh_ai_status()
+        if not self._ai_config.is_ready():
+            if not self.open_ai_settings_dialog():
+                return
+            if not self._ai_config.is_ready():
+                return
+
+        truncate_sources = True
+        if self._attached_sources:
+            preview_src = format_source_files_for_prompt(
+                self._attached_sources,
+                max_chars=DEFAULT_SOURCE_MAX_CHARS,
+                truncate=False,
+            )
+            if preview_src.exceeded_limit:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Большой объём исходников")
+                box.setText(
+                    f"Суммарный объём прикреплённых исходников ({preview_src.total_chars} симв.) "
+                    f"превышает рекомендуемый лимит {DEFAULT_SOURCE_MAX_CHARS} симв."
+                )
+                box.setInformativeText("Как отправить исходники в API?")
+                btn_cut = box.addButton(
+                    f"Обрезать до {DEFAULT_SOURCE_MAX_CHARS} симв.",
+                    QMessageBox.ButtonRole.AcceptRole,
+                )
+                btn_full = box.addButton(
+                    "Отправить целиком", QMessageBox.ButtonRole.ActionRole
+                )
+                btn_cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_cut)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked == btn_cancel or clicked is None:
+                    return
+                truncate_sources = clicked == btn_cut
+
+        system_prompt, user_message = self.build_api_messages(
+            truncate_sources=truncate_sources
+        )
+
+        self._cancel_event = threading.Event()
+        self._set_generating_state(True)
+        self.ai_status_label.setText(
+            f"Запрос к {self._ai_config.model}..."
+        )
+
+        worker = AIGenerationWorker(
+            self._ai_config,
+            system_prompt=system_prompt,
+            user_message=user_message,
+            cancel_event=self._cancel_event,
+            parent=self,
+        )
+        worker.finished_ok.connect(self._on_generation_ok)
+        worker.failed.connect(self._on_generation_failed)
+        worker.cancelled.connect(self._on_generation_cancelled)
+        worker.finished.connect(worker.deleteLater)
+        self._gen_worker = worker
+        worker.start()
+
+    def cancel_ai_generation(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.cancel_ai_btn.setEnabled(False)
+        self.ai_status_label.setText("Отмена запроса...")
+
+    def _set_generating_state(self, running: bool) -> None:
+        self.generate_ai_btn.setEnabled(not running)
+        self.ai_settings_btn.setEnabled(not running)
+        self.attach_sources_btn.setEnabled(not running)
+        self.pull_sources_btn.setEnabled(not running)
+        self.clear_sources_btn.setEnabled((not running) and bool(self._attached_sources))
+        self.cancel_ai_btn.setVisible(running)
+        self.cancel_ai_btn.setEnabled(running)
+        self.ai_progress.setVisible(running)
+
+    def _on_generation_ok(self, result: AIGenerationResult) -> None:
+        self._set_generating_state(False)
+        self._gen_worker = None
+        tokens_info = ""
+        if result.total_tokens is not None:
+            tokens_info = f" · токенов: {result.total_tokens}"
+        self.ai_status_label.setText(f"Черновик получен ({result.model}{tokens_info}).")
+        self.draft_generated.emit(result.markdown, list(self._attached_sources))
+
+    def _on_generation_failed(self, error_text: str) -> None:
+        self._set_generating_state(False)
+        self._gen_worker = None
+        self.ai_status_label.setText(f"Ошибка: {error_text}")
+        QMessageBox.warning(
+            self,
+            "Ошибка генерации через API",
+            error_text,
+        )
+
+    def _on_generation_cancelled(self) -> None:
+        self._set_generating_state(False)
+        self._gen_worker = None
+        self.ai_status_label.setText("Генерация отменена.")

@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.ai_client import AIConfigStore
 from core.docx_builder import ReportBuildError, build_report
 from core.mermaid_renderer import DEFAULT_MERMAID_CACHE_DIR
 from core.models import (
@@ -232,6 +233,7 @@ class MainWindow(QMainWindow):
         imported_tables_dir: Path | str = IMPORTED_TABLES_DIR,
         pasted_images_dir: Path | str | None = None,
         office_status: OfficeBackendStatus | None = None,
+        ai_config_store: AIConfigStore | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -247,6 +249,7 @@ class MainWindow(QMainWindow):
         self._pasted_images_dir = (
             Path(pasted_images_dir) if pasted_images_dir is not None else None
         )
+        self._ai_config_store: AIConfigStore | None = ai_config_store
         self._office_status: OfficeBackendStatus = (
             office_status if office_status is not None else detect_office_backend()
         )
@@ -661,9 +664,14 @@ class MainWindow(QMainWindow):
         return scroll
 
     def _build_prompt_tab(self) -> QWidget:
-        self.prompt_tab = PromptTab(parent=self)
+        self.prompt_tab = PromptTab(
+            parent=self,
+            ai_config_store=self._ai_config_store,
+            code_sources_provider=self._get_attached_code_files,
+        )
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
+        self.prompt_tab.draft_generated.connect(self._on_ai_draft_generated)
         return self.prompt_tab
 
     # ------------------------------------------------------------------
@@ -776,6 +784,118 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.prompt_tab)
         action = "добавлен в конец требований" if append else "подставлен во вкладку 5"
         self.statusBar().showMessage(f"Текст методички из PDF {action}", 4000)
+
+    def _get_attached_code_files(self) -> list[str]:
+        """Собрать уникальные пути исходников, уже прикреплённых к слотам кода на вкладке 3."""
+        if not hasattr(self, "assets_panel"):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for card in self.assets_panel.slot_cards().values():
+            if card.block.block_type != BlockType.EXTERNAL_LISTING:
+                continue
+            for raw_path in card.files():
+                p = Path(raw_path)
+                key = str(p).lower()
+                if p.is_file() and key not in seen:
+                    seen.add(key)
+                    result.append(str(p))
+        return result
+
+    def _auto_bind_code_sources(self, source_paths: Sequence[str]) -> int:
+        """Автоматически привязать прикреплённые к API-запросу исходники к пустым слотам кода."""
+        if not source_paths or self._parse_result is None:
+            return 0
+        by_name: dict[str, str] = {}
+        for raw in source_paths:
+            p = Path(raw)
+            if p.is_file():
+                by_name.setdefault(p.name.lower(), str(p))
+        if not by_name:
+            return 0
+
+        # Сопоставляем slot_id -> file_hint из распарсенных блоков EXTERNAL_LISTING
+        slot_hints: dict[str, str] = {}
+        for block in self._parse_result.document.blocks:
+            if block.block_type == BlockType.EXTERNAL_LISTING and block.slot_id:
+                hint = str(block.meta.get("file_hint") or "").strip()
+                if hint:
+                    slot_hints[block.slot_id] = Path(hint).name.lower()
+
+        bound = 0
+        cards = self.assets_panel.slot_cards()
+        for slot_id, card in cards.items():
+            if card.block.block_type != BlockType.EXTERNAL_LISTING or card.files():
+                continue
+            matched: str | None = None
+            hint_name = slot_hints.get(slot_id, "")
+            if hint_name and hint_name in by_name:
+                matched = by_name[hint_name]
+            else:
+                file_hint = str(card.block.meta.get("file_hint") or "")
+                haystack = f"{file_hint} {card.block.caption}".lower()
+                for fname, full_path in by_name.items():
+                    if fname in haystack:
+                        matched = full_path
+                        break
+            if matched:
+                card.set_files([matched])
+                bound += 1
+
+        if bound:
+            self._refresh_validation()
+        return bound
+
+    def _on_ai_draft_generated(
+        self, markdown_text: str, attached_source_paths: list[str]
+    ) -> None:
+        """Принять сгенерированный через API Markdown и подставить его во вкладку 2."""
+        clean = markdown_text.strip()
+        if not clean:
+            return
+
+        existing = self.markdown_edit.toPlainText().strip()
+        if existing:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Черновик отчёта получен")
+            box.setText(
+                "Во вкладке «2. Текст отчёта» уже есть текст. Что сделать с полученным черновиком?"
+            )
+            btn_replace = box.addButton(
+                "Заменить текст во вкладке 2", QMessageBox.ButtonRole.AcceptRole
+            )
+            btn_copy = box.addButton(
+                "Скопировать в буфер", QMessageBox.ButtonRole.ActionRole
+            )
+            box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_replace)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_copy:
+                clipboard = QApplication.clipboard()
+                if clipboard is not None:
+                    clipboard.setText(clean)
+                self.statusBar().showMessage(
+                    "Сгенерированный черновик скопирован в буфер обмена", 4000
+                )
+                return
+            if clicked is not btn_replace:
+                return
+
+        self.markdown_edit.setPlainText(clean)
+        self.tabs.setCurrentIndex(1)
+        self.parse_current_markdown()
+        bound = self._auto_bind_code_sources(attached_source_paths)
+        if bound:
+            self.statusBar().showMessage(
+                f"Черновик вставлен и разобран; автопривязано файлов кода: {bound}",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(
+                "Черновик отчёта вставлен во вкладку 2 и разобран", 5000
+            )
 
     # ------------------------------------------------------------------
     # Парсинг Markdown и дерево структуры
@@ -1673,6 +1793,10 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if hasattr(self, "prompt_tab") and self.prompt_tab._gen_worker is not None:
+            if self.prompt_tab._gen_worker.isRunning():
+                self.prompt_tab.cancel_ai_generation()
+                self.prompt_tab._gen_worker.wait(1500)
         if self._build_worker is not None and self._build_worker.isRunning():
             self._build_worker.wait(3000)
         if self._pdf_extractor_dialog is not None:

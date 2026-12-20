@@ -17,6 +17,7 @@ build/
 data/*.json
 data/imported_tables/
 data/pasted_images/
+data/mermaid_cache/
 
 # Temporary and generated documents
 *.tmp
