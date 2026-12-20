@@ -29,6 +29,7 @@ class PromptTab(QWidget):
     """Конструктор системного промта для ИИ с живым превью."""
 
     sync_requested = Signal()
+    pdf_extract_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,18 +90,24 @@ class PromptTab(QWidget):
 
         req_group = QGroupBox("Требования методички / задание")
         req_layout = QVBoxLayout(req_group)
+        req_header = QHBoxLayout()
+        req_header.setSpacing(8)
         req_hint = QLabel(
             "Вставьте текст задания, контрольные вопросы или требования преподавателя:"
         )
         req_hint.setObjectName("MutedLabel")
         req_hint.setWordWrap(True)
+        self.load_pdf_methodology_btn = QPushButton("Загрузить из PDF-методички...")
+        self.load_pdf_methodology_btn.clicked.connect(self.pdf_extract_requested.emit)
+        req_header.addWidget(req_hint, 1)
+        req_header.addWidget(self.load_pdf_methodology_btn)
         self.requirements_edit = QPlainTextEdit()
         self.requirements_edit.setPlaceholderText(
             "1. Реализовать алгоритм...\n"
             "2. Провести замеры времени при N = 100, 500, 1000...\n"
             "3. Построить сравнительную таблицу и сделать выводы."
         )
-        req_layout.addWidget(req_hint)
+        req_layout.addLayout(req_header)
         req_layout.addWidget(self.requirements_edit, 1)
         left_layout.addWidget(req_group, 1)
 
@@ -183,6 +190,19 @@ class PromptTab(QWidget):
         if options is not None:
             self._numbering_mode = options.numbering_mode
             self._conclusion_title = options.conclusion_title
+        self.refresh_preview()
+
+    def set_or_append_requirements(self, text: str, *, append: bool = False) -> None:
+        """Подставить или дописать текст методички в поле требований и обновить промт."""
+        clean = text.strip()
+        if not clean:
+            return
+        if append:
+            existing = self.requirements_edit.toPlainText().rstrip()
+            combined = f"{existing}\n\n{clean}" if existing else clean
+            self.requirements_edit.setPlainText(combined)
+        else:
+            self.requirements_edit.setPlainText(clean)
         self.refresh_preview()
 
     def refresh_preview(self) -> None:

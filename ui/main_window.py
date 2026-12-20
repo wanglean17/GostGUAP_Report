@@ -80,6 +80,7 @@ from core.project_io import (
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
+from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
@@ -260,6 +261,7 @@ class MainWindow(QMainWindow):
         self._last_build_used_external_engine: bool = False
         self._tray_icon: QSystemTrayIcon | None = None
         self._title_window: TitleStandaloneWindow | None = None
+        self._pdf_extractor_dialog: PdfExtractorDialog | None = None
 
         self._build_ui()
         self._sync_export_table_align_from_options()
@@ -323,10 +325,17 @@ class MainWindow(QMainWindow):
         self.standalone_title_btn = QPushButton("Отдельный титульный лист")
         self.standalone_title_btn.clicked.connect(self.open_standalone_title_window)
 
+        self.pdf_extractor_btn = QPushButton("PDF-методичка")
+        self.pdf_extractor_btn.setToolTip(
+            "Извлечь чистый Markdown и картинки из PDF-методички или конвертировать PDF в DOCX"
+        )
+        self.pdf_extractor_btn.clicked.connect(self.open_pdf_extractor_dialog)
+
         layout.addWidget(self.new_project_btn)
         layout.addWidget(self.open_project_btn)
         layout.addWidget(self.save_project_btn)
         layout.addWidget(self.standalone_title_btn)
+        layout.addWidget(self.pdf_extractor_btn)
         layout.addStretch(1)
 
         self.validation_badge = QLabel("Текст не разобран")
@@ -639,6 +648,7 @@ class MainWindow(QMainWindow):
     def _build_prompt_tab(self) -> QWidget:
         self.prompt_tab = PromptTab(parent=self)
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
+        self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
         return self.prompt_tab
 
     # ------------------------------------------------------------------
@@ -709,6 +719,48 @@ class MainWindow(QMainWindow):
             options=options,
         )
         self.statusBar().showMessage("Параметры промта обновлены из титульного листа", 3000)
+
+    def open_pdf_extractor_dialog(self) -> PdfExtractorDialog:
+        """Открыть (или активировать) диалог «PDF-методичка»."""
+        if self._pdf_extractor_dialog is None:
+            dlg = PdfExtractorDialog(parent=self)
+            dlg.send_to_prompt_requested.connect(self._on_pdf_markdown_to_prompt)
+            self._pdf_extractor_dialog = dlg
+        self._pdf_extractor_dialog.show()
+        self._pdf_extractor_dialog.raise_()
+        self._pdf_extractor_dialog.activateWindow()
+        return self._pdf_extractor_dialog
+
+    def _on_pdf_markdown_to_prompt(self, markdown_text: str) -> None:
+        """Принять текст методички из PDF-экстрактора и подставить его во вкладку 5."""
+        clean = markdown_text.strip()
+        if not clean:
+            return
+        existing = self.prompt_tab.requirements_edit.toPlainText().strip()
+        append = False
+        if existing:
+            box = QMessageBox(self)
+            box.setWindowTitle("Требования методички уже заполнены")
+            box.setText(
+                "В поле «Требования методички» уже есть текст. "
+                "Заменить его или добавить извлечённый текст в конец?"
+            )
+            replace_btn = box.addButton("Заменить", QMessageBox.ButtonRole.AcceptRole)
+            append_btn = box.addButton("Добавить в конец", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is replace_btn:
+                append = False
+            elif clicked is append_btn:
+                append = True
+            else:
+                return
+
+        self.prompt_tab.set_or_append_requirements(clean, append=append)
+        self.tabs.setCurrentWidget(self.prompt_tab)
+        action = "добавлен в конец требований" if append else "подставлен во вкладку 5"
+        self.statusBar().showMessage(f"Текст методички из PDF {action}", 4000)
 
     # ------------------------------------------------------------------
     # Парсинг Markdown и дерево структуры
@@ -1511,6 +1563,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._build_worker is not None and self._build_worker.isRunning():
             self._build_worker.wait(3000)
+        if self._pdf_extractor_dialog is not None:
+            self._pdf_extractor_dialog.close()
         self._cleanup_tray_icon()
         self._clear_pdf_preview()
         self._replace_project_temp_dir(None)
