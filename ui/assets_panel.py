@@ -47,6 +47,7 @@ from core.tables_import import (
     load_table_from_xlsx,
 )
 from ui.chart_dialog import ChartBuilderDialog
+from ui.flowchart_dialog import FlowchartDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style
 
@@ -185,6 +186,7 @@ class FigureSlotCard(BaseSlotCard):
     """Карточка слота рисунка с поддержкой нескольких частей, миниатюр, редактора и порядка."""
 
     status_message = Signal(str)
+    flowchart_requested = Signal(str)  # slot_id
 
     def __init__(
         self,
@@ -212,6 +214,12 @@ class FigureSlotCard(BaseSlotCard):
         self.edit_btn.setToolTip("Открыть встроенный редактор скриншота для выбранного изображения")
         self.edit_btn.clicked.connect(self._on_edit_selected)
 
+        self.flowchart_btn = QPushButton("Блок-схема ГОСТ...")
+        self.flowchart_btn.setToolTip(
+            "Создать блок-схему алгоритма по ГОСТ 19.701-90 и прикрепить к этому рисунку"
+        )
+        self.flowchart_btn.clicked.connect(self._on_flowchart_clicked)
+
         self.up_btn = QPushButton("▲ Вверх")
         self.up_btn.clicked.connect(lambda: self._move_selected(-1))
         self.down_btn = QPushButton("▼ Вниз")
@@ -225,6 +233,7 @@ class FigureSlotCard(BaseSlotCard):
         btn_row.addWidget(self.add_btn)
         btn_row.addWidget(self.paste_btn)
         btn_row.addWidget(self.edit_btn)
+        btn_row.addWidget(self.flowchart_btn)
         btn_row.addWidget(self.up_btn)
         btn_row.addWidget(self.down_btn)
         btn_row.addWidget(self.remove_btn)
@@ -307,6 +316,10 @@ class FigureSlotCard(BaseSlotCard):
     def _on_paste_clicked(self) -> None:
         self.activated.emit(self.slot_id)
         self.paste_from_clipboard()
+
+    def _on_flowchart_clicked(self) -> None:
+        self.activated.emit(self.slot_id)
+        self.flowchart_requested.emit(self.slot_id)
 
     def _on_edit_selected(self) -> None:
         self.activated.emit(self.slot_id)
@@ -890,16 +903,19 @@ class AssetsPanel(QWidget):
     assets_changed = Signal()
     status_message = Signal(str)
     insert_figure_placeholder_requested = Signal(str, str)  # (caption, png_path)
+    insert_flowchart_block_requested = Signal(str, str)  # (gost_flow_code, caption)
 
     def __init__(
         self,
         imported_dir: Path = IMPORTED_TABLES_DIR,
         pasted_images_dir: Path | None = None,
+        arrow_style_getter: Callable[[], str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._imported_dir = imported_dir
         self._pasted_images_dir = pasted_images_dir
+        self._arrow_style_getter = arrow_style_getter
         self._cards: dict[str, BaseSlotCard] = {}
         self._active_slot_id: str | None = None
         self._file_hashes: dict[str, str] = {}
@@ -928,6 +944,12 @@ class AssetsPanel(QWidget):
         )
         self.chart_from_md_btn.clicked.connect(self.open_chart_from_markdown_tables)
 
+        self.create_flowchart_btn = QPushButton("Создать блок-схему ГОСТ...")
+        self.create_flowchart_btn.setToolTip(
+            "Открыть офлайн-редактор блок-схем ГОСТ 19.701-90 (gost-flow и импорт из Python)"
+        )
+        self.create_flowchart_btn.clicked.connect(lambda: self.open_flowchart_dialog())
+
         self.open_editor_on_paste_check = QCheckBox("Открывать редактор после Ctrl+V")
         self.open_editor_on_paste_check.setChecked(False)
         self.open_editor_on_paste_check.setToolTip(
@@ -940,6 +962,7 @@ class AssetsPanel(QWidget):
         header.addWidget(self.summary_label, 1)
         header.addWidget(self.refresh_from_disk_btn)
         header.addWidget(self.chart_from_md_btn)
+        header.addWidget(self.create_flowchart_btn)
         header.addWidget(self.open_editor_on_paste_check)
         header.addWidget(self.counter_badge)
         root.addLayout(header)
@@ -1014,14 +1037,16 @@ class AssetsPanel(QWidget):
             blocks_for_slot = grouped_blocks[slot_id]
             block = blocks_for_slot[0]
             if block.block_type == BlockType.FIGURE:
-                card: BaseSlotCard = FigureSlotCard(
+                fig_card = FigureSlotCard(
                     idx,
                     block,
                     pasted_images_dir=self._pasted_images_dir,
                     open_editor_on_paste_getter=self.open_editor_on_paste_check.isChecked,
                     parent=self.container,
                 )
-                card.status_message.connect(self.status_message.emit)
+                fig_card.status_message.connect(self.status_message.emit)
+                fig_card.flowchart_requested.connect(self.open_flowchart_dialog)
+                card: BaseSlotCard = fig_card
             elif block.block_type == BlockType.EXTERNAL_LISTING:
                 card = ListingSlotCard(
                     idx,
@@ -1269,3 +1294,51 @@ class AssetsPanel(QWidget):
 
         source_name = chosen.caption or f"Таблица {chosen.number}".strip()
         return self._run_chart_dialog(chosen.rows, source_name)
+
+    # ------------------------------------------------------------------
+    # Конструктор блок-схем ГОСТ 19.701-90
+    # ------------------------------------------------------------------
+
+    def open_flowchart_dialog(self, target_slot_id: str | None = None) -> Path | str | None:
+        arrow_style = self._arrow_style_getter() if self._arrow_style_getter else "gost"
+        initial_caption = ""
+        if target_slot_id and target_slot_id in self._cards:
+            card = self._cards[target_slot_id]
+            initial_caption = card.block.caption or ""
+        dialog = FlowchartDialog(
+            initial_caption=initial_caption,
+            arrow_style=arrow_style,
+            figure_slots=self._list_figure_slots(),
+            default_slot_id=target_slot_id,
+            pasted_images_dir=self._pasted_images_dir,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+
+        mode = dialog.action_mode()
+        if mode == "insert_block":
+            code = dialog.flowchart_code()
+            caption = dialog.flowchart_caption()
+            self.insert_flowchart_block_requested.emit(code, caption)
+            return code
+
+        if mode == "save_png":
+            saved_path = dialog.saved_png_path()
+            if saved_path is None:
+                return None
+            slot_id = dialog.selected_target_slot_id()
+            if slot_id and slot_id in self._cards:
+                card = self._cards[slot_id]
+                if isinstance(card, FigureSlotCard):
+                    card.append_managed_file(saved_path)
+                    self.focus_slot(slot_id)
+                    self.status_message.emit(
+                        f"Блок-схема ГОСТ сохранена (300 DPI) и прикреплена к «{card.title_label.text()}»"
+                    )
+                    return saved_path
+            caption = dialog.flowchart_caption()
+            self.insert_figure_placeholder_requested.emit(caption, str(saved_path))
+            return saved_path
+
+        return None

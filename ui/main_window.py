@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.docx_builder import ReportBuildError, build_report
+from core.mermaid_renderer import DEFAULT_MERMAID_CACHE_DIR
 from core.models import (
     TABLE_CONTINUATION_ALIGNS,
     BlockType,
@@ -136,6 +137,7 @@ class BuildReportWorker(QThread):
         office_status: OfficeBackendStatus | None = None,
         use_word_postprocess: bool = False,
         show_pdf_preview: bool = False,
+        extra_mermaid_cache_dirs: Sequence[Path] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -146,6 +148,7 @@ class BuildReportWorker(QThread):
         self._office_status = office_status or OfficeBackendStatus()
         self._use_word_postprocess = use_word_postprocess
         self._show_pdf_preview = show_pdf_preview
+        self._extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
 
     def run(self) -> None:
         preview_dir: Path | None = None
@@ -156,6 +159,7 @@ class BuildReportWorker(QThread):
                 self._output_path,
                 assets=self._assets,
                 base_dir=self._base_dir,
+                extra_mermaid_cache_dirs=self._extra_mermaid_cache_dirs,
             )
 
             need_word = self._use_word_postprocess and self._office_status.word_available
@@ -249,6 +253,7 @@ class MainWindow(QMainWindow):
 
         self._project_path: Path | None = None
         self._project_temp_dir: Path | None = None
+        self._project_mermaid_cache_dir: Path | None = None
         self._last_io_warnings: list[str] = []
         self._parse_result: ParseResult | None = None
         self._last_issues: list[ValidationIssue] = []
@@ -374,6 +379,8 @@ class MainWindow(QMainWindow):
         self.bullet_style_combo = self.options_widget.bullet_style_combo
         self.em_dash_mode_combo = self.options_widget.em_dash_mode_combo
         self.conclusion_title_combo = self.options_widget.conclusion_title_combo
+        self.flowchart_arrow_style_combo = self.options_widget.flowchart_arrow_style_combo
+        self.render_mermaid_online_check = self.options_widget.render_mermaid_online_check
         self.section_page_breaks_check = self.options_widget.section_page_breaks_check
         self.table_continuation_check = self.options_widget.table_continuation_check
         self.table_continuation_align_combo = self.options_widget.table_continuation_align_combo
@@ -471,12 +478,16 @@ class MainWindow(QMainWindow):
         self.assets_panel = AssetsPanel(
             imported_dir=self._imported_tables_dir,
             pasted_images_dir=self._pasted_images_dir,
+            arrow_style_getter=lambda: self.get_report_options().flowchart_arrow_style,
             parent=self,
         )
         self.assets_panel.assets_changed.connect(self._refresh_validation)
         self.assets_panel.status_message.connect(self._show_status_message)
         self.assets_panel.insert_figure_placeholder_requested.connect(
             self._on_insert_chart_figure_slot
+        )
+        self.assets_panel.insert_flowchart_block_requested.connect(
+            self._on_insert_flowchart_block
         )
         return self.assets_panel
 
@@ -908,6 +919,11 @@ class MainWindow(QMainWindow):
         if bt == BlockType.FIGURE:
             cap = f"Рисунок {block.number}" + (f" – {block.caption}" if block.caption else "")
             return f"[СЛОТ] {cap}", block.meta.get("hint", "")[:80], True
+        if bt == BlockType.DIAGRAM:
+            engine = str(block.meta.get("engine") or block.language or "diagram")
+            kind_lbl = "Блок-схема ГОСТ" if engine == "gost-flow" else "Диаграмма Mermaid"
+            cap = f"Рисунок {block.number}" + (f" – {block.caption}" if block.caption else "")
+            return f"{kind_lbl} ({cap})", f"{len(block.text.splitlines())} строк", False
         if bt == BlockType.EXTERNAL_LISTING:
             cap = f"Листинг {block.number}" + (f" – {block.caption}" if block.caption else "")
             return f"[СЛОТ] {cap}", block.meta.get("file_hint", "")[:80], True
@@ -949,7 +965,7 @@ class MainWindow(QMainWindow):
         """Вставить новый плейсхолдер рисунка в Markdown, переразобрать и прикрепить график."""
         doc = self.current_document()
         existing_figs = (
-            sum(1 for b in doc.blocks if b.block_type == BlockType.FIGURE)
+            sum(1 for b in doc.blocks if b.block_type in (BlockType.FIGURE, BlockType.DIAGRAM))
             if doc is not None
             else 0
         )
@@ -972,7 +988,32 @@ class MainWindow(QMainWindow):
                 self.assets_panel.focus_slot(new_slot_id)
         self._refresh_validation()
         self.statusBar().showMessage(
-            f"График сохранён (300 DPI) и добавлен как Рисунок {next_num}",
+            f"Изображение сохранено (300 DPI) и добавлено как Рисунок {next_num}",
+            5000,
+        )
+
+    def _on_insert_flowchart_block(self, gost_flow_code: str, caption: str) -> None:
+        """Вставить кодовый блок ```gost-flow и подпись Рисунок N во вкладку 2 и переразобрать."""
+        doc = self.current_document()
+        existing_figs = (
+            sum(1 for b in doc.blocks if b.block_type in (BlockType.FIGURE, BlockType.DIAGRAM))
+            if doc is not None
+            else 0
+        )
+        next_num = existing_figs + 1
+        snippet = (
+            f"```gost-flow\n"
+            f"{gost_flow_code.strip()}\n"
+            f"```\n"
+            f"Рисунок {next_num} – {caption}"
+        )
+        cur_text = self.markdown_edit.toPlainText().rstrip()
+        new_text = f"{cur_text}\n\n{snippet}\n" if cur_text else f"{snippet}\n"
+        self.markdown_edit.setPlainText(new_text)
+        self.parse_current_markdown()
+        self.tabs.setCurrentIndex(1)
+        self.statusBar().showMessage(
+            f"Блок-схема gost-flow вставлена в текст как Рисунок {next_num}",
             5000,
         )
 
@@ -990,6 +1031,12 @@ class MainWindow(QMainWindow):
     # Валидация и сборка DOCX
     # ------------------------------------------------------------------
 
+    def _mermaid_cache_dirs(self) -> list[Path]:
+        dirs: list[Path] = [DEFAULT_MERMAID_CACHE_DIR]
+        if self._project_mermaid_cache_dir is not None:
+            dirs.append(self._project_mermaid_cache_dir)
+        return dirs
+
     def _refresh_validation(self) -> list[ValidationIssue]:
         self.issues_list.clear()
         doc = self.current_document()
@@ -1004,7 +1051,12 @@ class MainWindow(QMainWindow):
             return []
 
         assets = self.assets_panel.get_assets()
-        issues = validate_report(doc, assets=assets, options=doc.options)
+        issues = validate_report(
+            doc,
+            assets=assets,
+            options=doc.options,
+            mermaid_cache_dirs=self._mermaid_cache_dirs(),
+        )
         self._last_issues = issues
 
         errors_count = sum(1 for i in issues if i.level == IssueLevel.ERROR)
@@ -1230,6 +1282,11 @@ class MainWindow(QMainWindow):
             office_status=self._office_status,
             use_word_postprocess=use_word,
             show_pdf_preview=show_pdf,
+            extra_mermaid_cache_dirs=(
+                [self._project_mermaid_cache_dir]
+                if self._project_mermaid_cache_dir is not None
+                else []
+            ),
             parent=self,
         )
         worker.progress_text.connect(self._on_build_progress_text)
@@ -1456,9 +1513,11 @@ class MainWindow(QMainWindow):
         draft: ProjectDraft,
         project_path: Path | None = None,
         temp_dir: Path | None = None,
+        mermaid_cache_dir: Path | None = None,
     ) -> None:
         self._clear_pdf_preview()
         self._replace_project_temp_dir(temp_dir)
+        self._project_mermaid_cache_dir = mermaid_cache_dir
         self._project_path = project_path
         self.title_form.set_title_data(draft.title)
         self.set_report_options(draft.options)
@@ -1517,7 +1576,12 @@ class MainWindow(QMainWindow):
 
     def save_project_to(self, path: Path | str) -> Path:
         base_dir = self._project_path.parent if self._project_path else None
-        result = save_project_bundle(self.to_project_draft(), path, base_dir=base_dir)
+        result = save_project_bundle(
+            self.to_project_draft(),
+            path,
+            base_dir=base_dir,
+            mermaid_cache_dirs=self._mermaid_cache_dirs(),
+        )
         self._last_io_warnings = list(result.warnings)
         self._project_path = result.path
         self._update_window_title()
@@ -1537,7 +1601,12 @@ class MainWindow(QMainWindow):
         p = Path(path)
         result = load_project_bundle(p)
         self._last_io_warnings = list(result.warnings)
-        self.load_project_draft(result.draft, project_path=p, temp_dir=result.temp_dir)
+        self.load_project_draft(
+            result.draft,
+            project_path=p,
+            temp_dir=result.temp_dir,
+            mermaid_cache_dir=result.mermaid_cache_dir,
+        )
         if result.format_version == LEGACY_FORMAT_VERSION:
             self.statusBar().showMessage(
                 f"Открыт проект старого формата (JSON): {p.name} — при сохранении обновится до ZIP",

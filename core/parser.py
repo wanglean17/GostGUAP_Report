@@ -213,6 +213,13 @@ _LANG_BY_EXT = {
     "kt": "kotlin", "rb": "ruby", "swift": "swift", "yml": "yaml", "yaml": "yaml",
 }
 
+_DIAGRAM_LANGS = {
+    "gost-flow": "gost-flow",
+    "gost_flow": "gost-flow",
+    "gostflow": "gost-flow",
+    "mermaid": "mermaid",
+}
+
 
 @dataclass
 class ParserWarning:
@@ -487,11 +494,13 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             i += 1
             continue
 
-        # --- fenced code ---
+        # --- fenced code (и встроенные диаграммы gost-flow / mermaid) ---
         if s.startswith("```"):
             flush_para()
             start_line = cur_line
             lang = s[3:].strip().split()[0] if s[3:].strip() else ""
+            diagram_engine = _DIAGRAM_LANGS.get(lang.lower())
+            code_start_line = line_nos[i + 1] if (i + 1) < n else start_line + 1
             code: list[str] = []
             i += 1
             while i < n and not lines[i].strip().startswith("```"):
@@ -505,6 +514,46 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 i += 1
             while code and not code[-1].strip():
                 code.pop()
+
+            if diagram_engine:
+                cap_after, j_after = take_caption("Рисунок", i)
+                cap_before = state["caption"]
+                if cap_after is not None:
+                    explicit, name = cap_after
+                    auto_cap = False
+                    end_line = line_nos[min(max(j_after - 1, 0), n - 1)]
+                    i = j_after
+                elif cap_before and cap_before[0] == "Рисунок":
+                    explicit, name = cap_before[1], cap_before[2]
+                    auto_cap = False
+                else:
+                    explicit = None
+                    name = (
+                        "Схема алгоритма"
+                        if diagram_engine == "gost-flow"
+                        else "Диаграмма"
+                    )
+                    auto_cap = True
+                number = auto_number("figure", explicit)
+                emit(
+                    DocBlock(
+                        BlockType.DIAGRAM,
+                        text="\n".join(code),
+                        number=number,
+                        caption=name,
+                        language=diagram_engine,
+                        meta={
+                            "engine": diagram_engine,
+                            "code_start_line": code_start_line,
+                            "auto_caption": auto_cap,
+                            "is_grouped": False,
+                        },
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
+                continue
+
             cap = state["caption"]
             number = auto_number("listing", cap[1] if cap and cap[0] == "Листинг" else None)
             name = cap[2] if cap and cap[0] == "Листинг" else ""
@@ -739,15 +788,17 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 continue
             # неизвестная метка: оставляем текстом, валидатор сообщит
             add_warning(f"Нераспознанная метка вставки: {s}", source_line=cur_line)
-        # --- подписи таблиц/листингов перед блоком ---
+        # --- подписи таблиц/листингов/диаграмм перед блоком ---
         cm = _CAPTION_RE.match(s)
-        if cm and cm.group(1) in ("Таблица", "Листинг"):
+        if cm and cm.group(1) in ("Таблица", "Листинг", "Рисунок"):
             j = next_nonblank(i + 1)
             nxt = lines[j].strip() if j < n else ""
             nm = _MARKER_RE.match(nxt)
+            nxt_lang = nxt[3:].strip().split()[0].lower() if nxt.startswith("```") and nxt[3:].strip() else ""
             is_target = (
                 (cm.group(1) == "Таблица" and (nxt.startswith("|") or (nm and nm.group(1).upper().startswith("ТАБЛИЦ"))))
-                or (cm.group(1) == "Листинг" and (nxt.startswith("```") or (nm and nm.group(1).upper().startswith("ТЕКСТ"))))
+                or (cm.group(1) == "Листинг" and ((nxt.startswith("```") and nxt_lang not in _DIAGRAM_LANGS) or (nm and nm.group(1).upper().startswith("ТЕКСТ"))))
+                or (cm.group(1) == "Рисунок" and nxt.startswith("```") and nxt_lang in _DIAGRAM_LANGS)
             )
             if is_target:
                 flush_para()
@@ -861,15 +912,16 @@ def _unused(s: str) -> str:
 
 
 def _group_figures(blocks: list[DocBlock]) -> None:
-    """Подряд идущие FIGURE -> «стена рисунков» (is_grouped)."""
+    """Подряд идущие FIGURE / DIAGRAM -> «стена рисунков» (is_grouped)."""
+    fig_types = (BlockType.FIGURE, BlockType.DIAGRAM)
     group_id = 0
     i = 0
     while i < len(blocks):
-        if blocks[i].block_type != BlockType.FIGURE:
+        if blocks[i].block_type not in fig_types:
             i += 1
             continue
         j = i
-        while j < len(blocks) and blocks[j].block_type == BlockType.FIGURE:
+        while j < len(blocks) and blocks[j].block_type in fig_types:
             j += 1
         if j - i > 1:
             group_id += 1

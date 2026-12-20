@@ -82,6 +82,13 @@ class PromptTab(QWidget):
         self.include_refs_check = QCheckBox("Включить «Список использованных источников»")
         form.addRow("", self.include_refs_check)
 
+        self.include_diagrams_check = QCheckBox("В работе нужны блок-схемы / диаграммы")
+        self.include_diagrams_check.setChecked(False)
+        self.include_diagrams_check.setToolTip(
+            "Добавить в системный промт правила генерации блок-схем ГОСТ (gost-flow) и UML/ER (mermaid)"
+        )
+        form.addRow("", self.include_diagrams_check)
+
         self.sync_btn = QPushButton("Подтянуть данные из титульного листа")
         self.sync_btn.clicked.connect(self.sync_requested.emit)
         form.addRow("", self.sync_btn)
@@ -153,6 +160,7 @@ class PromptTab(QWidget):
         self.topic_edit.textChanged.connect(self.refresh_preview)
         self.variant_edit.textChanged.connect(self.refresh_preview)
         self.include_refs_check.toggled.connect(self.refresh_preview)
+        self.include_diagrams_check.toggled.connect(self.refresh_preview)
         self.requirements_edit.textChanged.connect(self.refresh_preview)
 
     def get_params(self) -> PromptParams:
@@ -164,6 +172,7 @@ class PromptTab(QWidget):
             variant=self.variant_edit.text().strip(),
             requirements=self.requirements_edit.toPlainText(),
             include_references=self.include_refs_check.isChecked(),
+            include_diagrams=self.include_diagrams_check.isChecked(),
             numbering_mode=self._numbering_mode,
             conclusion_title=self._conclusion_title,
         )

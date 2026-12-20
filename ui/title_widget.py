@@ -24,6 +24,7 @@ from core.models import (
     CONCLUSION_TITLES,
     COURSE_LABELS,
     EM_DASH_MODES,
+    FLOWCHART_ARROW_STYLES,
     NUMBERING_MODES,
     TABLE_CONTINUATION_ALIGNS,
     TEACHER_POSITIONS,
@@ -459,6 +460,11 @@ class ReportOptionsWidget(QGroupBox):
             self.conclusion_title_combo.addItem(title, title)
         form.addRow("Название итогового раздела:", self.conclusion_title_combo)
 
+        self.flowchart_arrow_style_combo = QComboBox()
+        for value, label in FLOWCHART_ARROW_STYLES:
+            self.flowchart_arrow_style_combo.addItem(label, value)
+        form.addRow("Стрелки на блок-схемах ГОСТ:", self.flowchart_arrow_style_combo)
+
         root.addLayout(form)
 
         self.include_toc_check = QCheckBox(
@@ -479,6 +485,10 @@ class ReportOptionsWidget(QGroupBox):
         self.table_continuation_check = QCheckBox(
             "Повтор шапки и нумерация столбцов при переносе длинных таблиц (п. 6.5 ГОСТ)"
         )
+        self.render_mermaid_online_check = QCheckBox(
+            "Онлайн-рендер диаграмм Mermaid (kroki.io / mermaid.ink, для UML и ER-схем)"
+        )
+        self.render_mermaid_online_check.setChecked(False)
 
         for chk in (
             self.include_toc_check,
@@ -487,6 +497,7 @@ class ReportOptionsWidget(QGroupBox):
             self.code_soft_wrap_check,
             self.section_page_breaks_check,
             self.table_continuation_check,
+            self.render_mermaid_online_check,
         ):
             root.addWidget(chk)
             chk.toggled.connect(self._emit_changed)
@@ -514,6 +525,7 @@ class ReportOptionsWidget(QGroupBox):
             self.bullet_style_combo,
             self.em_dash_mode_combo,
             self.conclusion_title_combo,
+            self.flowchart_arrow_style_combo,
             self.table_continuation_align_combo,
         ):
             combo.currentIndexChanged.connect(self._emit_changed)
@@ -550,6 +562,10 @@ class ReportOptionsWidget(QGroupBox):
             ),
             code_soft_wrap=self.code_soft_wrap_check.isChecked(),
             code_wrap_width=self._code_wrap_width,
+            flowchart_arrow_style=str(
+                self.flowchart_arrow_style_combo.currentData() or "gost"
+            ),
+            render_mermaid_online=self.render_mermaid_online_check.isChecked(),
         )
 
     def set_options(self, options: ReportOptions) -> None:
@@ -565,6 +581,11 @@ class ReportOptionsWidget(QGroupBox):
             self._set_combo_by_data(self.bullet_style_combo, options.bullet_style)
             self._set_combo_by_data(self.em_dash_mode_combo, options.em_dash_mode)
             self._set_combo_by_data(self.conclusion_title_combo, options.conclusion_title)
+            self._set_combo_by_data(
+                self.flowchart_arrow_style_combo,
+                options.flowchart_arrow_style,
+            )
+            self.render_mermaid_online_check.setChecked(options.render_mermaid_online)
             self.section_page_breaks_check.setChecked(options.section_page_breaks)
             self.table_continuation_check.setChecked(options.table_continuation)
             self._set_combo_by_data(

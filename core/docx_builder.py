@@ -11,7 +11,7 @@ from __future__ import annotations
 import io
 import re
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -33,6 +33,13 @@ from core.formula_omml import (
     fill_numbered_formula_paragraph,
     render_block_math,
     render_inline_math,
+)
+from core.gost_flowchart import FlowchartSyntaxError, render_flowchart_png
+from core.mermaid_renderer import (
+    DEFAULT_MERMAID_CACHE_DIR,
+    MermaidRenderError,
+    find_cached_mermaid_png,
+    render_mermaid_to_png,
 )
 from core.models import AssetSlot, BlockType, DocBlock, ReportDocument
 from core.parser import tokenize_inline
@@ -79,6 +86,10 @@ _TABLE_REF_RE = re.compile(
 )
 _LISTING_REF_RE = re.compile(
     rf"(?P<prefix>(?<!\w)листинг[а-яё]*\s+)(?P<nums>{_REF_NUM_SEQ})",
+    re.IGNORECASE,
+)
+_FIGURE_REF_RE = re.compile(
+    rf"(?P<prefix>(?<!\w)(?:рисунк[а-яё]*\s+|рис\.\s*))(?P<nums>{_REF_NUM_SEQ})",
     re.IGNORECASE,
 )
 _FORMULA_REF_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
@@ -363,10 +374,9 @@ def _read_text_file(path: Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _load_picture(path: Path) -> tuple[io.BytesIO, float, float]:
-    """Прочитать картинку и вписать в 16.5×13.5 см (только уменьшение)."""
+def _load_picture_bytes(data: bytes, source_label: str = "image") -> tuple[io.BytesIO, float, float]:
+    """Прочитать картинку из bytes и вписать в 16.5×13.5 см (только уменьшение)."""
     try:
-        data = path.read_bytes()
         with Image.open(io.BytesIO(data)) as im:
             fmt = im.format or ""
             w_px, h_px = im.size
@@ -378,13 +388,22 @@ def _load_picture(path: Path) -> tuple[io.BytesIO, float, float]:
                 im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(buf, "PNG")
                 data = buf.getvalue()
     except OSError as exc:
-        raise ReportBuildError(f"Не удалось прочитать изображение {path}: {exc}") from exc
+        raise ReportBuildError(f"Не удалось прочитать изображение {source_label}: {exc}") from exc
     if w_px <= 0 or h_px <= 0:
-        raise ReportBuildError(f"Пустое изображение: {path}")
+        raise ReportBuildError(f"Пустое изображение: {source_label}")
     w_cm = w_px / x_dpi * 2.54
     h_cm = h_px / y_dpi * 2.54
     scale = min(1.0, MAX_FIG_WIDTH_CM / w_cm, MAX_FIG_HEIGHT_CM / h_cm)
     return io.BytesIO(data), w_cm * scale, h_cm * scale
+
+
+def _load_picture(path: Path) -> tuple[io.BytesIO, float, float]:
+    """Прочитать картинку и вписать в 16.5×13.5 см (только уменьшение)."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ReportBuildError(f"Не удалось прочитать изображение {path}: {exc}") from exc
+    return _load_picture_bytes(data, str(path))
 
 
 # --------------------------------------------------------------------------
@@ -452,11 +471,16 @@ class _Builder:
         base_dir: Path | None,
         *,
         start_on_new_page: bool = False,
+        mermaid_cache_dir: Path | None = None,
+        extra_mermaid_cache_dirs: Sequence[Path] = (),
     ) -> None:
         self.report = report
         self.doc = doc
         self.options = report.options
         self.base_dir = base_dir
+        self.mermaid_cache_dir = mermaid_cache_dir or DEFAULT_MERMAID_CACHE_DIR
+        self.extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
+        self.warnings: list[str] = []
         self.slots: dict[str, AssetSlot] = {s.slot_id: s for s in report.slots}
         self.assets = {k: list(v) for k, v in (assets or {}).items()}
         self.last_kind: str | None = None
@@ -473,6 +497,7 @@ class _Builder:
             self.table_num_map,
             self.listing_num_map,
             self.formula_num_map,
+            self.figure_num_map,
         ) = self._build_number_maps()
 
     # -- состояние ---------------------------------------------------------
@@ -485,14 +510,16 @@ class _Builder:
 
     def _build_number_maps(
         self,
-    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
         """Предварительный проход: карты перенумерации old_num -> new_num."""
         table_map: dict[str, str] = {}
         listing_map: dict[str, str] = {}
         formula_map: dict[str, str] = {}
+        figure_map: dict[str, str] = {}
         t_idx = 0
         l_idx = 0
         f_idx = 0
+        fig_idx = 0
 
         for block in self.report.blocks:
             bt = block.block_type
@@ -512,8 +539,13 @@ class _Builder:
                 new_num = self._format_object_number(f_idx)
                 if old_num != new_num and old_num not in formula_map:
                     formula_map[old_num] = new_num
+            elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+                fig_idx += 1
+                new_num = str(fig_idx)
+                if old_num and old_num != new_num and old_num not in figure_map:
+                    figure_map[old_num] = new_num
 
-        return table_map, listing_map, formula_map
+        return table_map, listing_map, formula_map, figure_map
 
     def _rewrite_object_refs(
         self,
@@ -568,10 +600,16 @@ class _Builder:
         prefix_before: str = "",
         suffix_after: str = "",
     ) -> str:
-        if not (self.table_num_map or self.listing_num_map or self.formula_num_map):
+        if not (
+            self.table_num_map
+            or self.listing_num_map
+            or self.formula_num_map
+            or self.figure_num_map
+        ):
             return text
         text = self._rewrite_object_refs(text, _TABLE_REF_RE, self.table_num_map)
         text = self._rewrite_object_refs(text, _LISTING_REF_RE, self.listing_num_map)
+        text = self._rewrite_object_refs(text, _FIGURE_REF_RE, self.figure_num_map)
         text = self._rewrite_formula_refs(
             text,
             prefix_before=prefix_before,
@@ -1016,6 +1054,106 @@ class _Builder:
         if not grouped or block.meta.get("group_pos") == "last":
             self.blank()
 
+    def _emit_figure_caption(self, fig_num: int, name: str) -> None:
+        label = f"Рисунок {fig_num}"
+        if name:
+            label += f" – {name}"
+        cap = self._new_paragraph()
+        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=False)
+        _add_run(cap, label)
+
+    def _emit_diagram_placeholder(self, fig_num: int, name: str, notice: str) -> None:
+        """Вставить рамку-заглушку 1×1 с пояснением и подписью рисунка (сохраняя нумерацию)."""
+        if self._pending_page_break:
+            # Переносим page_break на абзац внутри рамки невозможно без лишнего абзаца,
+            # поэтому ставим мягкий сброс через первый абзац ячейки после создания таблицы
+            pass
+        table = self.doc.add_table(rows=1, cols=1)
+        _style_table(table, [TEXT_WIDTH_TWIPS])
+        p = table.cell(0, 0).paragraphs[0]
+        _format_paragraph(
+            p,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            keep_next=True,
+            page_break_before=self._pending_page_break,
+        )
+        self._pending_page_break = False
+        _add_run(p, notice, italic=True)
+        self._emit_figure_caption(fig_num, name)
+        self._mark("figure")
+
+    def diagram(self, block: DocBlock) -> None:
+        self.figure_counter += 1
+        fig_num = self.figure_counter
+        name = self._fix_dashes(block.caption)
+        engine = str(block.meta.get("engine") or block.language or "").lower()
+
+        stream: io.BytesIO | None = None
+        w_cm = 0.0
+        h_cm = 0.0
+
+        if engine == "gost-flow":
+            try:
+                png_bytes = render_flowchart_png(
+                    block.text,
+                    arrow_style=self.options.flowchart_arrow_style,
+                    dpi=300,
+                )
+            except FlowchartSyntaxError as exc:
+                raise ReportBuildError(
+                    f"Ошибка синтаксиса блок-схемы gost-flow (Рисунок {fig_num}): {exc}"
+                ) from exc
+            stream, w_cm, h_cm = _load_picture_bytes(png_bytes, f"gost-flow Рисунок {fig_num}")
+        elif engine == "mermaid":
+            search_dirs = [self.mermaid_cache_dir, *self.extra_mermaid_cache_dirs]
+            cached = find_cached_mermaid_png(block.text, search_dirs)
+            png_path: Path | None = cached
+            notice: str | None = None
+            if png_path is None:
+                if self.options.render_mermaid_online:
+                    try:
+                        png_path = render_mermaid_to_png(
+                            block.text,
+                            cache_dir=self.mermaid_cache_dir,
+                            fallback_cache_dirs=self.extra_mermaid_cache_dirs,
+                        )
+                    except MermaidRenderError as exc:
+                        notice = (
+                            f"[Диаграмма Mermaid не отрендерена: {exc} "
+                            "Проверьте доступ к сети или замените диаграмму изображением.]"
+                        )
+                        self.warnings.append(f"Рисунок {fig_num}: {exc}")
+                else:
+                    notice = (
+                        "[Диаграмма Mermaid не отрендерена: включите «Онлайн-рендер диаграмм Mermaid» "
+                        "в настройках вкладки 1 или замените блок на изображение.]"
+                    )
+                    self.warnings.append(
+                        f"Рисунок {fig_num} (Mermaid): вставлена заглушка (онлайн-рендер выключен и кэш отсутствует)."
+                    )
+            if png_path is not None:
+                stream, w_cm, h_cm = _load_picture(png_path)
+            else:
+                self._emit_diagram_placeholder(fig_num, name, notice or "[Диаграмма Mermaid не отрендерена]")
+        else:
+            raise ReportBuildError(f"Неподдерживаемый движок диаграммы: {engine}")
+
+        if stream is not None:
+            pic = self._new_paragraph()
+            _format_paragraph(
+                pic,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                line=None,
+                keep_next=True,
+            )
+            pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
+            self._emit_figure_caption(fig_num, name)
+            self._mark("figure")
+
+        grouped = block.meta.get("is_grouped", False)
+        if not grouped or block.meta.get("group_pos") == "last":
+            self.blank()
+
     # -- оглавление и итоговые разделы -------------------------------------
 
     def toc(self) -> None:
@@ -1093,6 +1231,8 @@ class _Builder:
             self.external_listing(block)
         elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP):
             self.figure(block)
+        elif bt == BlockType.DIAGRAM:
+            self.diagram(block)
         else:  # pragma: no cover - защитная ветка для будущих типов
             raise ReportBuildError(f"Неподдерживаемый тип блока: {bt}")
 
@@ -1108,6 +1248,8 @@ def build_report_document(
     assets: Mapping[str, Iterable[str]] | None = None,
     base_dir: str | Path | None = None,
     template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+    mermaid_cache_dir: str | Path | None = None,
+    extra_mermaid_cache_dirs: Sequence[str | Path] = (),
 ) -> DocxDocument:
     """Собрать ``Document`` отчёта (без сохранения на диск).
 
@@ -1132,6 +1274,8 @@ def build_report_document(
         assets,
         Path(base_dir) if base_dir else None,
         start_on_new_page=report.options.include_title_page,
+        mermaid_cache_dir=Path(mermaid_cache_dir) if mermaid_cache_dir else None,
+        extra_mermaid_cache_dirs=[Path(d) for d in extra_mermaid_cache_dirs if d],
     )
     builder.run()
     return doc
@@ -1144,10 +1288,17 @@ def build_report(
     assets: Mapping[str, Iterable[str]] | None = None,
     base_dir: str | Path | None = None,
     template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+    mermaid_cache_dir: str | Path | None = None,
+    extra_mermaid_cache_dirs: Sequence[str | Path] = (),
 ) -> Path:
     """Собрать отчёт и сохранить в ``output_path`` (папки создаются)."""
     doc = build_report_document(
-        report, assets=assets, base_dir=base_dir, template_path=template_path
+        report,
+        assets=assets,
+        base_dir=base_dir,
+        template_path=template_path,
+        mermaid_cache_dir=mermaid_cache_dir,
+        extra_mermaid_cache_dirs=extra_mermaid_cache_dirs,
     )
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)

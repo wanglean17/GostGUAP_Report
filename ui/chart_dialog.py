@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QPixmap, QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -62,6 +63,7 @@ class ChartBuilderDialog(QDialog):
         self._updating = False
         self._legend_user_overridden = False
         self._last_preview_png: bytes = b""
+        self._last_pixmap: QPixmap = QPixmap()
 
         title_suffix = f" — {self._source_name}" if self._source_name else ""
         self.setWindowTitle(f"Конструктор академических графиков{title_suffix}")
@@ -109,7 +111,8 @@ class ChartBuilderDialog(QDialog):
         data_form.addRow("Ось X (столбец):", self.x_col_combo)
 
         self.y_cols_list = QListWidget()
-        self.y_cols_list.setMaximumHeight(125)
+        self.y_cols_list.setMinimumHeight(112)
+        self.y_cols_list.setMaximumHeight(168)
         for idx, name in enumerate(self._headers):
             item = QListWidgetItem(f"{idx + 1}. {name}")
             item.setData(Qt.ItemDataRole.UserRole, idx)
@@ -200,6 +203,10 @@ class ChartBuilderDialog(QDialog):
         self.preview_label = QLabel("Настройте параметры для предпросмотра")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(440, 320)
+        self.preview_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Ignored,
+        )
         self.preview_label.setStyleSheet(
             "background-color: #FFFFFF; color: #222222; border: 1px solid #3A4254; border-radius: 6px; padding: 8px;"
         )
@@ -338,6 +345,29 @@ class ChartBuilderDialog(QDialog):
             dpi=dpi,
         )
 
+    def _apply_preview_pixmap(self) -> None:
+        """Отмасштабировать исходный превью-pixmap строго под доступную область preview_label."""
+        if self._last_pixmap.isNull():
+            return
+        rect = self.preview_label.contentsRect()
+        avail_w = max(120, rect.width() - 16)
+        avail_h = max(120, rect.height() - 16)
+        scaled = self._last_pixmap.scaled(
+            avail_w,
+            avail_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.preview_label.setPixmap(scaled)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_preview_pixmap()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._apply_preview_pixmap()
+
     def update_preview(self) -> bool:
         """Перерисовать живой предпросмотр графика."""
         cfg = self.build_config(dpi=120)
@@ -345,6 +375,7 @@ class ChartBuilderDialog(QDialog):
             png_bytes = render_chart_png(self._rows, cfg)
         except ChartBuildError as exc:
             self._last_preview_png = b""
+            self._last_pixmap = QPixmap()
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText(str(exc))
             self.preview_status_label.setText(f"⚠ {exc}")
@@ -354,14 +385,8 @@ class ChartBuilderDialog(QDialog):
         self._last_preview_png = png_bytes
         pix = QPixmap()
         pix.loadFromData(png_bytes, "PNG")
-        if not pix.isNull():
-            scaled = pix.scaled(
-                max(420, self.preview_label.width() - 16),
-                max(280, self.preview_label.height() - 16),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self.preview_label.setPixmap(scaled)
+        self._last_pixmap = pix
+        self._apply_preview_pixmap()
         self.preview_status_label.setText(
             f"Готово к экспорту (300 DPI) • Серий Y: {len(cfg.y_cols)}"
         )

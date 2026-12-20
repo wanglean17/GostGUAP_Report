@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from core.code_highlighter import count_code_lines, validate_line_range
+from core.gost_flowchart import validate_gost_flow
+from core.mermaid_renderer import (
+    DEFAULT_MERMAID_CACHE_DIR,
+    find_cached_mermaid_png,
+    is_mermaid_flowchart_code,
+)
 from core.models import BlockType, DocBlock, ReportDocument, ReportOptions
 
 
@@ -37,6 +43,7 @@ _SLOT_TYPES = {
 }
 _STEMS = {
     BlockType.FIGURE: r"(?:рисунк[а-яё]*|рис\.)",
+    BlockType.DIAGRAM: r"(?:рисунк[а-яё]*|рис\.)",
     BlockType.TABLE: r"(?:таблиц[а-яё]*|табл\.)",
     BlockType.EXTERNAL_TABLE: r"(?:таблиц[а-яё]*|табл\.)",
     BlockType.LISTING: r"листинг[а-яё]*",
@@ -48,6 +55,7 @@ _NUM_SEQ = rf"(?:№\s*)?{_NUM_TOKEN}(?:{_REF_SEP}{_NUM_TOKEN})*"
 _PAIR_SPLIT_RE = re.compile(rf"({_NUM_TOKEN})|([-–—])")
 _NAMES = {
     BlockType.FIGURE: "Рисунок",
+    BlockType.DIAGRAM: "Рисунок",
     BlockType.TABLE: "Таблица",
     BlockType.EXTERNAL_TABLE: "Таблица",
     BlockType.LISTING: "Листинг",
@@ -134,10 +142,17 @@ def validate_report(
     doc: ReportDocument,
     assets: Mapping[str, Sequence[str]] | None = None,
     options: ReportOptions | None = None,
+    *,
+    mermaid_cache_dirs: Sequence[Path | str] | None = None,
 ) -> list[ValidationIssue]:
     """Проверить документ. ``assets``: ``slot_id -> [пути файлов]``."""
     assets = assets or {}
     options = options or doc.options
+    cache_dirs: list[Path | str] = (
+        list(mermaid_cache_dirs)
+        if mermaid_cache_dirs is not None
+        else [DEFAULT_MERMAID_CACHE_DIR]
+    )
     issues: list[ValidationIssue] = []
 
     work_num = (doc.title.work_number or "1").strip()
@@ -147,7 +162,7 @@ def validate_report(
 
     for idx, b in enumerate(doc.blocks):
         expected_num: str | None = None
-        if b.block_type == BlockType.FIGURE:
+        if b.block_type in (BlockType.FIGURE, BlockType.DIAGRAM):
             fig_slot_idx += 1
             expected_num = str(fig_slot_idx)
         elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
@@ -232,6 +247,50 @@ def validate_report(
                                 )
                         except OSError:
                             pass
+        # 1b. встроенные диаграммы gost-flow и mermaid
+        if b.block_type == BlockType.DIAGRAM:
+            engine = str(b.meta.get("engine") or b.language or "").lower()
+            if engine == "gost-flow":
+                syntax_err = validate_gost_flow(b.text)
+                if syntax_err is not None:
+                    code_start = b.meta.get("code_start_line")
+                    exact_line = (
+                        int(code_start) + syntax_err.line_no - 1
+                        if code_start is not None
+                        else b.source_line
+                    )
+                    issues.append(
+                        ValidationIssue(
+                            IssueLevel.ERROR,
+                            f"Ошибка синтаксиса блок-схемы gost-flow (Рисунок {display_num}): {syntax_err.message}",
+                            idx,
+                            target_tab="text",
+                            source_line=exact_line,
+                        )
+                    )
+            elif engine == "mermaid":
+                if is_mermaid_flowchart_code(b.text):
+                    issues.append(
+                        ValidationIssue(
+                            IssueLevel.WARNING,
+                            f"Рисунок {display_num} (Mermaid) содержит алгоритм (flowchart/graph) — "
+                            f"для строгого ГОСТ 19.701-90 рекомендуется использовать блок ```gost-flow",
+                            idx,
+                            target_tab="text",
+                            source_line=b.source_line,
+                        )
+                    )
+                if not options.render_mermaid_online and find_cached_mermaid_png(b.text, cache_dirs) is None:
+                    issues.append(
+                        ValidationIssue(
+                            IssueLevel.WARNING,
+                            f"Рисунок {display_num} (Mermaid): онлайн-рендер выключен и кэш не найден — "
+                            f"включите «Онлайн-рендер диаграмм Mermaid» в настройках вкладки 1 (иначе вставится заглушка)",
+                            idx,
+                            target_tab="title",
+                            source_line=b.source_line,
+                        )
+                    )
         # 2. остатки меток
         for t in _block_texts(b):
             if "[ВСТАВИТЬ" in t.upper():

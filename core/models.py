@@ -57,12 +57,18 @@ TABLE_CONTINUATION_ALIGNS: tuple[tuple[str, str], ...] = (
     ("right", "По правому краю (как подпись)"),
 )
 
+FLOWCHART_ARROW_STYLES: tuple[tuple[str, str], ...] = (
+    ("gost", "Строгий ГОСТ 19.701-90 (стрелки на обратных линиях)"),
+    ("minimal", "Минимальные (без стрелок, как в ГУАП / yEd)"),
+)
+
 _VALID_TITLE_HEADER_MODES = {k for k, _ in TITLE_HEADER_MODES}
 _VALID_NUMBERING_MODES = {k for k, _ in NUMBERING_MODES}
 _VALID_BULLET_STYLES = {k for k, _ in BULLET_STYLES}
 _VALID_EM_DASH_MODES = {k for k, _ in EM_DASH_MODES}
 _VALID_CONCLUSION_TITLES = set(CONCLUSION_TITLES)
 _VALID_TABLE_CONTINUATION_ALIGNS = {k for k, _ in TABLE_CONTINUATION_ALIGNS}
+_VALID_FLOWCHART_ARROW_STYLES = {k for k, _ in FLOWCHART_ARROW_STYLES}
 
 
 class BlockType(str, Enum):
@@ -78,6 +84,7 @@ class BlockType(str, Enum):
     FORMULA_BLOCK = "formula_block"
     PAGE_BREAK_SECTION = "page_break_section"
     FIGURE = "figure"  # слот скриншота (FigureSlot)
+    DIAGRAM = "diagram"  # встроенная диаграмма (gost-flow / mermaid)
     EXTERNAL_LISTING = "external_listing"  # слот [ВСТАВИТЬ ТЕКСТ ФАЙЛА ...]
     EXTERNAL_TABLE = "external_table"  # слот [ВСТАВИТЬ ТАБЛИЦУ ...]
 
@@ -153,6 +160,8 @@ class ReportOptions:
     table_continuation_align: str = "left"  # "left" | "right"
     code_soft_wrap: bool = True
     code_wrap_width: int = 86
+    flowchart_arrow_style: str = "gost"  # "gost" | "minimal"
+    render_mermaid_online: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +179,8 @@ class ReportOptions:
             "table_continuation_align": self.table_continuation_align,
             "code_soft_wrap": self.code_soft_wrap,
             "code_wrap_width": self.code_wrap_width,
+            "flowchart_arrow_style": self.flowchart_arrow_style,
+            "render_mermaid_online": self.render_mermaid_online,
         }
 
     @classmethod
@@ -231,6 +242,14 @@ class ReportOptions:
                 data.get("code_soft_wrap", defaults.code_soft_wrap)
             ),
             code_wrap_width=wrap_width,
+            flowchart_arrow_style=_pick(
+                "flowchart_arrow_style",
+                _VALID_FLOWCHART_ARROW_STYLES,
+                defaults.flowchart_arrow_style,
+            ),
+            render_mermaid_online=bool(
+                data.get("render_mermaid_online", defaults.render_mermaid_online)
+            ),
         )
 
 

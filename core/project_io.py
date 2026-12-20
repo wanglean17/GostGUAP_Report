@@ -15,6 +15,12 @@ import tempfile
 from typing import Mapping, Sequence
 import zipfile
 
+from core.mermaid_renderer import (
+    DEFAULT_MERMAID_CACHE_DIR,
+    extract_mermaid_blocks_from_markdown,
+    find_cached_mermaid_png,
+    mermaid_cache_key,
+)
 from core.models import ProjectDraft
 from core.version import APP_VERSION
 
@@ -26,6 +32,7 @@ LEGACY_FORMAT_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 PROJECT_JSON_NAME = "project.json"
 ASSETS_PREFIX = "assets/"
+MERMAID_CACHE_PREFIX = "assets/mermaid_cache/"
 
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".svg"}
@@ -59,6 +66,7 @@ class ProjectLoadResult:
     path: Path
     format_version: int = FORMAT_VERSION
     temp_dir: Path | None = None
+    mermaid_cache_dir: Path | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -302,6 +310,7 @@ def save_project_bundle(
     path: Path | str,
     *,
     base_dir: Path | str | None = None,
+    mermaid_cache_dirs: Sequence[Path | str] | None = None,
 ) -> ProjectSaveResult:
     """Atomically save a ProjectDraft as a self-contained ZIP v2 .gostrep archive."""
     file_path = Path(path)
@@ -357,6 +366,26 @@ def save_project_bundle(
         serialized_assets[slot_id] = slot_entries
         if any(slot_source_entries):
             serialized_sources[slot_id] = slot_source_entries
+
+    # Упаковываем кэшированные PNG диаграмм Mermaid, используемых в draft.markdown
+    cache_dirs: list[Path | str] = (
+        list(mermaid_cache_dirs)
+        if mermaid_cache_dirs is not None
+        else [DEFAULT_MERMAID_CACHE_DIR]
+    )
+    seen_mermaid_keys: set[str] = set()
+    for m_code in extract_mermaid_blocks_from_markdown(draft.markdown):
+        m_key = mermaid_cache_key(m_code)
+        if m_key in seen_mermaid_keys:
+            continue
+        seen_mermaid_keys.add(m_key)
+        cached_png = find_cached_mermaid_png(m_code, cache_dirs)
+        if cached_png is not None and cached_png.is_file():
+            arcpath = f"{MERMAID_CACHE_PREFIX}{m_key}.png"
+            if arcpath not in used_arcpaths:
+                used_arcpaths.add(arcpath)
+                files_to_write.append((cached_png, arcpath))
+                packed_files += 1
 
     project_payload = draft.to_dict()
     project_payload["assets"] = serialized_assets
@@ -499,11 +528,13 @@ def _load_zip_project(
                 cleanup_temp_dir(created_temp_dir)
             raise
 
+    mc_dir = target_root / "assets" / "mermaid_cache"
     return ProjectLoadResult(
         draft=draft,
         path=file_path,
         format_version=format_version,
         temp_dir=target_root,
+        mermaid_cache_dir=mc_dir if mc_dir.is_dir() else None,
         warnings=warnings,
     )
 
