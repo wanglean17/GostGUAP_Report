@@ -30,8 +30,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.chart_builder import extract_markdown_tables
 from core.models import BlockType, DocBlock, ReportDocument
 from core.paths import get_data_path
+from core.project_io import (
+    AssetRefreshSummary,
+    compute_file_hash,
+    refresh_assets_from_disk,
+)
 from core.tables_import import (
     Table,
     TableImportError,
@@ -40,6 +46,7 @@ from core.tables_import import (
     load_table_from_google_sheets,
     load_table_from_xlsx,
 )
+from ui.chart_dialog import ChartBuilderDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style
 
@@ -84,6 +91,7 @@ class BaseSlotCard(QFrame):
         self.slot_id = block.slot_id
         self.block = block
         self._files: list[str] = []
+        self._sources: list[str] = []
         self._active: bool = False
         self.setProperty("active", "false")
 
@@ -143,11 +151,31 @@ class BaseSlotCard(QFrame):
     def files(self) -> list[str]:
         return list(self._files)
 
-    def set_files(self, paths: Sequence[str], *, emit_signal: bool = False) -> None:
-        self._files = [str(p) for p in paths if str(p).strip()]
+    def sources(self) -> list[str]:
+        return list(self._sources)
+
+    def set_files(
+        self,
+        paths: Sequence[str],
+        *,
+        sources: Sequence[str] | None = None,
+        emit_signal: bool = False,
+    ) -> None:
+        cleaned = [str(p) for p in paths if str(p).strip()]
+        self._files = cleaned
+        if sources is not None:
+            src_list = [str(s) for s in sources]
+            if len(src_list) < len(cleaned):
+                src_list.extend([""] * (len(cleaned) - len(src_list)))
+            self._sources = src_list[: len(cleaned)]
+        else:
+            self._sources = [""] * len(cleaned)
         self._refresh_view()
         if emit_signal:
             self.changed.emit()
+
+    def reload_preview(self) -> None:
+        self._refresh_view()
 
     def _refresh_view(self) -> None:
         raise NotImplementedError
@@ -271,6 +299,7 @@ class FigureSlotCard(BaseSlotCard):
         if not paths:
             return
         self._files.extend(paths)
+        self._sources.extend(str(Path(p).resolve()) for p in paths)
         self._set_feedback("")
         self._refresh_view()
         self.changed.emit()
@@ -320,6 +349,9 @@ class FigureSlotCard(BaseSlotCard):
             return False
 
         self._files[index] = str(saved_path)
+        if index < len(self._sources):
+            # Отредактированный скриншот отвязываем от исходника на диске
+            self._sources[index] = ""
         self._refresh_view()
         if 0 <= index < self.list_widget.count():
             self.list_widget.setCurrentRow(index)
@@ -359,11 +391,13 @@ class FigureSlotCard(BaseSlotCard):
                             self._set_feedback("Не удалось сохранить отредактированное изображение.")
                             return False
                         self._files.append(str(saved_path))
+                        self._sources.append("")
                         self._refresh_view()
                         self._set_feedback(f"Добавлен отредактированный скриншот: {saved_path.name}")
                         self.changed.emit()
                         return True
                 self._files.extend(local_images)
+                self._sources.extend(local_images)
                 self._refresh_view()
                 self._set_feedback(f"Добавлено изображений из буфера: {len(local_images)}")
                 self.changed.emit()
@@ -392,6 +426,7 @@ class FigureSlotCard(BaseSlotCard):
                 self._set_feedback("Не удалось сохранить изображение из буфера обмена.")
                 return False
             self._files.append(str(out_path))
+            self._sources.append("")
             self._refresh_view()
             part_note = f" (часть {len(self._files)})" if len(self._files) > 1 else ""
             self._set_feedback(f"Вставлен скриншот из буфера: {out_path.name}{part_note}")
@@ -407,6 +442,11 @@ class FigureSlotCard(BaseSlotCard):
         if row < 0 or target < 0 or target >= len(self._files):
             return
         self._files[row], self._files[target] = self._files[target], self._files[row]
+        if row < len(self._sources) and target < len(self._sources):
+            self._sources[row], self._sources[target] = (
+                self._sources[target],
+                self._sources[row],
+            )
         self._refresh_view()
         self.list_widget.setCurrentRow(target)
         self.changed.emit()
@@ -415,6 +455,8 @@ class FigureSlotCard(BaseSlotCard):
         row = self.list_widget.currentRow()
         if 0 <= row < len(self._files):
             self._files.pop(row)
+            if row < len(self._sources):
+                self._sources.pop(row)
             self._refresh_view()
             self.changed.emit()
 
@@ -422,6 +464,7 @@ class FigureSlotCard(BaseSlotCard):
         if not self._files:
             return
         self._files.clear()
+        self._sources.clear()
         self._refresh_view()
         self.changed.emit()
 
@@ -511,12 +554,52 @@ class FigureSlotCard(BaseSlotCard):
             self.list_widget.setCurrentRow(index)
         self.edit_image_at(index)
 
+    def append_managed_file(self, path: str | Path) -> None:
+        """Добавить сгенерированный/управляемый рисунок (например, график) без привязки к диску."""
+        self._files.append(str(Path(path).resolve()))
+        self._sources.append("")
+        self._refresh_view()
+        self.changed.emit()
+
 
 class ListingSlotCard(BaseSlotCard):
-    """Карточка слота внешнего файла кода/данных (1 файл)."""
+    """Карточка слота внешнего файла кода/данных (1 файл, возможно несколько диапазонов)."""
 
-    def __init__(self, index: int, block: DocBlock, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        index: int,
+        block: DocBlock,
+        parent: QWidget | None = None,
+        *,
+        related_blocks: Sequence[DocBlock] | None = None,
+    ) -> None:
         super().__init__(index, block, "Листинг", parent)
+        self._related_blocks: list[DocBlock] = list(related_blocks) if related_blocks else [block]
+
+        # Если файл используется в нескольких листингах или со срезом строк — показываем сводку
+        usage_parts: list[str] = []
+        has_ranges = False
+        for blk in self._related_blocks:
+            rng = str(blk.meta.get("line_range_raw") or "").strip()
+            if rng:
+                has_ranges = True
+                usage_parts.append(f"Листинг {blk.number} (стр. {rng})")
+            else:
+                usage_parts.append(f"Листинг {blk.number} (весь файл)")
+
+        if len(self._related_blocks) > 1:
+            file_hint = str(block.meta.get("file_hint") or "").strip()
+            if file_hint:
+                self.title_label.setText(f"#{index}  Исходник: {file_hint}")
+            usage_lbl = QLabel("Используется в: " + ", ".join(usage_parts))
+            usage_lbl.setObjectName("MutedLabel")
+            usage_lbl.setWordWrap(True)
+            self._root.addWidget(usage_lbl)
+        elif has_ranges:
+            rng = str(block.meta.get("line_range_raw") or "").strip()
+            range_lbl = QLabel(f"Диапазон строк: {rng}")
+            range_lbl.setObjectName("MutedLabel")
+            self._root.addWidget(range_lbl)
 
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -548,6 +631,7 @@ class ListingSlotCard(BaseSlotCard):
         if not path:
             return
         self._files = [path]
+        self._sources = [str(Path(path).resolve())]
         self._refresh_view()
         self.changed.emit()
 
@@ -555,6 +639,7 @@ class ListingSlotCard(BaseSlotCard):
         if not self._files:
             return
         self._files.clear()
+        self._sources.clear()
         self._refresh_view()
         self.changed.emit()
 
@@ -577,6 +662,8 @@ class ListingSlotCard(BaseSlotCard):
 
 class TableSlotCard(BaseSlotCard):
     """Карточка слота внешней таблицы (.xlsx/.csv, Google Sheets, буфер обмена)."""
+
+    chart_requested = Signal(str)
 
     def __init__(
         self,
@@ -601,12 +688,19 @@ class TableSlotCard(BaseSlotCard):
         self.clipboard_btn = QPushButton("Вставить из буфера обмена")
         self.clipboard_btn.clicked.connect(self._on_load_clipboard)
 
+        self.chart_btn = QPushButton("Построить график")
+        self.chart_btn.setToolTip(
+            "Открыть конструктор академического графика (300 DPI) по данным этой таблицы"
+        )
+        self.chart_btn.clicked.connect(lambda: self.chart_requested.emit(self.slot_id))
+
         self.clear_btn = QPushButton("Очистить")
         self.clear_btn.clicked.connect(self._on_clear)
 
         btn_row.addWidget(self.file_btn)
         btn_row.addWidget(self.gsheets_btn)
         btn_row.addWidget(self.clipboard_btn)
+        btn_row.addWidget(self.chart_btn)
         btn_row.addWidget(self.clear_btn)
         btn_row.addStretch(1)
         self._root.addLayout(btn_row)
@@ -654,6 +748,7 @@ class TableSlotCard(BaseSlotCard):
             self._show_error("Файл не содержит строк таблицы.")
             return False
         self._files = [str(path)]
+        self._sources = [str(path.resolve())]
         self._preview_rows = rows
         self._refresh_view()
         self.changed.emit()
@@ -680,6 +775,7 @@ class TableSlotCard(BaseSlotCard):
             return False
         csv_path = _save_table_csv(rows, self.slot_id, "gsheets", self._imported_dir)
         self._files = [str(csv_path)]
+        self._sources = [""]
         self._preview_rows = rows
         self._refresh_view()
         self.changed.emit()
@@ -701,6 +797,7 @@ class TableSlotCard(BaseSlotCard):
             return False
         csv_path = _save_table_csv(rows, self.slot_id, "clipboard", self._imported_dir)
         self._files = [str(csv_path)]
+        self._sources = [""]
         self._preview_rows = rows
         self._refresh_view()
         self.changed.emit()
@@ -710,9 +807,17 @@ class TableSlotCard(BaseSlotCard):
         if not self._files and not self._preview_rows:
             return
         self._files.clear()
+        self._sources.clear()
         self._preview_rows.clear()
         self._refresh_view()
         self.changed.emit()
+
+    def reload_preview(self) -> None:
+        self._preview_rows = []
+        self._refresh_view()
+
+    def preview_rows(self) -> Table:
+        return [list(r) for r in self._preview_rows]
 
     def _show_error(self, message: str) -> None:
         set_badge_style(self.status_badge, "error", "Ошибка импорта")
@@ -750,6 +855,7 @@ class TableSlotCard(BaseSlotCard):
         self.clear_btn.setEnabled(bool(self._files))
         if not self._files:
             self._preview_rows = []
+            self.chart_btn.setEnabled(False)
             self.preview_table.setVisible(False)
             self.info_label.setText("Таблица не загружена")
             set_badge_style(self.status_badge, "warning", "Не заполнен")
@@ -759,6 +865,7 @@ class TableSlotCard(BaseSlotCard):
         path = Path(self._files[0])
         if not path.is_file():
             self._preview_rows = []
+            self.chart_btn.setEnabled(False)
             self.preview_table.setVisible(False)
             self.info_label.setText(f"Файл не найден: {path}")
             set_badge_style(self.status_badge, "error", "Файл не найден")
@@ -770,6 +877,7 @@ class TableSlotCard(BaseSlotCard):
 
         total_rows = len(self._preview_rows)
         total_cols = max((len(r) for r in self._preview_rows), default=0)
+        self.chart_btn.setEnabled(total_rows >= 2 and total_cols >= 2)
         self.info_label.setText(f"{path.name}  ({total_rows} строк × {total_cols} столбцов)")
         set_badge_style(self.status_badge, "ok", f"{total_rows}×{total_cols}")
         self._update_card_border(True)
@@ -781,6 +889,7 @@ class AssetsPanel(QWidget):
 
     assets_changed = Signal()
     status_message = Signal(str)
+    insert_figure_placeholder_requested = Signal(str, str)  # (caption, png_path)
 
     def __init__(
         self,
@@ -793,6 +902,8 @@ class AssetsPanel(QWidget):
         self._pasted_images_dir = pasted_images_dir
         self._cards: dict[str, BaseSlotCard] = {}
         self._active_slot_id: str | None = None
+        self._file_hashes: dict[str, str] = {}
+        self._current_doc: ReportDocument | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -804,6 +915,19 @@ class AssetsPanel(QWidget):
         self.summary_label = QLabel("Слоты вложений появятся после разбора текста отчёта.")
         self.summary_label.setObjectName("SectionHint")
 
+        self.refresh_from_disk_btn = QPushButton("Обновить вложения с диска")
+        self.refresh_from_disk_btn.setToolTip(
+            "Перечитать изменившиеся файлы кода, таблиц и картинок по их исходным путям на диске "
+            "(отредактированные скриншоты не перезатираются)."
+        )
+        self.refresh_from_disk_btn.clicked.connect(self.refresh_from_disk)
+
+        self.chart_from_md_btn = QPushButton("Построить график из таблицы текста...")
+        self.chart_from_md_btn.setToolTip(
+            "Выбрать Markdown-таблицу из вкладки «Текст отчёта» и построить академический график (300 DPI)"
+        )
+        self.chart_from_md_btn.clicked.connect(self.open_chart_from_markdown_tables)
+
         self.open_editor_on_paste_check = QCheckBox("Открывать редактор после Ctrl+V")
         self.open_editor_on_paste_check.setChecked(False)
         self.open_editor_on_paste_check.setToolTip(
@@ -814,6 +938,8 @@ class AssetsPanel(QWidget):
         self.counter_badge = QLabel("Слотов: 0")
         set_badge_style(self.counter_badge, "neutral")
         header.addWidget(self.summary_label, 1)
+        header.addWidget(self.refresh_from_disk_btn)
+        header.addWidget(self.chart_from_md_btn)
         header.addWidget(self.open_editor_on_paste_check)
         header.addWidget(self.counter_badge)
         root.addLayout(header)
@@ -845,8 +971,15 @@ class AssetsPanel(QWidget):
         self,
         doc: ReportDocument,
         assets: Mapping[str, Sequence[str]] | None = None,
+        asset_sources: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         existing = dict(assets) if assets is not None else self.get_assets()
+        existing_sources = (
+            dict(asset_sources)
+            if asset_sources is not None
+            else self.get_asset_sources()
+        )
+        self._current_doc = doc
         self._clear_cards()
 
         slot_blocks = [
@@ -868,7 +1001,18 @@ class AssetsPanel(QWidget):
             self._update_summary()
             return
 
-        for idx, block in enumerate(slot_blocks, start=1):
+        # Группируем блоки с одинаковым slot_id (например, разные срезы одного файла кода)
+        grouped_order: list[str] = []
+        grouped_blocks: dict[str, list[DocBlock]] = {}
+        for blk in slot_blocks:
+            if blk.slot_id not in grouped_blocks:
+                grouped_order.append(blk.slot_id)
+                grouped_blocks[blk.slot_id] = []
+            grouped_blocks[blk.slot_id].append(blk)
+
+        for idx, slot_id in enumerate(grouped_order, start=1):
+            blocks_for_slot = grouped_blocks[slot_id]
+            block = blocks_for_slot[0]
             if block.block_type == BlockType.FIGURE:
                 card: BaseSlotCard = FigureSlotCard(
                     idx,
@@ -879,18 +1023,30 @@ class AssetsPanel(QWidget):
                 )
                 card.status_message.connect(self.status_message.emit)
             elif block.block_type == BlockType.EXTERNAL_LISTING:
-                card = ListingSlotCard(idx, block, self.container)
+                card = ListingSlotCard(
+                    idx,
+                    block,
+                    self.container,
+                    related_blocks=blocks_for_slot,
+                )
             else:
-                card = TableSlotCard(idx, block, self._imported_dir, self.container)
+                table_card = TableSlotCard(idx, block, self._imported_dir, self.container)
+                table_card.chart_requested.connect(self.open_chart_for_table_slot)
+                card = table_card
 
             if block.slot_id in existing:
-                card.set_files(existing[block.slot_id], emit_signal=False)
+                card.set_files(
+                    existing[block.slot_id],
+                    sources=existing_sources.get(block.slot_id),
+                    emit_signal=False,
+                )
             card.changed.connect(self._on_card_changed)
             card.activated.connect(self.set_active_slot)
             self._cards[block.slot_id] = card
             self.cards_layout.addWidget(card)
 
         self.cards_layout.addStretch(1)
+        self._snapshot_file_hashes()
         self._update_summary()
 
     def set_active_slot(self, slot_id: str | None) -> None:
@@ -935,9 +1091,43 @@ class AssetsPanel(QWidget):
         self.focus_slot(target.slot_id)
         return target.paste_from_clipboard()
 
+    def _snapshot_file_hashes(self) -> None:
+        self._file_hashes.clear()
+        for slot_id, card in self._cards.items():
+            for idx, path_str in enumerate(card.files()):
+                digest = compute_file_hash(path_str)
+                if digest is not None:
+                    self._file_hashes[f"{slot_id}::{idx}::{path_str}"] = digest
+
     def _on_card_changed(self) -> None:
+        self._snapshot_file_hashes()
         self._update_summary()
         self.assets_changed.emit()
+
+    def refresh_from_disk(self) -> AssetRefreshSummary:
+        """Перечитать изменившиеся файлы вложений по их исходным путям на диске."""
+        current_assets = self.get_assets()
+        current_sources = self.get_asset_sources()
+        new_assets, summary = refresh_assets_from_disk(
+            current_assets,
+            current_sources,
+            file_hashes=self._file_hashes,
+        )
+        for slot_id in summary.updated_slots:
+            card = self._cards.get(slot_id)
+            if card is None:
+                continue
+            card.set_files(
+                new_assets.get(slot_id, []),
+                sources=current_sources.get(slot_id),
+                emit_signal=False,
+            )
+            card.reload_preview()
+        self._update_summary()
+        self.status_message.emit(summary.format_summary())
+        if summary.updated > 0:
+            self.assets_changed.emit()
+        return summary
 
     def _update_summary(self) -> None:
         total = len(self._cards)
@@ -961,9 +1151,26 @@ class AssetsPanel(QWidget):
     def get_assets(self) -> dict[str, list[str]]:
         return {slot_id: card.files() for slot_id, card in self._cards.items() if card.files()}
 
-    def set_assets(self, assets: Mapping[str, Sequence[str]]) -> None:
+    def get_asset_sources(self) -> dict[str, list[str]]:
+        result: dict[str, list[str]] = {}
         for slot_id, card in self._cards.items():
-            card.set_files(assets.get(slot_id, []), emit_signal=False)
+            srcs = card.sources()
+            if any(srcs):
+                result[slot_id] = srcs
+        return result
+
+    def set_assets(
+        self,
+        assets: Mapping[str, Sequence[str]],
+        asset_sources: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
+        for slot_id, card in self._cards.items():
+            card.set_files(
+                assets.get(slot_id, []),
+                sources=asset_sources.get(slot_id) if asset_sources is not None else None,
+                emit_signal=False,
+            )
+        self._snapshot_file_hashes()
         self._update_summary()
 
     def slot_count(self) -> int:
@@ -971,3 +1178,94 @@ class AssetsPanel(QWidget):
 
     def slot_cards(self) -> dict[str, BaseSlotCard]:
         return dict(self._cards)
+
+    # ------------------------------------------------------------------
+    # Конструктор академических графиков (строго ручной запуск)
+    # ------------------------------------------------------------------
+
+    def _list_figure_slots(self) -> list[tuple[str, str]]:
+        return [
+            (slot_id, card.title_label.text())
+            for slot_id, card in self._cards.items()
+            if isinstance(card, FigureSlotCard)
+        ]
+
+    def _run_chart_dialog(self, rows: Table, source_name: str) -> Path | None:
+        dialog = ChartBuilderDialog(
+            rows,
+            source_name=source_name,
+            figure_slots=self._list_figure_slots(),
+            pasted_images_dir=self._pasted_images_dir,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        saved_path = dialog.saved_png_path()
+        if saved_path is None:
+            return None
+
+        target_slot_id = dialog.selected_target_slot_id()
+        if target_slot_id and target_slot_id in self._cards:
+            card = self._cards[target_slot_id]
+            if isinstance(card, FigureSlotCard):
+                card.append_managed_file(saved_path)
+                self.focus_slot(target_slot_id)
+                self.status_message.emit(
+                    f"График сохранён (300 DPI) и прикреплён к «{card.title_label.text()}»"
+                )
+                return saved_path
+
+        caption = dialog.new_figure_caption()
+        self.insert_figure_placeholder_requested.emit(caption, str(saved_path))
+        return saved_path
+
+    def open_chart_for_table_slot(self, slot_id: str) -> Path | None:
+        card = self._cards.get(slot_id)
+        if not isinstance(card, TableSlotCard):
+            return None
+        rows = card.preview_rows()
+        if len(rows) < 2:
+            QMessageBox.information(
+                self,
+                "Построение графика",
+                "Сначала загрузите таблицу с заголовками и числовыми данными.",
+            )
+            return None
+        source_name = card.block.caption or f"Таблица {card.block.number}".strip()
+        return self._run_chart_dialog(rows, source_name)
+
+    def open_chart_from_markdown_tables(self) -> Path | None:
+        if self._current_doc is None:
+            QMessageBox.information(
+                self,
+                "График из таблицы текста",
+                "Сначала разберите текст отчёта на вкладке «Текст отчёта».",
+            )
+            return None
+        md_tables = extract_markdown_tables(self._current_doc)
+        if not md_tables:
+            QMessageBox.information(
+                self,
+                "График из таблицы текста",
+                "В разобранном Markdown-тексте не найдено таблиц.",
+            )
+            return None
+
+        if len(md_tables) == 1:
+            chosen = md_tables[0]
+        else:
+            labels = [t.display_label for t in md_tables]
+            selected_label, ok = QInputDialog.getItem(
+                self,
+                "Выбор таблицы из текста отчёта",
+                "Выберите Markdown-таблицу для построения графика:",
+                labels,
+                0,
+                False,
+            )
+            if not ok or not selected_label:
+                return None
+            chosen = next((t for t in md_tables if t.display_label == selected_label), md_tables[0])
+
+        source_name = chosen.caption or f"Таблица {chosen.number}".strip()
+        return self._run_chart_dialog(chosen.rows, source_name)

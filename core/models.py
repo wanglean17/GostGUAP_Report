@@ -151,6 +151,8 @@ class ReportOptions:
     section_page_breaks: bool = False
     table_continuation: bool = False
     table_continuation_align: str = "left"  # "left" | "right"
+    code_soft_wrap: bool = True
+    code_wrap_width: int = 86
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -166,6 +168,8 @@ class ReportOptions:
             "section_page_breaks": self.section_page_breaks,
             "table_continuation": self.table_continuation,
             "table_continuation_align": self.table_continuation_align,
+            "code_soft_wrap": self.code_soft_wrap,
+            "code_wrap_width": self.code_wrap_width,
         }
 
     @classmethod
@@ -177,6 +181,14 @@ class ReportOptions:
         def _pick(key: str, valid: set[str], default: str) -> str:
             val = str(data.get(key, default))
             return val if val in valid else default
+
+        raw_wrap_width = data.get("code_wrap_width", defaults.code_wrap_width)
+        try:
+            wrap_width = int(raw_wrap_width)
+        except (TypeError, ValueError):
+            wrap_width = defaults.code_wrap_width
+        if not (40 <= wrap_width <= 200):
+            wrap_width = defaults.code_wrap_width
 
         return cls(
             include_toc=bool(data.get("include_toc", defaults.include_toc)),
@@ -215,6 +227,10 @@ class ReportOptions:
                 _VALID_TABLE_CONTINUATION_ALIGNS,
                 defaults.table_continuation_align,
             ),
+            code_soft_wrap=bool(
+                data.get("code_soft_wrap", defaults.code_soft_wrap)
+            ),
+            code_wrap_width=wrap_width,
         )
 
 
@@ -364,16 +380,22 @@ class ProjectDraft:
     options: ReportOptions = field(default_factory=ReportOptions)
     markdown: str = ""
     assets: dict[str, list[str]] = field(default_factory=dict)
+    asset_sources: dict[str, list[str]] = field(default_factory=dict)
     version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "version": self.version,
             "title": self.title.to_dict(),
             "options": self.options.to_dict(),
             "markdown": self.markdown,
             "assets": {k: list(v) for k, v in self.assets.items()},
         }
+        if self.asset_sources:
+            payload["asset_sources"] = {
+                k: list(v) for k, v in self.asset_sources.items()
+            }
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> ProjectDraft:
@@ -388,10 +410,19 @@ class ProjectDraft:
                 normalized_assets[str(key)] = [str(item) for item in value]
             else:
                 normalized_assets[str(key)] = []
+        raw_sources = data.get("asset_sources") or {}
+        normalized_sources: dict[str, list[str]] = {}
+        if isinstance(raw_sources, dict):
+            for key, value in raw_sources.items():
+                if isinstance(value, str):
+                    normalized_sources[str(key)] = [value]
+                elif isinstance(value, list):
+                    normalized_sources[str(key)] = [str(item) for item in value]
         return cls(
             version=int(data.get("version", 1)),
             title=TitleData.from_dict(data.get("title")),
             options=ReportOptions.from_dict(data.get("options")),
             markdown=str(data.get("markdown", "")),
             assets=normalized_assets,
+            asset_sources=normalized_sources,
         )

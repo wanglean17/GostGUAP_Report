@@ -7,11 +7,15 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -34,6 +38,11 @@ WD_LINE_SPACE_1PT5 = 1
 
 MAX_SPLITS_PER_TABLE = 20
 DEFAULT_LIBREOFFICE_TIMEOUT = 90
+DEFAULT_WORD_TIMEOUT = 60.0
+
+
+class WordTimeoutError(TimeoutError):
+    """Raised when a hidden MS Word COM process exceeds its watchdog timeout."""
 
 _TABLE_CAPTION_RE = re.compile(
     r"^Таблица\s+([A-Za-zА-Яа-я0-9]+(?:\.[A-Za-zА-Яа-я0-9]+)*)(?:\s*(?:[–—-].*)?)?$",
@@ -514,18 +523,158 @@ def _split_long_tables_in_word(
     return total_splits
 
 
+# ---------------------------------------------------------------------------
+# Целевой PID-watchdog для скрытых процессов WINWORD.EXE (Windows WinAPI)
+# ---------------------------------------------------------------------------
+
+_TH32CS_SNAPPROCESS = 0x00000002
+_PROCESS_TERMINATE = 0x0001
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def _get_visible_titled_pids() -> set[int]:
+    """Вернуть PID процессов, имеющих видимое окно с непустым заголовком."""
+    if sys.platform != "win32":
+        return set()
+    visible_pids: set[int] = set()
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    visible_pids.add(int(pid.value))
+            return True
+
+        user32.EnumWindows(enum_proc_type(_cb), 0)
+    except Exception:  # noqa: BLE001
+        return set()
+    return visible_pids
+
+
+def _list_winword_pids() -> set[int]:
+    """Вернуть все PID запущенных процессов WINWORD.EXE через Toolhelp32."""
+    if sys.platform != "win32":
+        return set()
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    pids: set[int] = set()
+    try:
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == _INVALID_HANDLE_VALUE:
+            return set()
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == "winword.exe":
+                    pids.add(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+    except Exception:  # noqa: BLE001
+        return set()
+    return pids
+
+
+def _list_hidden_word_pids() -> set[int]:
+    """Вернуть PID только скрытых процессов WINWORD.EXE (без видимого окна с заголовком)."""
+    return _list_winword_pids() - _get_visible_titled_pids()
+
+
+def _get_pid_from_hwnd(hwnd: int) -> int | None:
+    """Получить PID процесса по HWND окна Windows."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value) if pid.value else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _terminate_pid(pid: int) -> bool:
+    """Принудительно завершить конкретный процесс по его PID (без затрагивания других)."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _resolve_spawned_word_pid(
+    word: Any,
+    pids_before: set[int],
+    pids_after: set[int],
+    hwnd_pid_resolver: Callable[[int], int | None],
+) -> int | None:
+    """Определить PID именно порождённого скрытого экземпляра Word."""
+    new_pids = pids_after - pids_before
+    hwnd_pid: int | None = None
+    try:
+        hwnd = getattr(word, "Hwnd", None)
+        if isinstance(hwnd, int) and hwnd > 0:
+            hwnd_pid = hwnd_pid_resolver(hwnd)
+    except Exception:  # noqa: BLE001
+        hwnd_pid = None
+
+    if hwnd_pid is not None and hwnd_pid in new_pids:
+        return hwnd_pid
+    if len(new_pids) == 1:
+        return next(iter(new_pids))
+    if hwnd_pid is not None and hwnd_pid not in pids_before:
+        return hwnd_pid
+    if new_pids:
+        return max(new_pids)
+    return None
+
+
 def postprocess_with_word(
     docx_path: Path,
     options: ReportOptions,
     *,
     pdf_output_path: Path | None = None,
     modify_docx: bool = True,
+    timeout: float = DEFAULT_WORD_TIMEOUT,
     status_callback: Callable[[str], None] | None = None,
     _com_provider: Callable[[], tuple[Any, Any]] | None = None,
+    _pid_lister: Callable[[], set[int]] | None = None,
+    _pid_terminator: Callable[[int], bool] | None = None,
+    _hwnd_pid_resolver: Callable[[int], int | None] | None = None,
 ) -> PostprocessResult:
     """Выполнить постобработку .docx через MS Word COM и опционально экспортировать PDF.
 
     Вызывать из фонового потока (использует CoInitialize / CoUninitialize).
+    При превышении ``timeout`` принудительно завершает только порождённый PID
+    скрытого Word и оставляет исходный ``.docx`` нетронутым.
     """
     docx_abs = Path(docx_path).resolve()
     if _com_provider is not None:
@@ -536,18 +685,59 @@ def postprocess_with_word(
             raise RuntimeError("MS Word COM недоступен (pywin32 не установлен).")
         pythoncom, win32_client = modules
 
+    pid_lister = _pid_lister if _pid_lister is not None else _list_hidden_word_pids
+    pid_terminator = _pid_terminator if _pid_terminator is not None else _terminate_pid
+    hwnd_resolver = (
+        _hwnd_pid_resolver if _hwnd_pid_resolver is not None else _get_pid_from_hwnd
+    )
+
     warnings: list[str] = []
     tables_split = 0
     toc_updated = False
     exported_pdf: Path | None = None
 
+    # При modify_docx=True работаем с временной копией, чтобы исходный .docx не пострадал при зависании
+    work_docx = docx_abs
+    temp_work_copy: Path | None = None
+    if modify_docx and docx_abs.is_file():
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".gostguap_word_",
+            suffix=".docx",
+            dir=str(docx_abs.parent),
+        )
+        os.close(fd)
+        temp_work_copy = Path(tmp_name)
+        shutil.copy2(docx_abs, temp_work_copy)
+        work_docx = temp_work_copy
+
     word = None
     doc = None
+    target_pid_box: list[int | None] = [None]
+    timed_out = threading.Event()
+    timer: threading.Timer | None = None
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        pid = target_pid_box[0]
+        if pid is not None:
+            pid_terminator(pid)
+
     pythoncom.CoInitialize()
     try:
         if status_callback:
             status_callback("Запуск Microsoft Word в фоновом режиме...")
+        pids_before = set(pid_lister())
         word = win32_client.DispatchEx("Word.Application")
+        pids_after = set(pid_lister())
+        target_pid_box[0] = _resolve_spawned_word_pid(
+            word, pids_before, pids_after, hwnd_resolver
+        )
+
+        if timeout > 0:
+            timer = threading.Timer(timeout, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
         word.Visible = False
         word.DisplayAlerts = WD_ALERTS_NONE
         try:
@@ -562,7 +752,7 @@ def postprocess_with_word(
                 else "Открытие документа в MS Word для экспорта PDF..."
             )
         doc = word.Documents.Open(
-            str(docx_abs),
+            str(work_docx),
             ConfirmConversions=False,
             ReadOnly=not modify_docx,
             AddToRecentFiles=False,
@@ -591,6 +781,19 @@ def postprocess_with_word(
             doc.SaveAs2(str(pdf_abs), FileFormat=WD_FORMAT_PDF)
             exported_pdf = pdf_abs
 
+        if timed_out.is_set():
+            raise WordTimeoutError(
+                f"MS Word превысил таймаут ({timeout:g} с) и был принудительно завершён."
+            )
+
+        # Закрываем документ до атомарной замены исходного .docx
+        doc.Close(SaveChanges=False)
+        doc = None
+
+        if temp_work_copy is not None and temp_work_copy.is_file():
+            os.replace(temp_work_copy, docx_abs)
+            temp_work_copy = None
+
         return PostprocessResult(
             docx_path=docx_abs,
             pdf_path=exported_pdf,
@@ -599,16 +802,32 @@ def postprocess_with_word(
             tables_split=tables_split,
             warnings=warnings,
         )
+    except WordTimeoutError:
+        raise
+    except Exception as exc:
+        if timed_out.is_set():
+            raise WordTimeoutError(
+                f"MS Word превысил таймаут ({timeout:g} с) и был принудительно завершён."
+            ) from exc
+        raise
     finally:
-        if doc is not None:
+        if timer is not None:
+            timer.cancel()
+        if not timed_out.is_set():
+            if doc is not None:
+                try:
+                    doc.Close(SaveChanges=False)
+                except Exception:  # noqa: BLE001
+                    pass
+            if word is not None:
+                try:
+                    word.Quit()
+                except Exception:  # noqa: BLE001
+                    pass
+        if temp_work_copy is not None:
             try:
-                doc.Close(SaveChanges=False)
-            except Exception:  # noqa: BLE001
-                pass
-        if word is not None:
-            try:
-                word.Quit()
-            except Exception:  # noqa: BLE001
+                temp_work_copy.unlink(missing_ok=True)
+            except OSError:
                 pass
         try:
             pythoncom.CoUninitialize()
@@ -680,13 +899,14 @@ def postprocess_docx(
     use_word_postprocess: bool = True,
     export_pdf: bool = True,
     pdf_output_dir: Path | None = None,
+    word_timeout: float = DEFAULT_WORD_TIMEOUT,
     status_callback: Callable[[str], None] | None = None,
 ) -> PostprocessResult:
     """Выполнить опциональную постобработку .docx и/или экспорт PDF с мягким fallback.
 
-    При сбое MS Word COM исходный .docx остаётся нетронутым, в ``warnings``
-    добавляется предупреждение, и при наличии LibreOffice выполняется
-    автоматический fallback на LibreOffice для генерации PDF.
+    При сбое или таймауте MS Word COM исходный .docx остаётся нетронутым,
+    в ``warnings`` добавляется предупреждение, и при наличии LibreOffice
+    выполняется автоматический fallback на LibreOffice для генерации PDF.
     """
     docx_abs = Path(docx_path).resolve()
     status = backend_status if backend_status is not None else detect_office_backend()
@@ -705,7 +925,13 @@ def postprocess_docx(
                     docx_abs,
                     options,
                     pdf_output_path=pdf_target if export_pdf else None,
+                    timeout=word_timeout,
                     status_callback=status_callback,
+                )
+            except WordTimeoutError as exc:
+                warnings.append(
+                    f"Превышен таймаут MS Word ({exc}). "
+                    "Исходный .docx сохранён без изменений."
                 )
             except Exception as exc:  # noqa: BLE001
                 warnings.append(
@@ -720,9 +946,14 @@ def postprocess_docx(
                     options,
                     pdf_output_path=pdf_target,
                     modify_docx=False,
+                    timeout=word_timeout,
                     status_callback=status_callback,
                 )
                 return res
+            except WordTimeoutError as exc:
+                warnings.append(
+                    f"Превышен таймаут экспорта PDF через MS Word ({exc})."
+                )
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"Не удалось экспортировать PDF через MS Word ({exc}).")
 

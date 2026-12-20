@@ -368,6 +368,7 @@ class MainWindow(QMainWindow):
         self.include_toc_check = self.options_widget.include_toc_check
         self.include_references_check = self.options_widget.include_references_check
         self.syntax_highlight_check = self.options_widget.syntax_highlight_check
+        self.code_soft_wrap_check = self.options_widget.code_soft_wrap_check
         self.title_header_mode_combo = self.options_widget.title_header_mode_combo
         self.numbering_mode_combo = self.options_widget.numbering_mode_combo
         self.bullet_style_combo = self.options_widget.bullet_style_combo
@@ -474,6 +475,9 @@ class MainWindow(QMainWindow):
         )
         self.assets_panel.assets_changed.connect(self._refresh_validation)
         self.assets_panel.status_message.connect(self._show_status_message)
+        self.assets_panel.insert_figure_placeholder_requested.connect(
+            self._on_insert_chart_figure_slot
+        )
         return self.assets_panel
 
     def _build_export_tab(self) -> QWidget:
@@ -770,6 +774,7 @@ class MainWindow(QMainWindow):
         text = self.markdown_edit.toPlainText()
         work_num = self.title_form.get_title_data().work_number or "1"
         existing_assets = self.assets_panel.get_assets()
+        existing_sources = self.assets_panel.get_asset_sources()
 
         result = parse_markdown(text, work_num=work_num)
         result.document.title = self.title_form.get_title_data()
@@ -778,7 +783,9 @@ class MainWindow(QMainWindow):
 
         self.title_form.set_title_hints(result.title_hints)
         self._populate_structure_tree(result)
-        self.assets_panel.set_document(result.document, existing_assets)
+        self.assets_panel.set_document(
+            result.document, existing_assets, existing_sources
+        )
 
         blocks_count = len(result.document.blocks)
         slots_count = len(result.document.slots)
@@ -937,6 +944,37 @@ class MainWindow(QMainWindow):
             return
         self.markdown_edit.setPlainText(text)
         self.parse_current_markdown()
+
+    def _on_insert_chart_figure_slot(self, caption: str, png_path: str) -> None:
+        """Вставить новый плейсхолдер рисунка в Markdown, переразобрать и прикрепить график."""
+        doc = self.current_document()
+        existing_figs = (
+            sum(1 for b in doc.blocks if b.block_type == BlockType.FIGURE)
+            if doc is not None
+            else 0
+        )
+        next_num = existing_figs + 1
+        placeholder = f"[ВСТАВИТЬ СКРИНШОТ — Рисунок {next_num} – {caption}]"
+
+        cur_text = self.markdown_edit.toPlainText().rstrip()
+        new_text = f"{cur_text}\n\n{placeholder}\n" if cur_text else f"{placeholder}\n"
+        self.markdown_edit.setPlainText(new_text)
+
+        result = self.parse_current_markdown()
+        figure_slots = [
+            b.slot_id for b in result.document.blocks if b.block_type == BlockType.FIGURE
+        ]
+        if figure_slots:
+            new_slot_id = figure_slots[-1]
+            card = self.assets_panel.slot_cards().get(new_slot_id)
+            if card is not None and hasattr(card, "append_managed_file"):
+                card.append_managed_file(png_path)
+                self.assets_panel.focus_slot(new_slot_id)
+        self._refresh_validation()
+        self.statusBar().showMessage(
+            f"График сохранён (300 DPI) и добавлен как Рисунок {next_num}",
+            5000,
+        )
 
     def _on_clear_markdown(self) -> None:
         self.markdown_edit.clear()
@@ -1404,6 +1442,7 @@ class MainWindow(QMainWindow):
             options=self.get_report_options(),
             markdown=self.markdown_edit.toPlainText(),
             assets=self.assets_panel.get_assets(),
+            asset_sources=self.assets_panel.get_asset_sources(),
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -1432,7 +1471,11 @@ class MainWindow(QMainWindow):
             self._parse_result = result
             self.title_form.set_title_hints(result.title_hints)
             self._populate_structure_tree(result)
-            self.assets_panel.set_document(result.document, draft.assets)
+            self.assets_panel.set_document(
+                result.document,
+                draft.assets,
+                draft.asset_sources,
+            )
             set_badge_style(
                 self.parse_status_badge,
                 "ok" if result.document.blocks else "warning",

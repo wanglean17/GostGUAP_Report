@@ -31,6 +31,137 @@ from pygments.util import ClassNotFound
 CODE_FONT = "Courier New"
 CODE_SIZE_PT = 10
 TAB_AS_SPACES = 4
+DEFAULT_CODE_WRAP_WIDTH = 86
+_WRAP_DELIMITERS = frozenset(",;()[]{}.=+-*/:")
+
+
+def validate_line_range(
+    total_lines: int | None,
+    line_start: int | None,
+    line_end: int | None,
+) -> str | None:
+    """Проверить 1-based включительный диапазон строк. Возвращает текст ошибки или None."""
+    if line_start is None and line_end is None:
+        return None
+    if line_start is not None and line_start < 1:
+        return f"начальная строка ({line_start}) должна быть не меньше 1"
+    if line_end is not None and line_end < 1:
+        return f"конечная строка ({line_end}) должна быть не меньше 1"
+    if line_start is not None and line_end is not None and line_start > line_end:
+        return f"начальная строка ({line_start}) больше конечной ({line_end})"
+    if total_lines is not None:
+        if total_lines == 0:
+            return "файл пуст (0 строк)"
+        if line_start is not None and line_start > total_lines:
+            return f"начальная строка ({line_start}) превышает число строк файла ({total_lines})"
+        if line_end is not None and line_end > total_lines:
+            return f"конечная строка ({line_end}) превышает число строк файла ({total_lines})"
+    return None
+
+
+def count_code_lines(code: str) -> int:
+    """Подсчитать количество строк в тексте исходного файла (1-based)."""
+    if not code:
+        return 0
+    normalized = code.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return len(lines)
+
+
+def slice_code_lines(
+    code: str,
+    line_start: int | None = None,
+    line_end: int | None = None,
+) -> str:
+    """Вырезать 1-based включительный диапазон строк из исходного текста."""
+    if line_start is None and line_end is None:
+        return code
+    normalized = code.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    err = validate_line_range(len(lines), line_start, line_end)
+    if err is not None:
+        raise ValueError(err)
+    start_idx = (line_start - 1) if line_start is not None else 0
+    end_idx = line_end if line_end is not None else len(lines)
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def _wrap_single_line(line: str, max_width: int) -> list[str]:
+    """Мягко перенести одну строку кода длиной > max_width с отступом продолжения."""
+    if len(line) <= max_width:
+        return [line]
+
+    base_indent = len(line) - len(line.lstrip(" "))
+    cont_indent_len = min(base_indent + TAB_AS_SPACES, max(0, max_width - 20))
+    cont_prefix = " " * cont_indent_len
+
+    result: list[str] = []
+    remaining = line
+    first = True
+
+    while True:
+        prefix = "" if first else cont_prefix
+        avail = max_width - len(prefix)
+        if avail < 10:
+            avail = max_width
+            prefix = ""
+        if len(remaining) <= avail:
+            result.append(prefix + remaining)
+            break
+
+        chunk = remaining[:avail]
+        min_pos = max(1, avail // 3)
+
+        # 1. Ищем последний пробел для чистого переноса
+        cut = chunk.rfind(" ")
+        if cut >= min_pos:
+            head = remaining[:cut].rstrip(" ")
+            tail = remaining[cut + 1 :].lstrip(" ")
+            if head:
+                result.append(prefix + head)
+                remaining = tail
+                first = False
+                if not remaining:
+                    break
+                continue
+
+        # 2. Ищем последний разделитель кода (после него оставляем на текущей строке)
+        delim_cut = -1
+        for idx in range(len(chunk) - 1, min_pos - 1, -1):
+            if chunk[idx] in _WRAP_DELIMITERS:
+                delim_cut = idx + 1
+                break
+        if delim_cut > 0 and delim_cut < len(remaining):
+            result.append(prefix + remaining[:delim_cut])
+            remaining = remaining[delim_cut:].lstrip(" ")
+            first = False
+            if not remaining:
+                break
+            continue
+
+        # 3. Жёсткий перенос по границе
+        result.append(prefix + chunk)
+        remaining = remaining[avail:]
+        first = False
+        if not remaining:
+            break
+
+    return result
+
+
+def soft_wrap_code(code: str, max_width: int = DEFAULT_CODE_WRAP_WIDTH) -> str:
+    """Применить мягкий перенос длинных строк ко всему листингу."""
+    if max_width < 20:
+        return code
+    normalized = code.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " " * TAB_AS_SPACES)
+    out: list[str] = []
+    for line in normalized.split("\n"):
+        out.extend(_wrap_single_line(line, max_width))
+    return "\n".join(out)
 
 # Светлая палитра, читаемая на белой бумаге (RRGGBB). Порядок: от частных к общим.
 PALETTE: list[tuple[object, str]] = [
@@ -81,11 +212,19 @@ def get_lexer(language: str = "", filename: str = "", code: str = "") -> Lexer:
 
 
 def iter_highlighted(
-    code: str, language: str = "", filename: str = "", highlight: bool = True
+    code: str,
+    language: str = "",
+    filename: str = "",
+    highlight: bool = True,
+    *,
+    soft_wrap: bool = False,
+    wrap_width: int = DEFAULT_CODE_WRAP_WIDTH,
 ) -> Iterator[tuple[str, str]]:
     """Итератор ``(текст, цвет RRGGBB)`` с нормализованными переводами строк."""
     code = code.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " " * TAB_AS_SPACES)
     code = code.rstrip("\n")
+    if soft_wrap and wrap_width > 0:
+        code = soft_wrap_code(code, wrap_width)
     if not highlight:
         yield code, DEFAULT_COLOR
         return
@@ -168,13 +307,23 @@ def fill_cell_with_code(
     language: str = "",
     filename: str = "",
     highlight: bool = True,
+    *,
+    soft_wrap: bool = False,
+    wrap_width: int = DEFAULT_CODE_WRAP_WIDTH,
 ) -> None:
     """Заполнить ячейку 1×1 кодом одним абзацем (без хвостового переноса)."""
     paragraph = cell.paragraphs[0]
     for run in list(paragraph.runs):
         run._r.getparent().remove(run._r)
     format_code_paragraph(paragraph)
-    for text, color in iter_highlighted(code, language, filename, highlight):
+    for text, color in iter_highlighted(
+        code,
+        language,
+        filename,
+        highlight,
+        soft_wrap=soft_wrap,
+        wrap_width=wrap_width,
+    ):
         _add_text(paragraph, text, color)
 
 

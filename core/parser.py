@@ -168,6 +168,34 @@ _CAPTION_RE = re.compile(
 )
 _LIST_RE = re.compile(r"^(\s*)([-*+•]|\d+[.)])\s+(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
+_FILE_SLICE_RE = re.compile(
+    r"^(?P<fname>[^\s:][^:\n]*?):(?P<start>\d*)\s*[-–—]\s*(?P<end>\d*)(?:\s+(?P<extra>.*))?$"
+)
+
+
+def _parse_file_slice_hint(rest: str) -> tuple[str, int | None, int | None, str]:
+    """Разобрать подсказку файла с необязательным срезом строк (1-based).
+
+    Примеры:
+      ``main.py`` -> ``("main.py", None, None, "")``
+      ``main.py:15-64`` -> ``("main.py", 15, 64, "15-64")``
+      ``main.py:15-`` -> ``("main.py", 15, None, "15-")``
+      ``main.py:-40`` -> ``("main.py", None, 40, "-40")``
+    """
+    cleaned = rest.strip().strip("`\"'«»")
+    if not cleaned:
+        return "", None, None, ""
+    m = _FILE_SLICE_RE.match(cleaned)
+    if m:
+        raw_start = m.group("start")
+        raw_end = m.group("end")
+        if raw_start or raw_end:
+            fname = m.group("fname").strip().strip("`\"'«»")
+            line_start = int(raw_start) if raw_start else None
+            line_end = int(raw_end) if raw_end else None
+            range_raw = f"{raw_start}-{raw_end}"
+            return fname, line_start, line_end, range_raw
+    return cleaned, None, None, ""
 
 SPECIAL_SECTIONS = {
     "введение": "introduction",
@@ -370,6 +398,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     warning_items: list[ParserWarning] = []
     counters = {"table": 0, "listing": 0, "figure": 0}
     slot_counters = {"figure": 0, "listing": 0, "table": 0}
+    listing_file_slots: dict[str, str] = {}
     para: list[str] = []
     para_lines: list[int] = []
     state: dict[str, Any] = {"last_item": None, "hint": "", "caption": None}
@@ -626,15 +655,42 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     j = i + 1
                 number = auto_number("listing", cap[1] if cap else None)
                 name = cap[2] if cap else ""
-                fm = re.search(r"\.([A-Za-z0-9]+)\b", detail)
+                file_name, line_start, line_end, range_raw = _parse_file_slice_hint(rest)
+                ext_source = file_name or detail
+                fm = re.search(r"\.([A-Za-z0-9]+)\b", ext_source)
                 lang = _LANG_BY_EXT.get(fm.group(1).lower(), "") if fm else ""
-                slot_id = new_slot(
-                    "listing",
-                    f"Листинг {number}" + (f" – {name}" if name else ""),
-                    s,
-                    lang,
-                    source_line=start_line,
-                )
+
+                # Общий slot_id для одного и того же файла исходника (без дублирования во вкладке 3)
+                file_key = file_name.strip().lower() if file_name else ""
+                if file_key and file_key in listing_file_slots:
+                    slot_id = listing_file_slots[file_key]
+                else:
+                    slot_label = (
+                        file_name
+                        if file_name and range_raw
+                        else f"Листинг {number}" + (f" – {name}" if name else "")
+                    )
+                    slot_id = new_slot(
+                        "listing",
+                        slot_label,
+                        s,
+                        lang,
+                        source_line=start_line,
+                    )
+                    if file_key:
+                        listing_file_slots[file_key] = slot_id
+
+                block_meta: dict[str, Any] = {
+                    "auto_caption": cap is None,
+                    "file_hint": file_name or rest,
+                }
+                if line_start is not None:
+                    block_meta["line_start"] = line_start
+                if line_end is not None:
+                    block_meta["line_end"] = line_end
+                if range_raw:
+                    block_meta["line_range_raw"] = range_raw
+
                 end_line = line_nos[min(max(j - 1, i), n - 1)]
                 emit(
                     DocBlock(
@@ -643,7 +699,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         caption=name,
                         slot_id=slot_id,
                         language=lang,
-                        meta={"auto_caption": cap is None, "file_hint": rest},
+                        meta=block_meta,
                         source_line=start_line,
                         source_end_line=end_line,
                     )

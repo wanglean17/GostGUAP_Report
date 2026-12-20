@@ -24,7 +24,11 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from PIL import Image
 
-from core.code_highlighter import fill_cell_with_code, language_from_path
+from core.code_highlighter import (
+    fill_cell_with_code,
+    language_from_path,
+    slice_code_lines,
+)
 from core.formula_omml import (
     fill_numbered_formula_paragraph,
     render_block_math,
@@ -958,6 +962,8 @@ class _Builder:
             language=language,
             filename=filename,
             highlight=self.options.syntax_highlight,
+            soft_wrap=self.options.code_soft_wrap,
+            wrap_width=self.options.code_wrap_width,
         )
         self._mark("listing")
         self.blank()
@@ -966,7 +972,17 @@ class _Builder:
         files = self._require_files(block, "листинг")
         path = files[0]
         language = block.language or language_from_path(path)
-        self.listing(block, _read_text_file(path), language, path.name)
+        code = _read_text_file(path)
+        line_start = block.meta.get("line_start")
+        line_end = block.meta.get("line_end")
+        if line_start is not None or line_end is not None:
+            try:
+                code = slice_code_lines(code, line_start, line_end)
+            except ValueError as exc:
+                raise ReportBuildError(
+                    f"Некорректный диапазон строк для листинга «{path.name}»: {exc}"
+                ) from exc
+        self.listing(block, code, language, path.name)
 
     # -- рисунки -----------------------------------------------------------
 

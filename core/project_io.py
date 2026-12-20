@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import tempfile
+from typing import Mapping, Sequence
 import zipfile
 
 from core.models import ProjectDraft
@@ -59,6 +60,112 @@ class ProjectLoadResult:
     format_version: int = FORMAT_VERSION
     temp_dir: Path | None = None
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AssetRefreshSummary:
+    """Summary of refreshing attached assets from their disk source_path."""
+
+    updated: int = 0
+    unchanged: int = 0
+    missing: int = 0
+    updated_slots: list[str] = field(default_factory=list)
+
+    def format_summary(self) -> str:
+        return (
+            f"Обновлено: {self.updated}, "
+            f"без изменений: {self.unchanged}, "
+            f"исходник на диске не найден: {self.missing}"
+        )
+
+
+def compute_file_hash(path: Path | str) -> str | None:
+    """Return SHA-256 hex digest for an existing file or None."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        return _sha256_file(p)
+    except OSError:
+        return None
+
+
+def refresh_assets_from_disk(
+    assets: Mapping[str, Sequence[str]],
+    asset_sources: Mapping[str, Sequence[str]],
+    *,
+    file_hashes: dict[str, str] | None = None,
+) -> tuple[dict[str, list[str]], AssetRefreshSummary]:
+    """Refresh attached assets whose disk ``source_path`` has changed.
+
+    Entries without a ``source_path`` (for example, clipboard pastes or
+    screenshots modified in the built-in image editor) are never overwritten.
+    """
+    summary = AssetRefreshSummary()
+    updated_assets: dict[str, list[str]] = {
+        slot_id: list(paths) for slot_id, paths in assets.items()
+    }
+    hashes = file_hashes if file_hashes is not None else {}
+
+    for slot_id, paths in updated_assets.items():
+        sources = list(asset_sources.get(slot_id, []))
+        slot_changed = False
+
+        for idx, current_str in enumerate(paths):
+            src_str = sources[idx].strip() if idx < len(sources) else ""
+            if not src_str:
+                continue
+
+            src_path = Path(src_str)
+            if not src_path.is_file():
+                summary.missing += 1
+                continue
+
+            try:
+                src_hash = _sha256_file(src_path)
+            except OSError:
+                summary.missing += 1
+                continue
+
+            cur_path = Path(current_str)
+            same_file = False
+            if cur_path.is_file():
+                try:
+                    same_file = cur_path.resolve() == src_path.resolve()
+                except OSError:
+                    same_file = str(cur_path) == str(src_path)
+
+            hash_key = f"{slot_id}::{idx}::{current_str}"
+
+            if same_file:
+                prev_hash = hashes.get(hash_key)
+                if prev_hash is not None and prev_hash != src_hash:
+                    summary.updated += 1
+                    slot_changed = True
+                else:
+                    summary.unchanged += 1
+                hashes[hash_key] = src_hash
+            else:
+                cur_hash = compute_file_hash(cur_path)
+                if cur_hash != src_hash:
+                    try:
+                        if cur_path.parent.is_dir():
+                            shutil.copy2(src_path, cur_path)
+                        else:
+                            paths[idx] = str(src_path.resolve())
+                    except OSError:
+                        paths[idx] = str(src_path.resolve())
+                    summary.updated += 1
+                    slot_changed = True
+                    hashes[f"{slot_id}::{idx}::{paths[idx]}"] = src_hash
+                else:
+                    summary.unchanged += 1
+                    hashes[hash_key] = src_hash
+
+        if slot_changed:
+            summary.updated_slots.append(slot_id)
+
+    return updated_assets, summary
 
 
 def cleanup_temp_dir(temp_dir: Path | str | None) -> None:
@@ -211,18 +318,23 @@ def save_project_bundle(
     used_arcpaths: set[str] = set()
     files_to_write: list[tuple[Path, str]] = []
     serialized_assets: dict[str, list[str]] = {}
+    serialized_sources: dict[str, list[str]] = {}
 
     for slot_id, paths in draft.assets.items():
         slot_entries: list[str] = []
-        for raw_p in paths:
+        slot_source_entries: list[str] = []
+        raw_sources = draft.asset_sources.get(slot_id, [])
+        for idx, raw_p in enumerate(paths):
             if not raw_p:
                 continue
+            src_hint = raw_sources[idx].strip() if idx < len(raw_sources) else ""
             src = _resolve_source_file(raw_p, resolved_base)
             if not src.is_file():
                 warnings.append(
                     f"Файл не найден и не упакован (слот «{slot_id}»): {raw_p}"
                 )
                 slot_entries.append(raw_p)
+                slot_source_entries.append(src_hint)
                 continue
 
             digest = _sha256_file(src)
@@ -241,10 +353,17 @@ def save_project_bundle(
                 packed_files += 1
 
             slot_entries.append(arcpath)
+            slot_source_entries.append(src_hint)
         serialized_assets[slot_id] = slot_entries
+        if any(slot_source_entries):
+            serialized_sources[slot_id] = slot_source_entries
 
     project_payload = draft.to_dict()
     project_payload["assets"] = serialized_assets
+    if serialized_sources:
+        project_payload["asset_sources"] = serialized_sources
+    else:
+        project_payload.pop("asset_sources", None)
 
     manifest_payload = {
         "format_version": FORMAT_VERSION,

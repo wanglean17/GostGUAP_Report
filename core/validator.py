@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from core.code_highlighter import count_code_lines, validate_line_range
 from core.models import BlockType, DocBlock, ReportDocument, ReportOptions
 
 
@@ -195,6 +196,42 @@ def validate_report(
                                 source_line=b.source_line,
                             )
                         )
+            # Проверка диапазона строк для внешнего листинга
+            if b.block_type == BlockType.EXTERNAL_LISTING:
+                line_start = b.meta.get("line_start")
+                line_end = b.meta.get("line_end")
+                if line_start is not None or line_end is not None:
+                    range_desc = b.meta.get("line_range_raw") or f"{line_start or ''}-{line_end or ''}"
+                    static_err = validate_line_range(None, line_start, line_end)
+                    if static_err is not None:
+                        issues.append(
+                            ValidationIssue(
+                                IssueLevel.ERROR,
+                                f"Некорректный диапазон строк ({range_desc}) для {label}: {static_err}",
+                                idx,
+                                b.slot_id,
+                                target_tab="text",
+                                source_line=b.source_line,
+                            )
+                        )
+                    elif files and Path(files[0]).is_file():
+                        try:
+                            raw_text = Path(files[0]).read_text(encoding="utf-8-sig", errors="replace")
+                            total_lines = count_code_lines(raw_text)
+                            file_err = validate_line_range(total_lines, line_start, line_end)
+                            if file_err is not None:
+                                issues.append(
+                                    ValidationIssue(
+                                        IssueLevel.ERROR,
+                                        f"Диапазон строк ({range_desc}) для {label} выходит за границы файла: {file_err}",
+                                        idx,
+                                        b.slot_id,
+                                        target_tab="text",
+                                        source_line=b.source_line,
+                                    )
+                                )
+                        except OSError:
+                            pass
         # 2. остатки меток
         for t in _block_texts(b):
             if "[ВСТАВИТЬ" in t.upper():

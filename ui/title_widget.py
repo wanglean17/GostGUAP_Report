@@ -424,6 +424,7 @@ class ReportOptionsWidget(QGroupBox):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("Настройки сборки отчёта", parent)
         self._updating = False
+        self._code_wrap_width = 86
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -468,6 +469,10 @@ class ReportOptionsWidget(QGroupBox):
         )
         self.syntax_highlight_check = QCheckBox("Подсветка синтаксиса в листингах кода")
         self.syntax_highlight_check.setChecked(True)
+        self.code_soft_wrap_check = QCheckBox(
+            "Мягкий перенос длинных строк в листингах кода (86 симв.)"
+        )
+        self.code_soft_wrap_check.setChecked(True)
         self.section_page_breaks_check = QCheckBox(
             "Начинать каждый раздел и структурный элемент с новой страницы (строгий ГОСТ)"
         )
@@ -479,6 +484,7 @@ class ReportOptionsWidget(QGroupBox):
             self.include_toc_check,
             self.include_references_check,
             self.syntax_highlight_check,
+            self.code_soft_wrap_check,
             self.section_page_breaks_check,
             self.table_continuation_check,
         ):
@@ -542,6 +548,8 @@ class ReportOptionsWidget(QGroupBox):
             table_continuation_align=str(
                 self.table_continuation_align_combo.currentData() or "left"
             ),
+            code_soft_wrap=self.code_soft_wrap_check.isChecked(),
+            code_wrap_width=self._code_wrap_width,
         )
 
     def set_options(self, options: ReportOptions) -> None:
@@ -550,6 +558,8 @@ class ReportOptionsWidget(QGroupBox):
             self.include_toc_check.setChecked(options.include_toc)
             self.include_references_check.setChecked(options.include_references)
             self.syntax_highlight_check.setChecked(options.syntax_highlight)
+            self.code_soft_wrap_check.setChecked(options.code_soft_wrap)
+            self._code_wrap_width = options.code_wrap_width
             self._set_combo_by_data(self.title_header_mode_combo, options.title_header_mode)
             self._set_combo_by_data(self.numbering_mode_combo, options.numbering_mode)
             self._set_combo_by_data(self.bullet_style_combo, options.bullet_style)
