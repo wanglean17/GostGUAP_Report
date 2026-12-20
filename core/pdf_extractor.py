@@ -693,12 +693,18 @@ def _normalize_list_line(line: str) -> str:
 
 def _join_two_lines(prev: str, nxt: str) -> str:
     """Склеить две строки с учётом переноса по дефису."""
-    is_hyphen, keep_hyphen = _should_merge_hyphen(prev, nxt)
+    prev_clean = prev.rstrip()
+    nxt_clean = nxt.lstrip()
+    if not prev_clean:
+        return nxt_clean.rstrip()
+    if not nxt_clean:
+        return prev_clean
+    is_hyphen, keep_hyphen = _should_merge_hyphen(prev_clean, nxt_clean)
     if is_hyphen:
         if keep_hyphen:
-            return prev[:-1] + "-" + nxt
-        return prev[:-1] + nxt
-    return prev + " " + nxt
+            return prev_clean[:-1] + "-" + nxt_clean.rstrip()
+        return prev_clean[:-1] + nxt_clean.rstrip()
+    return prev_clean + " " + nxt_clean.rstrip()
 
 
 def join_wrapped_lines(lines: Sequence[str]) -> str:
@@ -974,6 +980,8 @@ class _VisualLine:
     max_font_size: float
     is_bold: bool
     char_count: int
+    first_span_bold: bool = False
+    last_span_bold: bool = False
 
 
 @dataclass
@@ -1017,6 +1025,8 @@ def _extract_visual_lines(
             bold_chars = 0
             total_chars = 0
             weighted_sizes: list[tuple[float, int]] = []
+            first_span_bold: bool | None = None
+            last_span_bold = False
 
             for sp in ln.get("spans", []):
                 txt = _normalize_pdf_text(sp.get("text") or "")
@@ -1037,6 +1047,9 @@ def _extract_visual_lines(
                         total_chars += len(stripped)
                         if is_span_bold:
                             bold_chars += len(stripped)
+                        if first_span_bold is None:
+                            first_span_bold = is_span_bold
+                        last_span_bold = is_span_bold
                     elif max_font == 0.0 and sz >= 4.0:
                         max_font = sz
 
@@ -1059,6 +1072,8 @@ def _extract_visual_lines(
                     max_font_size=max_font or dom_size,
                     is_bold=is_bold,
                     char_count=max(1, total_chars),
+                    first_span_bold=bool(first_span_bold),
+                    last_span_bold=last_span_bold,
                 )
             )
 
@@ -1124,6 +1139,8 @@ def _extract_visual_lines(
                 max_font_size=max_sz,
                 is_bold=total_c > 0 and (bold_c / total_c) >= 0.7,
                 char_count=total_c,
+                first_span_bold=style_src[0].first_span_bold,
+                last_span_bold=style_src[-1].last_span_bold,
             )
         )
 
@@ -1160,6 +1177,12 @@ def _collect_edge_occurrences(
             occurrences.setdefault((zone, norm), []).append((page_idx, y_mid_ratio))
 
     return occurrences
+
+
+def _starts_with_lowercase(text: str) -> bool:
+    """Проверить, начинается ли строка со строчной буквы (с учётом открывающих скобок/кавычек)."""
+    s = text.lstrip().lstrip('«"\'([')
+    return bool(s) and s[0].islower()
 
 
 def _should_merge_visual_lines(
@@ -1208,27 +1231,47 @@ def _should_merge_visual_lines(
             return False
         return True
 
-    is_in_list = _is_list_start(para_lines[0].text)
+    # Новая строка начинается с маркера списка, нумерации или подписи рисунка/таблицы
+    if _is_list_start(cur.text) or _CAPTION_START_RE.match(cur.text):
+        return False
 
-    # Допустимый межстрочный зазор с учётом 1.5-интервала и пунктов списка
+    is_in_list = _is_list_start(para_lines[0].text)
+    prev_has_final_punct = bool(_CROSS_PAGE_SENTENCE_END_RE.search(prev.text))
+    cur_starts_lower = _starts_with_lowercase(cur.text)
+
+    # Допустимый межстрочный зазор с учётом 1.5-интервала, списков и встроенных иконок на строке
     if typical_gap_ratio is not None and typical_gap_ratio > 0.45:
         max_gap_ratio = min(0.85, max(0.65, typical_gap_ratio + 0.15))
     else:
         max_gap_ratio = 0.65
-    if is_in_list and not _SENTENCE_END_RE.search(prev.text):
+    if is_in_list and not prev_has_final_punct:
         max_gap_ratio = max(max_gap_ratio, 0.85)
+    if not prev_has_final_punct and cur_starts_lower:
+        max_gap_ratio = max(max_gap_ratio, 1.35)
     if gap > max_gap_ratio * avg_h:
         return False
 
     if prev.is_bold != cur.is_bold:
-        if prev.is_bold and len(para_lines) <= 2 and not prev.text.rstrip().endswith((",", "-", "\u00ad")):
-            return False
-        if cur.is_bold and not _is_list_start(cur.text) and len(cur.text) <= 100 and not cur.text.endswith("."):
-            return False
-
-    # Новая строка начинается с маркера списка, нумерации или подписи рисунка/таблицы
-    if _is_list_start(cur.text) or _CAPTION_START_RE.match(cur.text):
-        return False
+        same_boundary_bold = prev.last_span_bold == cur.first_span_bold
+        mid_sentence_continuation = (
+            same_boundary_bold
+            or cur_starts_lower
+            or (not prev_has_final_punct and (is_in_list or not prev.is_bold))
+        )
+        if not mid_sentence_continuation:
+            if (
+                prev.is_bold
+                and len(para_lines) <= 2
+                and not prev.text.rstrip().endswith((",", "-", "\u00ad"))
+            ):
+                return False
+            if (
+                cur.is_bold
+                and not _is_list_start(cur.text)
+                and len(cur.text) <= 100
+                and not cur.text.endswith(".")
+            ):
+                return False
 
     # Для пунктов списка не разрываем продолжение из-за сдвига x0 (висячий/первый отступ)
     if not is_in_list:
@@ -1403,7 +1446,8 @@ def _render_flow_blocks(blocks: list[_PageFlowBlock]) -> str:
         else:
             parts.append("\n\n" + blk.text)
         prev_kind = blk.kind
-    return "".join(parts).strip()
+    raw_md = "".join(parts).strip()
+    return "\n".join(line.rstrip() for line in raw_md.splitlines())
 
 
 def extract_pdf_to_markdown(
@@ -1896,12 +1940,111 @@ def _next_text_char(nodes: list[Any], start_idx: int) -> str:
     return ""
 
 
-def _cleanup_docx_inline_tabs(docx_path: Path | str) -> bool:
-    """Удалить паразитные ``<w:tab/>`` / ``\\t`` посреди предложений в абзацах DOCX (вне таблиц).
+def _iter_all_paragraphs(container: Any, seen_p: set[int] | None = None) -> list[Any]:
+    """Собрать все абзацы контейнера, включая ячейки таблиц и вложенных таблиц (без дублей)."""
+    if seen_p is None:
+        seen_p = set()
+    result: list[Any] = []
+    for paragraph in container.paragraphs:
+        pid = id(paragraph._p)
+        if pid not in seen_p:
+            seen_p.add(pid)
+            result.append(paragraph)
+    for tbl in container.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                result.extend(_iter_all_paragraphs(cell, seen_p))
+    return result
 
-    Сохраняет ведущие табуляции в начале абзаца и табуляции сразу после маркера списка
-    (``•``, ``-``, ``1)``, ``1.`` и т.д.), не ломая форматирование ``runs`` и не создавая
-    двойных пробелов.
+
+_IGNORED_PARAGRAPH_CHILD_TAGS: frozenset[str] = frozenset(
+    {
+        qn("w:pPr"),
+        qn("w:bookmarkStart"),
+        qn("w:bookmarkEnd"),
+        qn("w:proofErr"),
+        qn("w:permStart"),
+        qn("w:permEnd"),
+        qn("w:commentRangeStart"),
+        qn("w:commentRangeEnd"),
+    }
+)
+
+
+def _strip_run_trailing_spaces(run_el: Any) -> tuple[bool, bool]:
+    """Обрезать хвостовые пробелы (``' '``, ``'\\u00a0'``) с конца одного ``w:r``.
+
+    Возвращает ``(modified, should_stop)``: ``should_stop=True``, если встретился
+    непробельный текст либо нетекстовый элемент (``w:drawing``, ``w:pict``, ``w:br``, ``w:tab`` и др.).
+    """
+    w_rpr = qn("w:rPr")
+    w_t = qn("w:t")
+    xml_space = qn("xml:space")
+    modified = False
+
+    for child in reversed(list(run_el)):
+        if child.tag == w_rpr:
+            continue
+        if child.tag == w_t:
+            raw = child.text or ""
+            trimmed = raw.rstrip(" \u00a0")
+            if trimmed != raw:
+                child.text = trimmed
+                modified = True
+                if trimmed and (trimmed[0].isspace() or trimmed[-1].isspace()):
+                    child.set(xml_space, "preserve")
+                elif xml_space in child.attrib:
+                    del child.attrib[xml_space]
+            if trimmed:
+                return modified, True
+            continue
+        # Любой нетекстовый инлайн-элемент (w:drawing, w:pict, w:br, w:tab и т.д.)
+        return modified, True
+
+    return modified, False
+
+
+def _strip_container_trailing_spaces(container_el: Any) -> tuple[bool, bool]:
+    """Обойти с конца runs абзаца (включая ``w:hyperlink``) и обрезать замыкающие пробелы."""
+    w_r = qn("w:r")
+    w_hyperlink = qn("w:hyperlink")
+    modified = False
+
+    for child in reversed(list(container_el)):
+        if child.tag in _IGNORED_PARAGRAPH_CHILD_TAGS:
+            continue
+        if child.tag == w_r:
+            r_mod, should_stop = _strip_run_trailing_spaces(child)
+            if r_mod:
+                modified = True
+            if should_stop:
+                return modified, True
+            continue
+        if child.tag == w_hyperlink:
+            h_mod, should_stop = _strip_container_trailing_spaces(child)
+            if h_mod:
+                modified = True
+            if should_stop:
+                return modified, True
+            continue
+        return modified, True
+
+    return modified, False
+
+
+def _strip_paragraph_trailing_spaces(p_el: Any) -> bool:
+    """Удалить хвостовые пробелы (``' '``, ``'\\u00a0'``) в конце абзаца ``w:p``."""
+    modified, _ = _strip_container_trailing_spaces(p_el)
+    return modified
+
+
+def _cleanup_converted_docx(docx_path: Path | str) -> bool:
+    """Пост-обработка готового DOCX после конвертации из PDF.
+
+    1. Удаляет паразитные ``<w:tab/>`` / ``\\t`` посреди предложений в абзацах вне таблиц
+       (сохраняя ведущие табы и табы сразу после маркеров списков).
+    2. Удаляет хвостовые пробелы (``' '``, ``'\\u00a0'``) в конце всех абзацев документа,
+       включая ячейки таблиц, не повреждая иллюстрации и разрывы (``w:drawing``, ``w:pict``, ``w:br``).
     """
     path = Path(docx_path)
     word_doc = DocxDocument(str(path))
@@ -1923,7 +2066,7 @@ def _cleanup_docx_inline_tabs(docx_path: Path | str) -> bool:
                     parts = raw.split("\t")
                     rebuilt: list[str] = [parts[0]]
                     local_prefix = prefix_text + parts[0]
-                    for part_idx, part in enumerate(parts[1:], start=1):
+                    for part in parts[1:]:
                         if _is_tab_allowed_after_prefix(local_prefix):
                             rebuilt.append("\t")
                             local_prefix += "\t"
@@ -1965,9 +2108,18 @@ def _cleanup_docx_inline_tabs(docx_path: Path | str) -> bool:
                         parent.remove(el)
                     modified = True
 
+    for paragraph in _iter_all_paragraphs(word_doc):
+        if _strip_paragraph_trailing_spaces(paragraph._p):
+            modified = True
+
     if modified:
         word_doc.save(str(path))
     return modified
+
+
+def _cleanup_docx_inline_tabs(docx_path: Path | str) -> bool:
+    """Совместимый алиас пост-обработки DOCX (табуляции и хвостовые пробелы)."""
+    return _cleanup_converted_docx(docx_path)
 
 
 def convert_pdf_to_docx(
@@ -2027,20 +2179,29 @@ def convert_pdf_to_docx(
                     pass
         if engine == "pdf2docx":
             try:
-                _cleanup_docx_inline_tabs(dst)
+                _cleanup_converted_docx(dst)
             except Exception as exc:  # noqa: BLE001
-                warnings.append(f"Пост-обработка табуляций DOCX пропущена ({exc}).")
+                warnings.append(f"Пост-обработка DOCX пропущена ({exc}).")
             if progress_callback is not None:
                 progress_callback(
                     len(page_indices),
                     len(page_indices),
                     f"Конвертация завершена ({len(page_indices)} стр.)",
                 )
+        else:
+            try:
+                _cleanup_converted_docx(dst)
+            except Exception:  # noqa: BLE001
+                pass
     else:
         _convert_pdf_to_docx_native(
             src, dst, page_indices, progress_callback=progress_callback
         )
         engine = "pymupdf_native"
+        try:
+            _cleanup_converted_docx(dst)
+        except Exception:  # noqa: BLE001
+            pass
 
     return PdfDocxResult(
         docx_path=dst,

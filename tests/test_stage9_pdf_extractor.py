@@ -17,6 +17,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.pdf_extractor import (
+    _cleanup_converted_docx,
     _cleanup_docx_inline_tabs,
     _format_markdown_table,
     _normalize_table_matrix,
@@ -881,3 +882,124 @@ def test_regression_cleanup_docx_inline_tabs_preserves_leading_and_list_tabs(
 
     # Повторный запуск ничего не меняет
     assert _cleanup_docx_inline_tabs(docx_path) is False
+
+
+def test_regression_list_item_mid_sentence_bold_and_icon_gap_no_trailing_spaces(
+    tmp_path: Path,
+) -> None:
+    """Пункт списка с переходом regular+bold -> bold со строчной буквы и строка с иконкой склеиваются без разрывов и хвостовых пробелов."""
+    pdf_path = tmp_path / "mid_sentence_bold_list.pdf"
+    reg_candidates = [
+        (Path("C:/Windows/Fonts/arial.ttf"), Path("C:/Windows/Fonts/arialbd.ttf")),
+        (Path("C:/Windows/Fonts/times.ttf"), Path("C:/Windows/Fonts/timesbd.ttf")),
+        (Path("C:/Windows/Fonts/calibri.ttf"), Path("C:/Windows/Fonts/calibrib.ttf")),
+    ]
+    reg_kw: dict[str, str] = {"fontname": "helv"}
+    bold_kw: dict[str, str] = {"fontname": "hebo"}
+    for reg_p, bold_p in reg_candidates:
+        if reg_p.is_file() and bold_p.is_file():
+            reg_kw = {"fontname": "CyrReg", "fontfile": str(reg_p)}
+            bold_kw = {"fontname": "CyrBold", "fontfile": str(bold_p)}
+            break
+
+    tiny_icon = _make_png_bytes(18, 18, (90, 90, 90))
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+
+    # Строка 1 пункта списка: regular + bold в конце строки (общая доля bold < 0.7 -> is_bold=False)
+    prefix = "- Определить самостоятельно, "
+    page.insert_text((72, 100), prefix, fontsize=12, **reg_kw)
+    page.insert_text((262, 100), "какой модификатор   ", fontsize=12, **bold_kw)
+    # Строка 2: целиком bold со строчной буквы без точки на конце (is_bold=True)
+    page.insert_text((90, 120), "наложить на какой примитив  ", fontsize=12, **bold_kw)
+    # Строка 3: завершение предложения обычным шрифтом
+    page.insert_text((90, 140), "для построения итоговой модели.   ", fontsize=12, **reg_kw)
+
+    # Абзац с мелкой встроенной иконкой на строке и увеличенным вертикальным зазором (~1.2 * avg_h)
+    page.insert_text((72, 190), "Включите привязку Snap (значок", fontsize=12, **reg_kw)
+    page.insert_image(fitz.Rect(270, 176, 288, 194), stream=tiny_icon)
+    page.insert_text(
+        (72, 220),
+        "магнита на верхней панели инструментов).   ",
+        fontsize=12,
+        **reg_kw,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    assert (
+        "- Определить самостоятельно, какой модификатор "
+        "наложить на какой примитив для построения итоговой модели."
+    ) in res.markdown
+    assert "\n\nналожить" not in res.markdown
+    assert (
+        "Включите привязку Snap (значок магнита на верхней панели инструментов)."
+    ) in res.markdown
+    # Ни одна строка Markdown не заканчивается хвостовыми пробелами
+    for line in res.markdown.splitlines():
+        assert line == line.rstrip(), f"Обнаружены хвостовые пробелы в строке: {line!r}"
+
+
+def test_regression_docx_postprocess_strips_trailing_spaces_preserving_pictures_and_tables(
+    tmp_path: Path,
+) -> None:
+    """Пост-обработка DOCX убирает хвостовые пробелы (' ' и NBSP) в абзацах и таблицах, не ломая runs с картинками."""
+    docx_path = tmp_path / "trailing_spaces_and_pics.docx"
+    pic_bytes = _make_png_bytes(48, 32, (60, 130, 210))
+
+    wdoc = Document()
+
+    # 1. Абзац с замыкающими пробелами и отдельным пробельным run в конце
+    p1 = wdoc.add_paragraph()
+    p1.add_run("Обычный ")
+    r_bold = p1.add_run("текст. ")
+    r_bold.bold = True
+    p1.add_run("  \u00a0 ")
+
+    # 2. Абзац с картинкой и хвостовыми пробелами после картинки (пробел перед картинкой должен остаться)
+    p2 = wdoc.add_paragraph()
+    p2.add_run("Схема узла: ")
+    p2.add_run().add_picture(io.BytesIO(pic_bytes))
+    p2.add_run(" \u00a0  ")
+
+    # 3. Абзац, заканчивающийся непосредственно картинкой
+    p3 = wdoc.add_paragraph()
+    p3.add_run("Иконка инструмента ")
+    p3.add_run().add_picture(io.BytesIO(pic_bytes))
+
+    # 4. Ячейка таблицы с хвостовыми пробелами в конце абзаца
+    tbl = wdoc.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).paragraphs[0].add_run("Параметр.  ")
+    tbl.cell(0, 1).paragraphs[0].add_run("Значение\u00a0 ")
+
+    wdoc.save(str(docx_path))
+
+    assert _cleanup_converted_docx(docx_path) is True
+
+    reloaded = Document(str(docx_path))
+    assert reloaded.paragraphs[0].text == "Обычный текст."
+    assert reloaded.paragraphs[0].runs[1].bold is True
+    assert reloaded.paragraphs[1].text == "Схема узла: "
+    assert reloaded.paragraphs[2].text == "Иконка инструмента "
+    assert len(reloaded.inline_shapes) == 2
+    assert reloaded.tables[0].cell(0, 0).paragraphs[0].text == "Параметр."
+    assert reloaded.tables[0].cell(0, 1).paragraphs[0].text == "Значение"
+
+    # Повторный вызов идемпотентен
+    assert _cleanup_converted_docx(docx_path) is False
+
+    # Сквозная проверка через convert_pdf_to_docx()
+    pdf_path = tmp_path / "trailing_space_src.pdf"
+    pdf_doc = fitz.open()
+    pdf_page = pdf_doc.new_page(width=595, height=842)
+    pdf_page.insert_text((72, 100), "Paragraph from PDF without trailing spaces.   ", fontsize=12)
+    pdf_doc.save(str(pdf_path))
+    pdf_doc.close()
+
+    converted_docx = tmp_path / "converted_clean.docx"
+    convert_pdf_to_docx(pdf_path, converted_docx)
+    conv_doc = Document(str(converted_docx))
+    for p in conv_doc.paragraphs:
+        assert p.text == p.text.rstrip(" \u00a0")
