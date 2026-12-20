@@ -109,6 +109,20 @@ _TRAILING_HYPHEN_WORD_RE = re.compile(r"([0-9A-Za-zА-Яа-яЁё]+)[-\u00ad]$")
 _LEADING_WORD_RE = re.compile(r"^([a-zа-яё]+)")
 _SENTENCE_END_RE = re.compile(r'[.!?:…][»"\'\)\]]*\s*$')
 _CROSS_PAGE_SENTENCE_END_RE = re.compile(r'[.!?:;…][»"\'\)\]]*\s*$')
+_HEADING_END_PUNCT_RE = re.compile(r'[.!?:][»"\'\)\]]*\s*$')
+_SECTION_NUM_START_RE = re.compile(
+    r"^\s*(?:[IVXLCDM]{1,4}\.|\d{1,3}(?:\.\d{1,3})+\.?|\d{1,3}[.)])\s+"
+)
+_NOTE_PREFIX_RE = re.compile(
+    r"^\s*(?:примечание|подсказка|внимание|важно|совет)\s*[:.]",
+    re.IGNORECASE,
+)
+_LIST_MARKER_ONLY_RE = re.compile(
+    r"^(?:[\uf000-\uf0ff•▪▫◦●■□‣⁃∙❖➢➤►▸◆◇○*–—-]"
+    r"|\d{1,3}(?:\.\d{1,3})*[.)]"
+    r"|[IVXLCDM]{1,4}\."
+    r"|[а-яА-Яa-zA-Z]\))$"
+)
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 _CYRILLIC_CHAR_RE = re.compile(r"[А-Яа-яЁё]")
 
@@ -1155,6 +1169,7 @@ def _should_merge_visual_lines(
     body_font_size: float,
     page_left_margin: float,
     page_right_edge: float,
+    typical_gap_ratio: float | None = None,
 ) -> bool:
     """Определить, принадлежит ли ``cur`` тому же абзацу, что и ``para_lines``."""
     prev = para_lines[-1]
@@ -1164,27 +1179,45 @@ def _should_merge_visual_lines(
         0.5 * ((prev.bbox[3] - prev.bbox[1]) + (cur.bbox[3] - cur.bbox[1])),
     )
     gap = cur.bbox[1] - prev.bbox[3]
-    if gap > 0.65 * avg_h or gap < -0.35 * avg_h:
+    if gap < -0.35 * avg_h:
         return False
 
     # Разный кегль -> новый блок
     if abs(cur.font_size - prev.font_size) > max(1.2, 0.12 * prev.font_size):
         return False
 
-    # Переход между заголовком и обычным текстом -> новый блок
-    prev_heading = (
-        _classify_heading_level(
-            prev.text, prev.max_font_size, prev.is_bold, body_font_size, 1
-        )
-        > 0
+    # Заголовки: склеиваем подряд идущие строки заголовков одного уровня
+    # независимо от сдвига x0 (центрированные заголовки), если нет финальной
+    # пунктуации и следующая строка не начинает новый номер раздела.
+    prev_heading_lvl = _classify_heading_level(
+        prev.text, prev.max_font_size, prev.is_bold, body_font_size, 1
     )
-    cur_heading = (
-        _classify_heading_level(
-            cur.text, cur.max_font_size, cur.is_bold, body_font_size, 1
-        )
-        > 0
+    cur_heading_lvl = _classify_heading_level(
+        cur.text, cur.max_font_size, cur.is_bold, body_font_size, 1
     )
-    if prev_heading != cur_heading:
+    if prev_heading_lvl > 0 or cur_heading_lvl > 0:
+        if prev_heading_lvl != cur_heading_lvl:
+            return False
+        if prev.is_bold != cur.is_bold:
+            return False
+        if gap > 0.9 * avg_h:
+            return False
+        if _HEADING_END_PUNCT_RE.search(prev.text):
+            return False
+        if _SECTION_NUM_START_RE.match(cur.text):
+            return False
+        return True
+
+    is_in_list = _is_list_start(para_lines[0].text)
+
+    # Допустимый межстрочный зазор с учётом 1.5-интервала и пунктов списка
+    if typical_gap_ratio is not None and typical_gap_ratio > 0.45:
+        max_gap_ratio = min(0.85, max(0.65, typical_gap_ratio + 0.15))
+    else:
+        max_gap_ratio = 0.65
+    if is_in_list and not _SENTENCE_END_RE.search(prev.text):
+        max_gap_ratio = max(max_gap_ratio, 0.85)
+    if gap > max_gap_ratio * avg_h:
         return False
 
     if prev.is_bold != cur.is_bold:
@@ -1197,20 +1230,22 @@ def _should_merge_visual_lines(
     if _is_list_start(cur.text) or _CAPTION_START_RE.match(cur.text):
         return False
 
-    # Красная строка (заметный сдвиг x0 вправо относительно левого поля абзаца)
-    para_min_x0 = min(ln.bbox[0] for ln in para_lines)
-    indent_threshold = max(8.0, 0.75 * cur.font_size)
-    if cur.bbox[0] - para_min_x0 >= indent_threshold:
-        return False
+    # Для пунктов списка не разрываем продолжение из-за сдвига x0 (висячий/первый отступ)
+    if not is_in_list:
+        # Красная строка (заметный сдвиг x0 вправо относительно левого поля абзаца)
+        para_min_x0 = min(ln.bbox[0] for ln in para_lines)
+        indent_threshold = max(8.0, 0.75 * cur.font_size)
+        if cur.bbox[0] - para_min_x0 >= indent_threshold:
+            return False
 
-    # Два последовательных однострочных абзаца с одинаковой красной строкой
-    if (
-        len(para_lines) == 1
-        and (cur.bbox[0] - page_left_margin) >= indent_threshold
-        and abs(cur.bbox[0] - prev.bbox[0]) <= 4.0
-        and _SENTENCE_END_RE.search(prev.text)
-    ):
-        return False
+        # Два последовательных однострочных абзаца с одинаковой красной строкой
+        if (
+            len(para_lines) == 1
+            and (cur.bbox[0] - page_left_margin) >= indent_threshold
+            and abs(cur.bbox[0] - prev.bbox[0]) <= 4.0
+            and _SENTENCE_END_RE.search(prev.text)
+        ):
+            return False
 
     # Короткая завершённая строка с финальной пунктуацией
     text_width = max(100.0, page_right_edge - page_left_margin)
@@ -1234,6 +1269,19 @@ def _assemble_text_segment(
     if not lines:
         return []
 
+    gap_ratios: list[float] = []
+    for prev_ln, cur_ln in zip(lines, lines[1:]):
+        if abs(cur_ln.font_size - prev_ln.font_size) > max(1.2, 0.12 * prev_ln.font_size):
+            continue
+        ah = max(
+            6.0,
+            0.5 * ((prev_ln.bbox[3] - prev_ln.bbox[1]) + (cur_ln.bbox[3] - cur_ln.bbox[1])),
+        )
+        g = cur_ln.bbox[1] - prev_ln.bbox[3]
+        if -0.2 * ah <= g <= 1.0 * ah:
+            gap_ratios.append(g / ah)
+    typical_gap_ratio = float(median(gap_ratios)) if gap_ratios else None
+
     groups: list[list[_VisualLine]] = [[lines[0]]]
     for cur in lines[1:]:
         if _should_merge_visual_lines(
@@ -1242,6 +1290,7 @@ def _assemble_text_segment(
             body_font_size=body_font_size,
             page_left_margin=page_left_margin,
             page_right_edge=page_right_edge,
+            typical_gap_ratio=typical_gap_ratio,
         ):
             groups[-1].append(cur)
         else:
@@ -1277,6 +1326,17 @@ def _assemble_text_segment(
             body_font_size=body_font_size,
             line_count=len(grp),
         )
+        if heading_lvl == 0 and len(grp) >= 2:
+            per_line_levels = {
+                _classify_heading_level(
+                    ln.text, ln.max_font_size, ln.is_bold, body_font_size, 1
+                )
+                for ln in grp
+            }
+            if len(per_line_levels) == 1:
+                only_lvl = next(iter(per_line_levels))
+                if only_lvl > 0:
+                    heading_lvl = only_lvl
         if heading_lvl == 2:
             blocks.append(
                 _PageFlowBlock(
@@ -1318,7 +1378,11 @@ def _can_merge_across_pages(prev: _PageFlowBlock, nxt: _PageFlowBlock) -> bool:
         return False
     if _CROSS_PAGE_SENTENCE_END_RE.search(prev_text):
         return False
-    if not nxt_text[0].islower():
+    if (
+        _is_list_start(nxt_text)
+        or _CAPTION_START_RE.match(nxt_text)
+        or _NOTE_PREFIX_RE.match(nxt_text)
+    ):
         return False
     if abs(prev.font_size - nxt.font_size) > max(1.2, 0.12 * prev.font_size):
         return False
@@ -1790,6 +1854,122 @@ def _convert_pdf_to_docx_native(
     word_doc.save(str(output_path))
 
 
+def _is_tab_allowed_after_prefix(prefix_text: str) -> bool:
+    """Проверить, является ли табуляция ведущим отступом или табом после маркера списка."""
+    stripped = prefix_text.strip()
+    if not stripped:
+        return True
+    return bool(_LIST_MARKER_ONLY_RE.match(stripped))
+
+
+def _iter_paragraph_inline_nodes(p_el: Any) -> list[Any]:
+    """Собрать элементы ``w:t`` и ``w:tab`` внутри прямых runs абзаца (включая гиперссылки)."""
+    w_r = qn("w:r")
+    w_hyperlink = qn("w:hyperlink")
+    w_t = qn("w:t")
+    w_tab = qn("w:tab")
+    nodes: list[Any] = []
+
+    def _collect_from_run(run_el: Any) -> None:
+        for child in run_el:
+            if child.tag == w_t or child.tag == w_tab:
+                nodes.append(child)
+
+    for child in p_el:
+        if child.tag == w_r:
+            _collect_from_run(child)
+        elif child.tag == w_hyperlink:
+            for sub in child:
+                if sub.tag == w_r:
+                    _collect_from_run(sub)
+    return nodes
+
+
+def _next_text_char(nodes: list[Any], start_idx: int) -> str:
+    """Найти первый символ следующего текстового узла ``w:t`` после ``start_idx``."""
+    w_t = qn("w:t")
+    for el in nodes[start_idx:]:
+        if el.tag == w_t:
+            txt = el.text or ""
+            if txt:
+                return txt[0]
+    return ""
+
+
+def _cleanup_docx_inline_tabs(docx_path: Path | str) -> bool:
+    """Удалить паразитные ``<w:tab/>`` / ``\\t`` посреди предложений в абзацах DOCX (вне таблиц).
+
+    Сохраняет ведущие табуляции в начале абзаца и табуляции сразу после маркера списка
+    (``•``, ``-``, ``1)``, ``1.`` и т.д.), не ломая форматирование ``runs`` и не создавая
+    двойных пробелов.
+    """
+    path = Path(docx_path)
+    word_doc = DocxDocument(str(path))
+    w_t = qn("w:t")
+    w_tab = qn("w:tab")
+    xml_space = qn("xml:space")
+    modified = False
+
+    for paragraph in word_doc.paragraphs:
+        nodes = _iter_paragraph_inline_nodes(paragraph._p)
+        if not nodes:
+            continue
+
+        prefix_text = ""
+        for idx, el in enumerate(nodes):
+            if el.tag == w_t:
+                raw = el.text or ""
+                if "\t" in raw:
+                    parts = raw.split("\t")
+                    rebuilt: list[str] = [parts[0]]
+                    local_prefix = prefix_text + parts[0]
+                    for part_idx, part in enumerate(parts[1:], start=1):
+                        if _is_tab_allowed_after_prefix(local_prefix):
+                            rebuilt.append("\t")
+                            local_prefix += "\t"
+                        else:
+                            if part:
+                                nxt_ch = part[0]
+                            else:
+                                nxt_ch = _next_text_char(nodes, idx + 1)
+                            if nxt_ch and not local_prefix.endswith(" ") and not nxt_ch.isspace():
+                                rebuilt.append(" ")
+                                local_prefix += " "
+                            modified = True
+                        rebuilt.append(part)
+                        local_prefix += part
+                    new_raw = "".join(rebuilt)
+                    if new_raw != raw:
+                        el.text = new_raw
+                        if new_raw.startswith(" ") or new_raw.endswith(" "):
+                            el.set(xml_space, "preserve")
+                    prefix_text = local_prefix
+                else:
+                    prefix_text += raw
+            elif el.tag == w_tab:
+                if _is_tab_allowed_after_prefix(prefix_text):
+                    prefix_text += "\t"
+                    continue
+
+                nxt_ch = _next_text_char(nodes, idx + 1)
+                need_space = bool(nxt_ch) and not prefix_text.endswith(" ") and not nxt_ch.isspace()
+                parent = el.getparent()
+                if parent is not None:
+                    if need_space:
+                        t_el = OxmlElement("w:t")
+                        t_el.set(xml_space, "preserve")
+                        t_el.text = " "
+                        parent.replace(el, t_el)
+                        prefix_text += " "
+                    else:
+                        parent.remove(el)
+                    modified = True
+
+    if modified:
+        word_doc.save(str(path))
+    return modified
+
+
 def convert_pdf_to_docx(
     pdf_path: Path | str,
     output_path: Path | str,
@@ -1830,12 +2010,6 @@ def convert_pdf_to_docx(
             cv = converter_cls(str(src))
             cv.convert(str(dst), pages=page_indices)
             engine = "pdf2docx"
-            if progress_callback is not None:
-                progress_callback(
-                    len(page_indices),
-                    len(page_indices),
-                    f"Конвертация завершена ({len(page_indices)} стр.)",
-                )
         except Exception as exc:  # noqa: BLE001
             warnings.append(
                 f"Основной движок pdf2docx завершился с ошибкой ({exc}); "
@@ -1851,6 +2025,17 @@ def convert_pdf_to_docx(
                     cv.close()
                 except Exception:  # noqa: BLE001
                     pass
+        if engine == "pdf2docx":
+            try:
+                _cleanup_docx_inline_tabs(dst)
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"Пост-обработка табуляций DOCX пропущена ({exc}).")
+            if progress_callback is not None:
+                progress_callback(
+                    len(page_indices),
+                    len(page_indices),
+                    f"Конвертация завершена ({len(page_indices)} стр.)",
+                )
     else:
         _convert_pdf_to_docx_native(
             src, dst, page_indices, progress_callback=progress_callback

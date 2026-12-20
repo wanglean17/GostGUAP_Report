@@ -17,6 +17,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.pdf_extractor import (
+    _cleanup_docx_inline_tabs,
     _format_markdown_table,
     _normalize_table_matrix,
     convert_pdf_to_docx,
@@ -658,3 +659,225 @@ def test_regression_bug5_images_with_alpha_and_in_top_margin_preserved(tmp_path:
     assert len(res.images) == 2
     assert "![Изображение 1 (стр. 1)](images/page_001_img_01.png)" in res.markdown
     assert "![Изображение 2 (стр. 1)](images/page_001_img_02.png)" in res.markdown
+
+
+# ------------------------------------------------------------------
+# 9. Регрессионные тесты на 3 точечных дефекта (заголовки, списки/страницы, DOCX tabs)
+# ------------------------------------------------------------------
+
+
+def test_regression_multiline_centered_heading_merged_into_single_h3(tmp_path: Path) -> None:
+    """Двухстрочный центрированный заголовок склеивается в один '### ...', а разные разделы не склеиваются."""
+    pdf_path = tmp_path / "multiline_heading.pdf"
+    fontfile = _find_cyrillic_font()
+    font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # Центрированный двухстрочный заголовок (14 pt против 12 pt -> уровень 3, разные x0)
+    page.insert_text(
+        (90, 90),
+        "Лабораторная работа №1. Работа с примитивами, полигональное",
+        fontsize=14,
+        **font_kw,
+    )
+    page.insert_text(
+        (145, 114),
+        "моделирование и применение модификаторов",
+        fontsize=14,
+        **font_kw,
+    )
+    # Обычный текст (задаёт body_font_size = 12 pt)
+    page.insert_text(
+        (72, 160),
+        "Основной текст методических указаний по компьютерной графике и моделированию в Blender.",
+        fontsize=12,
+        **font_kw,
+    )
+    page.insert_text(
+        (72, 178),
+        "В работе рассматриваются базовые инструменты редактирования полигональных сеток и объектов.",
+        fontsize=12,
+        **font_kw,
+    )
+    # Два подряд идущих заголовка с номерами разделов не должны склеиваться
+    page.insert_text((72, 220), "1.1 Цель работы", fontsize=14, **font_kw)
+    page.insert_text((72, 242), "1.2 Порядок выполнения", fontsize=14, **font_kw)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    assert (
+        "### Лабораторная работа №1. Работа с примитивами, полигональное "
+        "моделирование и применение модификаторов"
+    ) in res.markdown
+    assert "### моделирование и применение модификаторов" not in res.markdown
+    assert "### 1.1 Цель работы" in res.markdown
+    assert "### 1.2 Порядок выполнения" in res.markdown
+
+
+def test_regression_multiline_list_items_with_x0_shift_and_15_spacing(tmp_path: Path) -> None:
+    """Многострочные пункты списков ('- ' и '1)') со сдвигом x0 и 1.5-интервалом склеиваются в одну строку."""
+    pdf_path = tmp_path / "multiline_lists.pdf"
+    fontfile = _find_cyrillic_font()
+    font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    # 1.5-интервал при 12 pt (высота bbox ~13.5 pt, шаг базовых линий 23 pt -> gap ~9.5 pt ≈ 0.7 * avg_h)
+    page.insert_text(
+        (72, 100),
+        "- Создать модель стола с использованием стандартных примитивов и",
+        fontsize=12,
+        **font_kw,
+    )
+    # Висячий отступ (x0 сдвинут вправо относительно маркера)
+    page.insert_text(
+        (96, 123),
+        "инструментов редактирования полигональной сетки в режиме Edit Mode.",
+        fontsize=12,
+        **font_kw,
+    )
+    # Нумерованный пункт с первой строкой правее второй
+    page.insert_text(
+        (96, 146),
+        "1) Для квадратного и прямоугольного стола: куб (Cube) с равными",
+        fontsize=12,
+        **font_kw,
+    )
+    page.insert_text(
+        (72, 169),
+        "сторонами.",
+        fontsize=12,
+        **font_kw,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    lines = [ln for ln in res.markdown.splitlines() if ln.strip()]
+    assert (
+        "- Создать модель стола с использованием стандартных примитивов и "
+        "инструментов редактирования полигональной сетки в режиме Edit Mode."
+    ) in lines
+    assert (
+        "1) Для квадратного и прямоугольного стола: куб (Cube) с равными сторонами."
+    ) in lines
+    assert "\n\nинструментов" not in res.markdown
+    assert "\n\nсторонами." not in res.markdown
+
+
+def test_regression_cross_page_merge_with_capital_latin_and_quotes(tmp_path: Path) -> None:
+    """Абзац без точки в конце страницы склеивается со следующей страницей, начинающейся с Median / «New Collection»."""
+    pdf_path = tmp_path / "cross_page_latin_quotes.pdf"
+    fontfile = _find_cyrillic_font()
+    font_kw = {"fontname": "CyrF", "fontfile": fontfile} if fontfile else {"fontname": "helv"}
+
+    doc = fitz.open()
+    # Страница 1 -> 2: продолжение с заглавной латинской буквы 'Median'
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text(
+        (72, 120),
+        "Для выравнивания вершин выберите центр преобразования",
+        fontsize=12,
+        **font_kw,
+    )
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text(
+        (72, 80),
+        "Median Point в верхней панели инструментов сцены.",
+        fontsize=12,
+        **font_kw,
+    )
+    # Конец страницы 2 -> 3: продолжение с открывающей кавычки «New Collection»
+    p2.insert_text(
+        (72, 140),
+        "Для создания новой группы объектов нажмите кнопку",
+        fontsize=12,
+        **font_kw,
+    )
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text(
+        (72, 80),
+        "«New Collection» в окне Outliner.",
+        fontsize=12,
+        **font_kw,
+    )
+    # Конец страницы 3 -> 4: «Примечание:» НЕ должно приклеиваться
+    p3.insert_text(
+        (72, 140),
+        "При необходимости сохраните промежуточный результат работы",
+        fontsize=12,
+        **font_kw,
+    )
+    p4 = doc.new_page(width=595, height=842)
+    p4.insert_text(
+        (72, 80),
+        "Примечание: горячая клавиша Ctrl+S сохраняет файл проекта.",
+        fontsize=12,
+        **font_kw,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    res = extract_pdf_to_markdown(pdf_path, strip_headers_footers=True)
+    assert (
+        "Для выравнивания вершин выберите центр преобразования "
+        "Median Point в верхней панели инструментов сцены."
+    ) in res.markdown
+    assert (
+        "Для создания новой группы объектов нажмите кнопку "
+        "«New Collection» в окне Outliner."
+    ) in res.markdown
+    assert "\n\nПримечание: горячая клавиша Ctrl+S сохраняет файл проекта." in res.markdown
+
+
+def test_regression_cleanup_docx_inline_tabs_preserves_leading_and_list_tabs(
+    tmp_path: Path,
+) -> None:
+    """Пост-обработка DOCX убирает паразитные <w:tab/> посреди текста, сохраняя ведущие и списочные табы."""
+    docx_path = tmp_path / "tabs_cleanup.docx"
+    wdoc = Document()
+
+    # 1. Ведущий таб + паразитный таб в середине предложения (с сохранением bold/italic на runs)
+    p1 = wdoc.add_paragraph()
+    r1_lead = p1.add_run()
+    r1_lead.add_tab()
+    r1_a = p1.add_run("Нажмите затем")
+    r1_a.bold = True
+    r1_tab = p1.add_run()
+    r1_tab.add_tab()
+    r1_b = p1.add_run("клавишу «Z» для переключения вида.")
+    r1_b.italic = True
+
+    # 2. Маркер списка + таб (должен сохраниться) + паразитный таб после пробела (без двойного пробела)
+    p2 = wdoc.add_paragraph()
+    p2.add_run("1)")
+    p2.add_run().add_tab()
+    p2.add_run("Куб с равными ")
+    p2.add_run().add_tab()
+    p2.add_run("сторонами.")
+
+    # 3. Таблица — не должна изменяться пост-обработкой
+    tbl = wdoc.add_table(rows=1, cols=1)
+    cell_p = tbl.cell(0, 0).paragraphs[0]
+    cell_p.add_run("Колонка1")
+    cell_p.add_run().add_tab()
+    cell_p.add_run("Колонка2")
+
+    wdoc.save(str(docx_path))
+
+    changed = _cleanup_docx_inline_tabs(docx_path)
+    assert changed is True
+
+    reloaded = Document(str(docx_path))
+    assert reloaded.paragraphs[0].text == "\tНажмите затем клавишу «Z» для переключения вида."
+    assert reloaded.paragraphs[0].runs[1].bold is True
+    assert reloaded.paragraphs[0].runs[3].italic is True
+    assert reloaded.paragraphs[1].text == "1)\tКуб с равными сторонами."
+    assert "  " not in reloaded.paragraphs[1].text
+    # В таблице таб сохранён нетронутым
+    assert reloaded.tables[0].cell(0, 0).paragraphs[0].text == "Колонка1\tКолонка2"
+
+    # Повторный запуск ничего не меняет
+    assert _cleanup_docx_inline_tabs(docx_path) is False
