@@ -20,12 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import (
+    BODY_FONT_SIZES,
     BULLET_STYLES,
     CONCLUSION_TITLES,
     COURSE_LABELS,
     EM_DASH_MODES,
     FLOWCHART_ARROW_STYLES,
     NUMBERING_MODES,
+    TABLE_CAPTION_ALIGNS,
     TABLE_CONTINUATION_ALIGNS,
     TEACHER_POSITIONS,
     TITLE_HEADER_MODES,
@@ -465,6 +467,16 @@ class ReportOptionsWidget(QGroupBox):
             self.flowchart_arrow_style_combo.addItem(label, value)
         form.addRow("Стрелки на блок-схемах ГОСТ:", self.flowchart_arrow_style_combo)
 
+        self.table_caption_align_combo = QComboBox()
+        for value, label in TABLE_CAPTION_ALIGNS:
+            self.table_caption_align_combo.addItem(label, value)
+        form.addRow("Подпись таблицы:", self.table_caption_align_combo)
+
+        self.body_font_size_combo = QComboBox()
+        for size in BODY_FONT_SIZES:
+            self.body_font_size_combo.addItem(f"{size} пт", size)
+        form.addRow("Кегль текста:", self.body_font_size_combo)
+
         root.addLayout(form)
 
         self.include_toc_check = QCheckBox(
@@ -526,6 +538,8 @@ class ReportOptionsWidget(QGroupBox):
             self.em_dash_mode_combo,
             self.conclusion_title_combo,
             self.flowchart_arrow_style_combo,
+            self.table_caption_align_combo,
+            self.body_font_size_combo,
             self.table_continuation_align_combo,
         ):
             combo.currentIndexChanged.connect(self._emit_changed)
@@ -560,6 +574,10 @@ class ReportOptionsWidget(QGroupBox):
             table_continuation_align=str(
                 self.table_continuation_align_combo.currentData() or "left"
             ),
+            table_caption_align=str(
+                self.table_caption_align_combo.currentData() or "right"
+            ),
+            body_font_size=int(self.body_font_size_combo.currentData() or 12),
             code_soft_wrap=self.code_soft_wrap_check.isChecked(),
             code_wrap_width=self._code_wrap_width,
             flowchart_arrow_style=str(
@@ -592,6 +610,13 @@ class ReportOptionsWidget(QGroupBox):
                 self.table_continuation_align_combo,
                 options.table_continuation_align,
             )
+            self._set_combo_by_data(
+                self.table_caption_align_combo,
+                options.table_caption_align,
+            )
+            idx_fs = self.body_font_size_combo.findData(options.body_font_size)
+            if idx_fs >= 0:
+                self.body_font_size_combo.setCurrentIndex(idx_fs)
             self._sync_table_continuation_controls(options.table_continuation)
         finally:
             self._updating = False

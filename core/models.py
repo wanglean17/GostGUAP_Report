@@ -57,6 +57,13 @@ TABLE_CONTINUATION_ALIGNS: tuple[tuple[str, str], ...] = (
     ("right", "По правому краю (как подпись)"),
 )
 
+TABLE_CAPTION_ALIGNS: tuple[tuple[str, str], ...] = (
+    ("right", "Справа (по умолчанию)"),
+    ("left", "Слева (ГОСТ 7.32 / ГУАП)"),
+)
+
+BODY_FONT_SIZES: tuple[int, ...] = (12, 14)
+
 FLOWCHART_ARROW_STYLES: tuple[tuple[str, str], ...] = (
     ("gost", "Строгий ГОСТ 19.701-90 (стрелки на обратных линиях)"),
     ("minimal", "Минимальные (без стрелок, как в ГУАП / yEd)"),
@@ -68,6 +75,8 @@ _VALID_BULLET_STYLES = {k for k, _ in BULLET_STYLES}
 _VALID_EM_DASH_MODES = {k for k, _ in EM_DASH_MODES}
 _VALID_CONCLUSION_TITLES = set(CONCLUSION_TITLES)
 _VALID_TABLE_CONTINUATION_ALIGNS = {k for k, _ in TABLE_CONTINUATION_ALIGNS}
+_VALID_TABLE_CAPTION_ALIGNS = {k for k, _ in TABLE_CAPTION_ALIGNS}
+_VALID_BODY_FONT_SIZES = set(BODY_FONT_SIZES)
 _VALID_FLOWCHART_ARROW_STYLES = {k for k, _ in FLOWCHART_ARROW_STYLES}
 
 
@@ -158,6 +167,8 @@ class ReportOptions:
     section_page_breaks: bool = False
     table_continuation: bool = False
     table_continuation_align: str = "left"  # "left" | "right"
+    table_caption_align: str = "right"  # "right" | "left"
+    body_font_size: int = 12  # 12 | 14
     code_soft_wrap: bool = True
     code_wrap_width: int = 86
     flowchart_arrow_style: str = "gost"  # "gost" | "minimal"
@@ -177,6 +188,8 @@ class ReportOptions:
             "section_page_breaks": self.section_page_breaks,
             "table_continuation": self.table_continuation,
             "table_continuation_align": self.table_continuation_align,
+            "table_caption_align": self.table_caption_align,
+            "body_font_size": self.body_font_size,
             "code_soft_wrap": self.code_soft_wrap,
             "code_wrap_width": self.code_wrap_width,
             "flowchart_arrow_style": self.flowchart_arrow_style,
@@ -200,6 +213,14 @@ class ReportOptions:
             wrap_width = defaults.code_wrap_width
         if not (40 <= wrap_width <= 200):
             wrap_width = defaults.code_wrap_width
+
+        raw_body_font_size = data.get("body_font_size", defaults.body_font_size)
+        try:
+            body_font_size = int(raw_body_font_size)
+        except (TypeError, ValueError):
+            body_font_size = defaults.body_font_size
+        if body_font_size not in _VALID_BODY_FONT_SIZES:
+            body_font_size = defaults.body_font_size
 
         return cls(
             include_toc=bool(data.get("include_toc", defaults.include_toc)),
@@ -238,6 +259,12 @@ class ReportOptions:
                 _VALID_TABLE_CONTINUATION_ALIGNS,
                 defaults.table_continuation_align,
             ),
+            table_caption_align=_pick(
+                "table_caption_align",
+                _VALID_TABLE_CAPTION_ALIGNS,
+                defaults.table_caption_align,
+            ),
+            body_font_size=body_font_size,
             code_soft_wrap=bool(
                 data.get("code_soft_wrap", defaults.code_soft_wrap)
             ),

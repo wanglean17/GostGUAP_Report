@@ -11,7 +11,12 @@ from ui.main_window import MainWindow
 from ui.theme import apply_dark_theme
 
 
-def create_application(argv: list[str] | None = None) -> tuple[QApplication, MainWindow]:
+def create_application(
+    argv: list[str] | None = None,
+    *,
+    enable_autosave_recovery_prompt: bool = False,
+    confirm_on_close: bool = False,
+) -> tuple[QApplication, MainWindow]:
     """Инициализировать QApplication, тёмную тему и главное окно."""
     app = QApplication.instance()
     if app is None:
@@ -19,7 +24,10 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     apply_dark_theme(app)
-    window = MainWindow()
+    window = MainWindow(
+        enable_autosave_recovery_prompt=enable_autosave_recovery_prompt,
+        confirm_on_close=confirm_on_close,
+    )
     return app, window
 
 
@@ -89,8 +97,13 @@ def run_smoke_check() -> int:
 def main() -> int:
     if "--smoke-test" in sys.argv[1:]:
         return run_smoke_check()
-    app, window = create_application(sys.argv)
+    app, window = create_application(
+        sys.argv,
+        enable_autosave_recovery_prompt=True,
+        confirm_on_close=True,
+    )
     window.show()
+    window.maybe_prompt_autosave_recovery()
     return app.exec()
 
 

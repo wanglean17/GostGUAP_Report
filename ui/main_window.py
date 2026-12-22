@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Mapping, Sequence
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QFont,
     QIcon,
     QPainter,
@@ -49,6 +53,11 @@ from PySide6.QtWidgets import (
 
 from core.ai_client import AIConfigStore
 from core.docx_builder import ReportBuildError, build_report
+from core.linter import (
+    LintIssue,
+    apply_safe_typography_fixes,
+    lint_markdown_report,
+)
 from core.mermaid_renderer import DEFAULT_MERMAID_CACHE_DIR
 from core.models import (
     TABLE_CONTINUATION_ALIGNS,
@@ -65,6 +74,7 @@ from core.office_backend import (
     postprocess_docx,
 )
 from core.parser import ParseResult, parse_markdown
+from core.paths import get_data_path
 from core.pdf_preview import (
     PdfPreviewRenderer,
     cleanup_preview_path,
@@ -88,6 +98,20 @@ from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
 from ui.title_dialog import TitleStandaloneWindow
 from ui.title_widget import ReportOptionsWidget, TitleFormWidget
+
+_AUTOSAVE_INTERVAL_MS = 60_000
+_DEFAULT_AUTOSAVE_PATH = get_data_path("autosave_recovery.gostrep")
+_DROP_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+_DROP_TABLE_EXTS = frozenset({".xlsx", ".csv"})
+_DROP_CODE_EXTS = frozenset(
+    {".py", ".cpp", ".c", ".h", ".hpp", ".cs", ".js", ".ts", ".java", ".txt", ".json"}
+)
+_DROP_SUPPORTED_EXTS = (
+    frozenset({PROJECT_EXTENSION, ".pdf"})
+    | _DROP_IMAGE_EXTS
+    | _DROP_TABLE_EXTS
+    | _DROP_CODE_EXTS
+)
 
 
 def _create_app_icon() -> QIcon:
@@ -234,6 +258,9 @@ class MainWindow(QMainWindow):
         pasted_images_dir: Path | str | None = None,
         office_status: OfficeBackendStatus | None = None,
         ai_config_store: AIConfigStore | None = None,
+        autosave_path: Path | str | None = None,
+        enable_autosave_recovery_prompt: bool = False,
+        confirm_on_close: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -242,6 +269,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Генератор отчётов ГУАП")
         self.resize(1180, 780)
         self.setMinimumSize(940, 620)
+        self.setAcceptDrops(True)
 
         self._presets_path = Path(presets_path)
         self._presets: PresetsStore = load_presets(self._presets_path)
@@ -253,6 +281,11 @@ class MainWindow(QMainWindow):
         self._office_status: OfficeBackendStatus = (
             office_status if office_status is not None else detect_office_backend()
         )
+        self._autosave_path: Path = (
+            Path(autosave_path) if autosave_path is not None else _DEFAULT_AUTOSAVE_PATH
+        )
+        self._enable_autosave_recovery_prompt = enable_autosave_recovery_prompt
+        self._confirm_on_close = confirm_on_close
 
         self._project_path: Path | None = None
         self._project_temp_dir: Path | None = None
@@ -260,6 +293,7 @@ class MainWindow(QMainWindow):
         self._last_io_warnings: list[str] = []
         self._parse_result: ParseResult | None = None
         self._last_issues: list[ValidationIssue] = []
+        self._last_lint_issues: list[LintIssue] = []
         self._last_docx_path: Path | None = None
         self._last_pdf_path: Path | None = None
         self._preview_temp_dir: Path | None = None
@@ -270,10 +304,19 @@ class MainWindow(QMainWindow):
         self._tray_icon: QSystemTrayIcon | None = None
         self._title_window: TitleStandaloneWindow | None = None
         self._pdf_extractor_dialog: PdfExtractorDialog | None = None
+        self._is_dirty: bool = False
+        self._suppress_dirty: bool = True
 
         self._build_ui()
         self._sync_export_table_align_from_options()
         self._refresh_validation()
+        self._suppress_dirty = False
+        self.set_dirty(False)
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(_AUTOSAVE_INTERVAL_MS)
+        self._autosave_timer.timeout.connect(self._on_autosave_tick)
+        self._autosave_timer.start()
 
     # ------------------------------------------------------------------
     # Построение интерфейса
@@ -322,7 +365,7 @@ class MainWindow(QMainWindow):
         layout.addSpacing(12)
 
         self.new_project_btn = QPushButton("Новый проект")
-        self.new_project_btn.clicked.connect(self.new_project)
+        self.new_project_btn.clicked.connect(self._on_new_project)
 
         self.open_project_btn = QPushButton("Открыть .gostrep")
         self.open_project_btn.clicked.connect(self._on_open_project)
@@ -387,6 +430,8 @@ class MainWindow(QMainWindow):
         self.section_page_breaks_check = self.options_widget.section_page_breaks_check
         self.table_continuation_check = self.options_widget.table_continuation_check
         self.table_continuation_align_combo = self.options_widget.table_continuation_align_combo
+        self.table_caption_align_combo = self.options_widget.table_caption_align_combo
+        self.body_font_size_combo = self.options_widget.body_font_size_combo
 
         layout.addWidget(self.options_widget)
         layout.addStretch(1)
@@ -408,6 +453,12 @@ class MainWindow(QMainWindow):
         self.clear_md_btn = QPushButton("Очистить")
         self.clear_md_btn.clicked.connect(self._on_clear_markdown)
 
+        self.autofix_typography_btn = QPushButton("Автофикс типографики")
+        self.autofix_typography_btn.setToolTip(
+            "Безопасно исправить неразрывные пробелы, лишние пробелы и прямые кавычки вне кода/LaTeX/URL"
+        )
+        self.autofix_typography_btn.clicked.connect(self.apply_typography_autofix)
+
         self.parse_btn = QPushButton("Разобрать текст")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self.parse_current_markdown)
@@ -417,6 +468,7 @@ class MainWindow(QMainWindow):
 
         toolbar.addWidget(self.load_md_btn)
         toolbar.addWidget(self.clear_md_btn)
+        toolbar.addWidget(self.autofix_typography_btn)
         toolbar.addWidget(self.parse_btn)
         toolbar.addStretch(1)
         toolbar.addWidget(self.parse_status_badge)
@@ -440,7 +492,7 @@ class MainWindow(QMainWindow):
             "Вставьте сюда Markdown-текст отчёта (например, сгенерированный по промту с вкладки 5)\n"
             "и нажмите «Разобрать текст»."
         )
-        self.markdown_edit.textChanged.connect(self._clear_markdown_highlight)
+        self.markdown_edit.textChanged.connect(self._on_markdown_text_changed)
         left_layout.addWidget(md_lbl)
         left_layout.addWidget(self.markdown_edit, 1)
         splitter.addWidget(left)
@@ -484,7 +536,7 @@ class MainWindow(QMainWindow):
             arrow_style_getter=lambda: self.get_report_options().flowchart_arrow_style,
             parent=self,
         )
-        self.assets_panel.assets_changed.connect(self._refresh_validation)
+        self.assets_panel.assets_changed.connect(self._on_assets_changed)
         self.assets_panel.status_message.connect(self._show_status_message)
         self.assets_panel.insert_figure_placeholder_requested.connect(
             self._on_insert_chart_figure_slot
@@ -530,6 +582,36 @@ class MainWindow(QMainWindow):
         self.issues_list.itemClicked.connect(self._on_issue_item_clicked)
         self.issues_list.itemDoubleClicked.connect(self._on_issue_item_clicked)
         layout.addWidget(self.issues_list, 1)
+
+        # Отдельная неблокирующая секция академического линтера и типографики
+        self.linter_group = QGroupBox("Академический линтер и типографика (не блокирует сборку)")
+        linter_layout = QVBoxLayout(self.linter_group)
+        linter_layout.setContentsMargins(10, 10, 10, 10)
+        linter_layout.setSpacing(6)
+
+        linter_top = QHBoxLayout()
+        linter_top.setSpacing(8)
+        self.linter_summary_badge = QLabel("Замечаний нет")
+        set_badge_style(self.linter_summary_badge, "neutral")
+        self.export_autofix_typography_btn = QPushButton("Автофикс типографики")
+        self.export_autofix_typography_btn.setToolTip(
+            "Исправить неразрывные пробелы, пробелы и кавычки и сразу пересчитать проверку"
+        )
+        self.export_autofix_typography_btn.clicked.connect(self.apply_typography_autofix)
+        linter_top.addWidget(QLabel("Проверка стиля, 1-го лица, тавтологий и типографики:"))
+        linter_top.addStretch(1)
+        linter_top.addWidget(self.linter_summary_badge)
+        linter_top.addWidget(self.export_autofix_typography_btn)
+        linter_layout.addLayout(linter_top)
+
+        self.linter_issues_list = QListWidget()
+        self.linter_issues_list.setAlternatingRowColors(True)
+        self.linter_issues_list.setMaximumHeight(130)
+        self.linter_issues_list.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        self.linter_issues_list.itemClicked.connect(self._on_linter_issue_clicked)
+        self.linter_issues_list.itemDoubleClicked.connect(self._on_linter_issue_clicked)
+        linter_layout.addWidget(self.linter_issues_list)
+        layout.addWidget(self.linter_group)
 
         # Панель движка постобработки и настроек экспорта (не сжимается ниже естественной высоты)
         self.export_postprocess_box = QGroupBox("Постобработка и предпросмотр PDF")
@@ -698,9 +780,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Пресеты сохранены", 3000)
 
     def _on_title_or_options_changed(self) -> None:
+        self._mark_dirty()
         self._sync_export_table_align_from_options()
         if hasattr(self, "prompt_tab"):
             self.prompt_tab.sync_options(self.get_report_options())
+        self._refresh_validation()
+
+    def _on_markdown_text_changed(self) -> None:
+        self._clear_markdown_highlight()
+        self._mark_dirty()
+
+    def _on_assets_changed(self) -> None:
+        self._mark_dirty()
         self._refresh_validation()
 
     def _sync_export_table_align_from_options(self) -> None:
@@ -1220,7 +1311,94 @@ class MainWindow(QMainWindow):
                 self.issues_list.addItem(item)
 
         self._update_parser_warnings_list()
+        self._refresh_linter()
         return issues
+
+    def _refresh_linter(self) -> list[LintIssue]:
+        if not hasattr(self, "linter_issues_list"):
+            return []
+        self.linter_issues_list.clear()
+        text = self.markdown_edit.toPlainText()
+        if not text.strip():
+            self._last_lint_issues = []
+            set_badge_style(self.linter_summary_badge, "neutral", "Нет текста")
+            self.linter_issues_list.addItem(
+                QListWidgetItem("Добавьте текст отчёта на вкладке 2 для проверки типографики и стиля.")
+            )
+            return []
+
+        lint_issues = lint_markdown_report(text)
+        self._last_lint_issues = lint_issues
+        if not lint_issues:
+            set_badge_style(self.linter_summary_badge, "ok", "Замечаний нет")
+            ok_item = QListWidgetItem("✓ Замечаний линтера и типографики не обнаружено.")
+            ok_item.setForeground(QColor("#77EBA9"))
+            self.linter_issues_list.addItem(ok_item)
+            return []
+
+        warn_count = sum(1 for i in lint_issues if i.severity == "warning")
+        fix_count = sum(1 for i in lint_issues if i.auto_fixable)
+        badge_level = "warning" if warn_count > 0 else "neutral"
+        set_badge_style(
+            self.linter_summary_badge,
+            badge_level,
+            f"Замечаний: {len(lint_issues)} (автофикс: {fix_count})",
+        )
+        for li in lint_issues:
+            tag = " [автофикс]" if li.auto_fixable else ""
+            item = QListWidgetItem(f"{li}{tag}")
+            item.setData(Qt.ItemDataRole.UserRole, li)
+            item.setToolTip(
+                f"Строка {li.source_line}: {li.snippet}\nНажмите для перехода во вкладку 2."
+            )
+            item.setForeground(
+                QColor("#FAD177") if li.severity == "warning" else QColor("#9BB7F0")
+            )
+            self.linter_issues_list.addItem(item)
+        return lint_issues
+
+    def apply_typography_autofix(self) -> dict[str, int]:
+        """Применить безопасный автофикс типографики с поддержкой отмены одним Ctrl+Z."""
+        original = self.markdown_edit.toPlainText()
+        fixed, stats = apply_safe_typography_fixes(original)
+        if stats["total"] == 0 or fixed == original:
+            self.statusBar().showMessage("Автофикс типографики: исправлений не требуется", 4000)
+            self._refresh_validation()
+            return stats
+
+        cursor = self.markdown_edit.textCursor()
+        old_pos = cursor.position()
+        scroll_bar = self.markdown_edit.verticalScrollBar()
+        old_scroll = scroll_bar.value() if scroll_bar is not None else 0
+
+        cursor.beginEditBlock()
+        try:
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(fixed)
+        finally:
+            cursor.endEditBlock()
+
+        new_pos = min(old_pos, len(self.markdown_edit.toPlainText()))
+        cursor.setPosition(new_pos)
+        self.markdown_edit.setTextCursor(cursor)
+        if scroll_bar is not None:
+            scroll_bar.setValue(old_scroll)
+
+        self._refresh_validation()
+        self.statusBar().showMessage(
+            f"Автофикс типографики: исправлено {stats['total']} "
+            f"(NBSP: {stats['nbsp']}, кавычки: {stats['quotes']}, пробелы: {stats['spaces']}). "
+            "Отмена — Ctrl+Z.",
+            6000,
+        )
+        return stats
+
+    def _on_linter_issue_clicked(self, item: QListWidgetItem) -> None:
+        li = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(li, LintIssue):
+            self.tabs.setCurrentIndex(1)
+            level = IssueLevel.WARNING if li.severity == "warning" else None
+            self.jump_to_markdown_line(li.source_line, level=level)
 
     # ------------------------------------------------------------------
     # Навигация по замечаниям и дереву структуры
@@ -1635,48 +1813,296 @@ class MainWindow(QMainWindow):
         temp_dir: Path | None = None,
         mermaid_cache_dir: Path | None = None,
     ) -> None:
-        self._clear_pdf_preview()
-        self._replace_project_temp_dir(temp_dir)
-        self._project_mermaid_cache_dir = mermaid_cache_dir
-        self._project_path = project_path
-        self.title_form.set_title_data(draft.title)
-        self.set_report_options(draft.options)
-        self.markdown_edit.setPlainText(draft.markdown)
+        prev_suppress = self._suppress_dirty
+        self._suppress_dirty = True
+        try:
+            self._clear_pdf_preview()
+            self._replace_project_temp_dir(temp_dir)
+            self._project_mermaid_cache_dir = mermaid_cache_dir
+            self._project_path = project_path
+            self.title_form.set_title_data(draft.title)
+            self.set_report_options(draft.options)
+            self.markdown_edit.setPlainText(draft.markdown)
 
-        if draft.markdown.strip():
-            result = parse_markdown(draft.markdown, work_num=draft.title.work_number or "1")
-            result.document.title = draft.title
-            result.document.options = draft.options
-            self._parse_result = result
-            self.title_form.set_title_hints(result.title_hints)
-            self._populate_structure_tree(result)
-            self.assets_panel.set_document(
-                result.document,
-                draft.assets,
-                draft.asset_sources,
-            )
-            set_badge_style(
-                self.parse_status_badge,
-                "ok" if result.document.blocks else "warning",
-                f"Блоков: {len(result.document.blocks)} | Слотов: {len(result.document.slots)}",
-            )
-        else:
-            self._parse_result = None
-            self.structure_tree.clear()
-            self.parser_warnings_list.clear()
-            self.title_form.set_title_hints({})
-            self.assets_panel.set_document(ReportDocument(), {})
-            set_badge_style(self.parse_status_badge, "neutral", "Не разобран")
+            if draft.markdown.strip():
+                result = parse_markdown(draft.markdown, work_num=draft.title.work_number or "1")
+                result.document.title = draft.title
+                result.document.options = draft.options
+                self._parse_result = result
+                self.title_form.set_title_hints(result.title_hints)
+                self._populate_structure_tree(result)
+                self.assets_panel.set_document(
+                    result.document,
+                    draft.assets,
+                    draft.asset_sources,
+                )
+                set_badge_style(
+                    self.parse_status_badge,
+                    "ok" if result.document.blocks else "warning",
+                    f"Блоков: {len(result.document.blocks)} | Слотов: {len(result.document.slots)}",
+                )
+            else:
+                self._parse_result = None
+                self.structure_tree.clear()
+                self.parser_warnings_list.clear()
+                self.title_form.set_title_hints({})
+                self.assets_panel.set_document(ReportDocument(), {})
+                set_badge_style(self.parse_status_badge, "neutral", "Не разобран")
 
-        self._refresh_validation()
+            self._refresh_validation()
+        finally:
+            self._suppress_dirty = prev_suppress
+        self.set_dirty(False)
+
+    # ------------------------------------------------------------------
+    # Отслеживание несохранённых изменений (dirty) и автосохранение
+    # ------------------------------------------------------------------
+
+    def is_dirty(self) -> bool:
+        return self._is_dirty
+
+    def set_dirty(self, dirty: bool) -> None:
+        self._is_dirty = bool(dirty)
         self._update_window_title()
+
+    def _mark_dirty(self) -> None:
+        if self._suppress_dirty:
+            return
+        if not self._is_dirty:
+            self.set_dirty(True)
+
+    def _has_project_content(self) -> bool:
+        if self.markdown_edit.toPlainText().strip():
+            return True
+        t = self.title_form.get_title_data()
+        return bool(t.work_title.strip() or t.course_name.strip() or t.teacher_name.strip())
 
     def _update_window_title(self) -> None:
         base = f"{APP_NAME} v{APP_VERSION} — Генератор отчётов ГУАП"
+        prefix = "* " if self._is_dirty else ""
         if self._project_path:
-            self.setWindowTitle(f"{self._project_path.name} — {base}")
+            self.setWindowTitle(f"{prefix}{self._project_path.name} — {base}")
         else:
-            self.setWindowTitle(base)
+            self.setWindowTitle(f"{prefix}{base}")
+
+    def _confirm_discard_changes(self) -> bool:
+        """Спросить о сохранении несохранённых изменений. Возвращает True, если можно продолжать."""
+        if not self._is_dirty:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Несохранённые изменения")
+        box.setText("В проекте есть несохранённые изменения. Сохранить перед продолжением?")
+        save_btn = box.addButton("Сохранить", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("Не сохранять", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is discard_btn:
+            return True
+        if clicked is save_btn:
+            if self._project_path is not None:
+                try:
+                    self.save_project_to(self._project_path)
+                    return True
+                except OSError as exc:
+                    QMessageBox.critical(self, "Ошибка сохранения проекта", str(exc))
+                    return False
+            self._on_save_project()
+            return not self._is_dirty
+        return False
+
+    def run_autosave(self) -> bool:
+        """Атомарно сохранить резервную копию проекта, если есть несохранённые правки."""
+        if not self._is_dirty or not self._has_project_content():
+            return False
+        target = self._autosave_path
+        tmp_path: Path | None = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target.name}.",
+                suffix=PROJECT_EXTENSION,
+                dir=str(target.parent),
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            base_dir = self._project_path.parent if self._project_path else None
+            result = save_project_bundle(
+                self.to_project_draft(),
+                tmp_path,
+                base_dir=base_dir,
+                mermaid_cache_dirs=self._mermaid_cache_dirs(),
+            )
+            os.replace(result.path, target)
+            return True
+        except Exception:  # noqa: BLE001
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            return False
+
+    def _on_autosave_tick(self) -> None:
+        self.run_autosave()
+
+    def _remove_autosave_file(self) -> None:
+        try:
+            if self._autosave_path.is_file():
+                self._autosave_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def maybe_prompt_autosave_recovery(self) -> bool:
+        """При старте предложить восстановить резервную копию предыдущей сессии."""
+        if not self._enable_autosave_recovery_prompt:
+            return False
+        if not self._autosave_path.is_file():
+            return False
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Восстановление сессии")
+        box.setText("Найдена резервная копия предыдущей сессии. Восстановить?")
+        restore_btn = box.addButton("Восстановить", QMessageBox.ButtonRole.AcceptRole)
+        delete_btn = box.addButton("Удалить", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(restore_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is restore_btn:
+            try:
+                result = load_project_bundle(self._autosave_path)
+                self.load_project_draft(
+                    result.draft,
+                    project_path=None,
+                    temp_dir=result.temp_dir,
+                    mermaid_cache_dir=result.mermaid_cache_dir,
+                )
+                self.set_dirty(True)
+                self.statusBar().showMessage(
+                    "Резервная копия сессии восстановлена (не забудьте сохранить проект)",
+                    5000,
+                )
+                return True
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(
+                    self,
+                    "Ошибка восстановления",
+                    f"Не удалось открыть резервную копию:\n{exc}",
+                )
+                self._remove_autosave_file()
+                return False
+        if clicked is delete_btn:
+            self._remove_autosave_file()
+        return False
+
+    # ------------------------------------------------------------------
+    # Drag-and-Drop локальных файлов на главное окно
+    # ------------------------------------------------------------------
+
+    def _extract_droppable_paths(self, event) -> list[Path]:  # noqa: ANN001
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[Path] = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            if p.is_file() and p.suffix.lower() in _DROP_SUPPORTED_EXTS:
+                paths.append(p)
+        return paths
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if self._extract_droppable_paths(event):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        paths = self._extract_droppable_paths(event)
+        if not paths:
+            super().dropEvent(event)
+            return
+        event.acceptProposedAction()
+        self.handle_dropped_files(paths)
+
+    def handle_dropped_files(self, paths: Sequence[Path]) -> int:
+        """Обработать перетащенные на окно локальные файлы по расширению."""
+        handled = 0
+        for p in paths:
+            ext = p.suffix.lower()
+            if ext == PROJECT_EXTENSION:
+                if self._confirm_discard_changes():
+                    try:
+                        self.open_project_from(p)
+                        handled += 1
+                    except Exception as exc:  # noqa: BLE001
+                        QMessageBox.critical(self, "Ошибка открытия проекта", str(exc))
+            elif ext == ".pdf":
+                dlg = self.open_pdf_extractor_dialog()
+                if dlg.set_pdf_path(p):
+                    self.statusBar().showMessage(f"Открыта PDF-методичка: {p.name}", 4000)
+                    handled += 1
+            elif ext in _DROP_IMAGE_EXTS:
+                cards = [
+                    c for c in self.assets_panel.slot_cards().values()
+                    if c.block.block_type == BlockType.FIGURE and not c.files()
+                ]
+                if cards:
+                    cards[0].set_files([str(p)])
+                    self.tabs.setCurrentIndex(2)
+                    self.assets_panel.focus_slot(cards[0].slot_id)
+                    self.statusBar().showMessage(f"Скриншот прикреплён: {p.name}", 4000)
+                    handled += 1
+                else:
+                    self.statusBar().showMessage(
+                        f"Нет свободных слотов скриншотов для файла: {p.name}", 5000
+                    )
+            elif ext in _DROP_CODE_EXTS:
+                listing_cards = [
+                    c for c in self.assets_panel.slot_cards().values()
+                    if c.block.block_type == BlockType.EXTERNAL_LISTING
+                ]
+                target = None
+                fname_low = p.name.lower()
+                for card in listing_cards:
+                    hint = str(card.block.meta.get("file_hint") or "").strip()
+                    if hint and Path(hint).name.lower() == fname_low:
+                        target = card
+                        break
+                if target is None:
+                    empty = [c for c in listing_cards if not c.files()]
+                    target = empty[0] if empty else None
+                if target is not None:
+                    target.set_files([str(p)])
+                    self.tabs.setCurrentIndex(2)
+                    self.assets_panel.focus_slot(target.slot_id)
+                    self.statusBar().showMessage(f"Файл кода прикреплён: {p.name}", 4000)
+                    handled += 1
+                else:
+                    self.statusBar().showMessage(
+                        f"Нет свободных слотов кода для файла: {p.name}", 5000
+                    )
+            elif ext in _DROP_TABLE_EXTS:
+                table_cards = [
+                    c for c in self.assets_panel.slot_cards().values()
+                    if c.block.block_type == BlockType.EXTERNAL_TABLE and not c.files()
+                ]
+                if table_cards and hasattr(table_cards[0], "load_from_file"):
+                    if table_cards[0].load_from_file(p):
+                        self.tabs.setCurrentIndex(2)
+                        self.assets_panel.focus_slot(table_cards[0].slot_id)
+                        self.statusBar().showMessage(f"Таблица импортирована: {p.name}", 4000)
+                        handled += 1
+                else:
+                    self.statusBar().showMessage(
+                        f"Нет свободных слотов таблиц для файла: {p.name}", 5000
+                    )
+        return handled
+
+    def _on_new_project(self) -> None:
+        if not self._confirm_discard_changes():
+            return
+        self.new_project()
 
     def new_project(self) -> None:
         self._last_io_warnings = []
@@ -1704,7 +2130,7 @@ class MainWindow(QMainWindow):
         )
         self._last_io_warnings = list(result.warnings)
         self._project_path = result.path
-        self._update_window_title()
+        self.set_dirty(False)
         if result.warnings:
             self.statusBar().showMessage(
                 f"Проект сохранён с предупреждениями ({len(result.warnings)}): {result.path.name}",
@@ -1768,6 +2194,8 @@ class MainWindow(QMainWindow):
             )
 
     def _on_open_project(self) -> None:
+        if not self._confirm_discard_changes():
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Открыть проект GostGUAP",
@@ -1793,6 +2221,12 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._confirm_on_close and not self._confirm_discard_changes():
+            event.ignore()
+            return
+        if hasattr(self, "_autosave_timer"):
+            self._autosave_timer.stop()
+        self._remove_autosave_file()
         if hasattr(self, "prompt_tab") and self.prompt_tab._gen_worker is not None:
             if self.prompt_tab._gen_worker.isRunning():
                 self.prompt_tab.cancel_ai_generation()

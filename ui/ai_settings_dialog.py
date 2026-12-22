@@ -58,6 +58,7 @@ class AISettingsDialog(QDialog):
         self._config: AIConfig = self._store.load()
         self._test_worker: ConnectionTestWorker | None = None
         self._loading = False
+        self._applying_preset = False
         self._build_ui()
         self._populate_from_config(self._config)
 
@@ -85,6 +86,7 @@ class AISettingsDialog(QDialog):
 
         self.base_url_edit = QLineEdit()
         self.base_url_edit.setPlaceholderText("https://api.openai.com/v1")
+        self.base_url_edit.textChanged.connect(self._on_base_url_changed)
         form.addRow("Base URL:", self.base_url_edit)
 
         self.model_edit = QLineEdit()
@@ -185,11 +187,31 @@ class AISettingsDialog(QDialog):
             return
         key = str(self.provider_combo.currentData() or "custom")
         preset = get_provider_preset(key)
-        if preset.base_url:
-            self.base_url_edit.setText(preset.base_url)
-        if preset.default_model:
-            self.model_edit.setText(preset.default_model)
+        self._applying_preset = True
+        try:
+            if preset.base_url:
+                self.base_url_edit.setText(preset.base_url)
+            if preset.default_model:
+                self.model_edit.setText(preset.default_model)
+        finally:
+            self._applying_preset = False
         set_badge_style(self.status_badge, "neutral", "Не проверялось")
+
+    def _on_base_url_changed(self, new_text: str) -> None:
+        if self._loading or self._applying_preset:
+            return
+        current_key = str(self.provider_combo.currentData() or "custom")
+        if current_key == "custom":
+            return
+        preset = get_provider_preset(current_key)
+        if new_text.strip() != (preset.base_url or "").strip():
+            custom_idx = self.provider_combo.findData("custom")
+            if custom_idx >= 0:
+                self.provider_combo.blockSignals(True)
+                try:
+                    self.provider_combo.setCurrentIndex(custom_idx)
+                finally:
+                    self.provider_combo.blockSignals(False)
 
     def _on_toggle_key_visibility(self, checked: bool) -> None:
         self.api_key_edit.setEchoMode(

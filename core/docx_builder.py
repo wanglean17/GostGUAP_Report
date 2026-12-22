@@ -155,8 +155,8 @@ def _add_run(paragraph, text: str, **kwargs: Any):
     return run
 
 
-def _mark_font(paragraph) -> None:
-    """Шрифт знака абзаца (важно для пустых строк ``¶``): TNR 12."""
+def _mark_font(paragraph, size: float = FONT_SIZE_PT) -> None:
+    """Шрифт знака абзаца (важно для пустых строк ``¶``): TNR 12/14."""
     ppr = paragraph._p.get_or_add_pPr()
     rpr = ppr.find(qn("w:rPr"))
     if rpr is None:
@@ -168,7 +168,29 @@ def _mark_font(paragraph) -> None:
         if el is None:
             el = OxmlElement(tag)
             rpr.append(el)
-        el.set(qn("w:val"), str(FONT_SIZE_PT * 2))
+        el.set(qn("w:val"), str(int(size * 2)))
+
+
+_PPR_AFTER_SUPPRESS_HYPHENS = frozenset(
+    {
+        "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap",
+        "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl",
+        "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+    }
+)
+
+
+def _set_suppress_auto_hyphens(paragraph) -> None:
+    """Запретить автоматические переносы слов в заголовках (п. 3.9 ГУАП)."""
+    ppr = paragraph._p.get_or_add_pPr()
+    if ppr.find(qn("w:suppressAutoHyphens")) is not None:
+        return
+    el = OxmlElement("w:suppressAutoHyphens")
+    for child in ppr:
+        if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in _PPR_AFTER_SUPPRESS_HYPHENS:
+            child.addprevious(el)
+            return
+    ppr.append(el)
 
 
 def _format_paragraph(
@@ -181,6 +203,7 @@ def _format_paragraph(
     keep_next: bool = False,
     keep_together: bool = True,
     page_break_before: bool = False,
+    size: float = FONT_SIZE_PT,
 ) -> None:
     pf = paragraph.paragraph_format
     pf.alignment = align
@@ -197,7 +220,7 @@ def _format_paragraph(
     pf.keep_with_next = keep_next
     if page_break_before:
         pf.page_break_before = True
-    _mark_font(paragraph)
+    _mark_font(paragraph, size=size)
 
 
 def _apply_em_dash(text: str, mode: str = "en_dash") -> str:
@@ -228,12 +251,19 @@ def _twips_from_cm(cm: float) -> int:
 # --------------------------------------------------------------------------
 
 
-def _add_field(paragraph, instruction: str, placeholder: str = "", *, dirty: bool = False) -> None:
+def _add_field(
+    paragraph,
+    instruction: str,
+    placeholder: str = "",
+    *,
+    dirty: bool = False,
+    size: float = FONT_SIZE_PT,
+) -> None:
     """Сложное поле Word (begin / instrText / separate / текст / end)."""
 
     def fld(kind: str):
         run = paragraph.add_run()
-        _style_run(run)
+        _style_run(run, size=size)
         el = OxmlElement("w:fldChar")
         el.set(qn("w:fldCharType"), kind)
         if dirty and kind == "begin":
@@ -242,17 +272,17 @@ def _add_field(paragraph, instruction: str, placeholder: str = "", *, dirty: boo
 
     fld("begin")
     run = paragraph.add_run()
-    _style_run(run)
+    _style_run(run, size=size)
     instr = OxmlElement("w:instrText")
     instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     instr.text = f" {instruction} "
     run._r.append(instr)
     fld("separate")
-    _add_run(paragraph, placeholder)
+    _add_run(paragraph, placeholder, size=size)
     fld("end")
 
 
-def _setup_section(doc: DocxDocument, title_page: bool) -> None:
+def _setup_section(doc: DocxDocument, title_page: bool, body_font_size: int = FONT_SIZE_PT) -> None:
     section = doc.sections[0]
     section.orientation = WD_ORIENT.PORTRAIT
     section.page_width = Mm(210)
@@ -264,15 +294,21 @@ def _setup_section(doc: DocxDocument, title_page: bool) -> None:
     section.gutter = Cm(0)
     section.different_first_page_header_footer = title_page
 
-    # основной нижний колонтитул: PAGE по центру, TNR 12, без точки
+    # основной нижний колонтитул: PAGE по центру, TNR 12/14, без точки
     footer = section.footer
     footer.is_linked_to_previous = False
     paragraph = footer.paragraphs[0]
     for child in list(paragraph._p):
         if child.tag != qn("w:pPr"):
             paragraph._p.remove(child)
-    _format_paragraph(paragraph, align=WD_ALIGN_PARAGRAPH.CENTER, line=None, keep_together=False)
-    _add_field(paragraph, "PAGE", "2")
+    _format_paragraph(
+        paragraph,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        line=None,
+        keep_together=False,
+        size=body_font_size,
+    )
+    _add_field(paragraph, "PAGE", "2", size=body_font_size)
 
     if title_page:
         first = section.first_page_footer
@@ -290,8 +326,8 @@ def _ensure_style(doc: DocxDocument, name: str):
         return doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
 
 
-def _setup_styles(doc: DocxDocument) -> None:
-    """Heading 1/2 строго под TNR 12 Bold. Normal не трогаем (титульник)."""
+def _setup_styles(doc: DocxDocument, body_font_size: int = FONT_SIZE_PT) -> None:
+    """Heading 1/2 строго под TNR 12/14 Bold. Normal не трогаем (титульник)."""
     normal = doc.styles["Normal"]
 
     for level in (1, 2):
@@ -299,7 +335,7 @@ def _setup_styles(doc: DocxDocument) -> None:
         style.base_style = normal
         style.next_paragraph_style = normal
         style.font.name = FONT_NAME
-        style.font.size = Pt(FONT_SIZE_PT)
+        style.font.size = Pt(body_font_size)
         style.font.bold = True
         style.font.italic = False
         style.font.color.rgb = RGBColor(0, 0, 0)
@@ -477,6 +513,8 @@ class _Builder:
         self.report = report
         self.doc = doc
         self.options = report.options
+        raw_fs = getattr(self.options, "body_font_size", FONT_SIZE_PT)
+        self.body_font_size: int = int(raw_fs) if int(raw_fs) in (12, 14) else FONT_SIZE_PT
         self.base_dir = base_dir
         self.mermaid_cache_dir = mermaid_cache_dir or DEFAULT_MERMAID_CACHE_DIR
         self.extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
@@ -649,9 +687,17 @@ class _Builder:
             self._pending_page_break = False
         return p
 
+    def _fmt(self, paragraph, **kwargs: Any) -> None:
+        kwargs.setdefault("size", self.body_font_size)
+        _format_paragraph(paragraph, **kwargs)
+
+    def _run(self, paragraph, text: str, **kwargs: Any):
+        kwargs.setdefault("size", self.body_font_size)
+        return _add_run(paragraph, text, **kwargs)
+
     def blank(self) -> None:
         p = self._new_paragraph()
-        _format_paragraph(p, keep_next=False)
+        self._fmt(p, keep_next=False)
         self._mark("blank")
 
     def _blank_after_block(self) -> None:
@@ -689,7 +735,7 @@ class _Builder:
         link.set(qn("r:id"), r_id)
         link.set(qn("w:history"), "1")
         run = paragraph.add_run(self._fix_dashes(text))
-        _style_run(run, color=HYPERLINK_COLOR, underline=True)
+        _style_run(run, color=HYPERLINK_COLOR, underline=True, size=self.body_font_size)
         link.append(run._r)  # переносим run внутрь w:hyperlink
         paragraph._p.append(link)
 
@@ -723,7 +769,7 @@ class _Builder:
                 if render.kind == "omml":
                     paragraph._p.append(render.element)
                 else:
-                    _add_run(paragraph, render.text, bold=bold)
+                    self._run(paragraph, render.text, bold=bold)
             else:
                 text = tok.get("text", "")
                 if not tok.get("code"):
@@ -734,7 +780,7 @@ class _Builder:
                             suffix_after="".join(token_texts[idx + 1 :]),
                         )
                     text = self._fix_dashes(text)
-                _add_run(
+                self._run(
                     paragraph,
                     text,
                     italic=True if tok.get("italic") else None,
@@ -777,14 +823,15 @@ class _Builder:
         p = self._new_paragraph()
         if self.toc_mode:
             p.style = self.doc.styles[f"Heading {level}"]
-        _format_paragraph(
+        self._fmt(
             p,
             align=align,
             first_cm=first_cm,
             keep_next=True,
             page_break_before=page_break_before,
         )
-        _add_run(p, self._fix_dashes(text), bold=True)
+        _set_suppress_auto_hyphens(p)
+        self._run(p, self._fix_dashes(text), bold=True)
         return p
 
     def section(self, block: DocBlock, level: int) -> None:
@@ -854,7 +901,7 @@ class _Builder:
     def paragraph(self, block: DocBlock) -> None:
         p = self._new_paragraph()
         intro = block.text.rstrip().endswith(":")
-        _format_paragraph(p, first_cm=FIRST_LINE_CM, keep_next=intro)
+        self._fmt(p, first_cm=FIRST_LINE_CM, keep_next=intro)
         self._add_inlines(p, block, rewrite_refs=True)
         self._mark("paragraph")
 
@@ -870,12 +917,12 @@ class _Builder:
         if level == 1:
             self.list_counters[2] = 0
         p = self._new_paragraph()
-        _format_paragraph(
+        self._fmt(
             p,
             left_cm=0.0 if level == 1 else FIRST_LINE_CM,
             first_cm=FIRST_LINE_CM,
         )
-        _add_run(p, f"{marker}\t")
+        self._run(p, f"{marker}\t")
         self._add_inlines(p, block, rewrite_refs=True)
         self._mark("list")
 
@@ -883,11 +930,11 @@ class _Builder:
 
     def formula(self, block: DocBlock) -> None:
         p = self._new_paragraph()
-        _format_paragraph(p)
+        self._fmt(p)
         if block.number:
             number = self._next_object_number("formula")
             fill_numbered_formula_paragraph(p, block.text, number)
-            _mark_font(p)
+            _mark_font(p, size=self.body_font_size)
         else:
             render = render_block_math(block.text, display=True)
             p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -895,7 +942,7 @@ class _Builder:
             if render.kind == "omml":
                 p._p.append(render.element)  # m:oMathPara — центр средствами Word
             else:
-                _add_run(p, render.text)
+                self._run(p, render.text)
         self._mark("formula")
 
     # -- таблицы -----------------------------------------------------------
@@ -908,8 +955,13 @@ class _Builder:
 
         number = self._next_object_number("table")
         cap = self._new_paragraph()
-        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.RIGHT, keep_next=True)
-        _add_run(cap, _caption_text("Таблица", number, block.caption, self.options.em_dash_mode))
+        cap_align = (
+            WD_ALIGN_PARAGRAPH.LEFT
+            if self.options.table_caption_align == "left"
+            else WD_ALIGN_PARAGRAPH.RIGHT
+        )
+        self._fmt(cap, align=cap_align, left_cm=0.0, first_cm=0.0, keep_next=True)
+        self._run(cap, _caption_text("Таблица", number, block.caption, self.options.em_dash_mode))
 
         raw_rows = block.meta.get("raw_rows") if block.block_type == BlockType.TABLE else None
         use_raw = (
@@ -939,7 +991,7 @@ class _Builder:
             raw_row = raw_rows[r_idx] if use_raw else None
             for c_idx, value in enumerate(row):
                 paragraph = table.cell(target_row_idx, c_idx).paragraphs[0]
-                _format_paragraph(
+                self._fmt(
                     paragraph,
                     align=WD_ALIGN_PARAGRAPH.LEFT,
                     keep_together=True,
@@ -989,8 +1041,8 @@ class _Builder:
     def listing(self, block: DocBlock, code: str, language: str, filename: str = "") -> None:
         number = self._next_object_number("listing")
         cap = self._new_paragraph()
-        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.LEFT, keep_next=True)
-        _add_run(cap, _caption_text("Листинг", number, block.caption, self.options.em_dash_mode))
+        self._fmt(cap, align=WD_ALIGN_PARAGRAPH.LEFT, keep_next=True)
+        self._run(cap, _caption_text("Листинг", number, block.caption, self.options.em_dash_mode))
 
         table = self.doc.add_table(rows=1, cols=1)
         _style_table(table, [TEXT_WIDTH_TWIPS])
@@ -1047,8 +1099,8 @@ class _Builder:
             if many:
                 label += f" (часть {idx})"
             cap = self._new_paragraph()
-            _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
-            _add_run(cap, label)
+            self._fmt(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+            self._run(cap, label)
             self._mark("figure")  # части одного слота склеены без пустой строки
         grouped = block.meta.get("is_grouped", False)
         if not grouped or block.meta.get("group_pos") == "last":
@@ -1059,8 +1111,8 @@ class _Builder:
         if name:
             label += f" – {name}"
         cap = self._new_paragraph()
-        _format_paragraph(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=False)
-        _add_run(cap, label)
+        self._fmt(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=False)
+        self._run(cap, label)
 
     def _emit_diagram_placeholder(self, fig_num: int, name: str, notice: str) -> None:
         """Вставить рамку-заглушку 1×1 с пояснением и подписью рисунка (сохраняя нумерацию)."""
@@ -1071,14 +1123,14 @@ class _Builder:
         table = self.doc.add_table(rows=1, cols=1)
         _style_table(table, [TEXT_WIDTH_TWIPS])
         p = table.cell(0, 0).paragraphs[0]
-        _format_paragraph(
+        self._fmt(
             p,
             align=WD_ALIGN_PARAGRAPH.CENTER,
             keep_next=True,
             page_break_before=self._pending_page_break,
         )
         self._pending_page_break = False
-        _add_run(p, notice, italic=True)
+        self._run(p, notice, italic=True)
         self._emit_figure_caption(fig_num, name)
         self._mark("figure")
 
@@ -1158,15 +1210,17 @@ class _Builder:
 
     def toc(self) -> None:
         title = self._new_paragraph()
-        _format_paragraph(title, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
-        _add_run(title, TOC_TITLE, bold=True)
+        self._fmt(title, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+        _set_suppress_auto_hyphens(title)
+        self._run(title, TOC_TITLE, bold=True)
         field_p = self._new_paragraph()
-        _format_paragraph(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
+        self._fmt(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
         _add_field(
             field_p,
             'TOC \\o "1-2" \\h \\z \\u',
             "Нажмите F9 (Обновить поле), чтобы построить содержание.",
             dirty=True,
+            size=self.body_font_size,
         )
         _enable_update_fields(self.doc)
         # Следующий блок начнётся с новой страницы через page_break_before
@@ -1266,8 +1320,11 @@ def build_report_document(
         )
     else:
         doc = Document()
-    _setup_section(doc, report.options.include_title_page)
-    _setup_styles(doc)
+    body_font_size = int(getattr(report.options, "body_font_size", FONT_SIZE_PT) or FONT_SIZE_PT)
+    if body_font_size not in (12, 14):
+        body_font_size = FONT_SIZE_PT
+    _setup_section(doc, report.options.include_title_page, body_font_size=body_font_size)
+    _setup_styles(doc, body_font_size=body_font_size)
     builder = _Builder(
         report,
         doc,
