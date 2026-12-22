@@ -861,3 +861,114 @@ def test_mainwindow_bibliography_integration_smoke(qapp, tmp_path):
         dlg.close()
     finally:
         win.close()
+
+
+def test_regression_insert_citation_autospace_ast_sync_and_docx(qapp, tmp_path):
+    """Вставка [N] после слова добавляет пробел, обновляет AST и попадает в .docx."""
+    win = MainWindow(
+        presets_path=tmp_path / "presets.json",
+        imported_tables_dir=tmp_path / "tables",
+        autosave_path=tmp_path / "autosave.gostrep",
+    )
+    try:
+        base_md = (
+            "## 1 Введение\n"
+            "Описание работы отчёта.\n\n"
+            "## СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ\n"
+            "1. Осин, А. В. Мультимедиа / А. В. Осин. – М.: Издательский сервис, 2004. – 320 с.\n"
+        )
+        win.include_references_check.setChecked(True)
+        win.markdown_edit.setPlainText(base_md)
+        win.parse_current_markdown()
+
+        # Ставим курсор прямо после слова «отчёта» (перед точкой)
+        pos_after_word = base_md.index("отчёта.") + len("отчёта")
+        cursor = win.markdown_edit.textCursor()
+        cursor.setPosition(pos_after_word)
+        win.markdown_edit.setTextCursor(cursor)
+
+        dlg = win.open_bibliography_dialog()
+        assert dlg.insert_selected_citation() == 1
+
+        # Пробел перед [1] добавлен, нет слитного «отчёта[1].»
+        updated_text = win.markdown_edit.toPlainText()
+        assert "отчёта [1]." in updated_text
+        assert "отчёта[1]." not in updated_text
+
+        # Распарсенный AST синхронно обновился и попадает в .docx
+        doc_ast = win.current_document()
+        assert doc_ast is not None
+        assert any("отчёта [1]." in b.text for b in doc_ast.blocks)
+
+        docx_obj = build_report_document(doc_ast)
+        assert any("отчёта [1]." in p.text for p in docx_obj.paragraphs)
+
+        # Повторное нажатие «Применить в отчёт» в открытом диалоге не затирает вставленную ссылку [1]
+        applied_md = dlg.apply_to_report()
+        assert "отчёта [1]." in applied_md
+        assert "отчёта [1]." in win.markdown_edit.toPlainText()
+
+        # Проверка отсутствия лишнего пробела после «(» и в начале строки
+        win.markdown_edit.setPlainText("## 1 Тест\nСм. (")
+        c2 = win.markdown_edit.textCursor()
+        c2.setPosition(len(win.markdown_edit.toPlainText()))
+        win.markdown_edit.setTextCursor(c2)
+        win.insert_citation_into_editor(2)
+        assert "См. ([2]" in win.markdown_edit.toPlainText()
+
+        # Проверка автопереразбора при переходе на вкладку 4
+        win.markdown_edit.setPlainText("## 1 Тест\nНовый абзац [1].\n")
+        win.tabs.setCurrentIndex(3)
+        assert win.current_document() is not None
+        assert any("Новый абзац [1]." in b.text for b in win.current_document().blocks)
+
+        dlg.close()
+    finally:
+        win.close()
+
+
+def test_regression_bibliography_dialog_clears_form_and_no_author_leak(qapp):
+    """После добавления записи и смены типа поля очищаются, автор не утекает в electronic."""
+    dlg = BibliographyDialog("")
+    try:
+        # 1. Заполняем книгу с автором Осин А. В. и добавляем в список
+        dlg.type_combo.setCurrentIndex(0)  # book_author
+        dlg.set_field_value("authors", "Осин А. В.")
+        dlg.set_field_value("title", "Мультимедиа в образовании")
+        dlg.set_field_value("city", "Москва")
+        dlg.set_field_value("publisher", "Издательский сервис")
+        dlg.set_field_value("year", "2004")
+        dlg.set_field_value("pages", "320")
+
+        added_book = dlg.add_constructed_entry()
+        assert added_book is not None
+        assert "Осин, А. В." in added_book
+
+        # Форма должна быть очищена сразу после добавления
+        assert dlg.get_form_data().get("authors", "") == ""
+        assert dlg.get_form_data().get("title", "") == ""
+        assert dlg.preview_edit.toPlainText().strip() == ""
+        scroll_bar = dlg.form_scroll.verticalScrollBar()
+        if scroll_bar is not None:
+            assert scroll_bar.value() == 0
+
+        # 2. Даже если ввести автора и сразу переключить тип на 13. Электронный ресурс,
+        # автор не должен утечь в новый шаблон
+        dlg.set_field_value("authors", "Осин А. В.")
+        elec_idx = next(
+            i for i in range(dlg.type_combo.count()) if dlg.type_combo.itemData(i) == "electronic"
+        )
+        dlg.type_combo.setCurrentIndex(elec_idx)
+        assert dlg.get_form_data().get("authors", "") == ""
+
+        dlg.set_field_value("title", "Документация Python 3")
+        dlg.set_field_value("url", "https://docs.python.org/3/")
+        dlg.set_field_value("access_date", "22.12.2026")
+        preview = dlg.preview_edit.toPlainText()
+        assert "Осин" not in preview
+        assert preview.startswith("Документация Python 3.")
+        added_web = dlg.add_constructed_entry()
+        assert added_web is not None
+        assert "Осин" not in added_web
+    finally:
+        dlg.close()

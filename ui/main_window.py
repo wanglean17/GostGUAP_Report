@@ -294,6 +294,7 @@ class MainWindow(QMainWindow):
         self._project_mermaid_cache_dir: Path | None = None
         self._last_io_warnings: list[str] = []
         self._parse_result: ParseResult | None = None
+        self._last_parsed_markdown: str | None = None
         self._last_issues: list[ValidationIssue] = []
         self._last_lint_issues: list[LintIssue] = []
         self._last_docx_path: Path | None = None
@@ -346,6 +347,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_assets_tab(), "3. Вложения (Скриншоты / Код / Таблицы)")
         self.tabs.addTab(self._build_export_tab(), "4. Проверка и сборка DOCX")
         self.tabs.addTab(self._build_prompt_tab(), "5. Промт для ИИ")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         content_layout.addWidget(self.tabs, 1)
 
         root.addWidget(content, 1)
@@ -1031,6 +1033,7 @@ class MainWindow(QMainWindow):
         result.document.title = self.title_form.get_title_data()
         result.document.options = self.get_report_options()
         self._parse_result = result
+        self._last_parsed_markdown = text
 
         self.title_form.set_title_hints(result.title_hints)
         self._populate_structure_tree(result)
@@ -1260,6 +1263,7 @@ class MainWindow(QMainWindow):
     def _on_clear_markdown(self) -> None:
         self.markdown_edit.clear()
         self._parse_result = None
+        self._last_parsed_markdown = None
         self.structure_tree.clear()
         self.parser_warnings_list.clear()
         self.title_form.set_title_hints({})
@@ -1278,9 +1282,9 @@ class MainWindow(QMainWindow):
         return dirs
 
     def _refresh_validation(self) -> list[ValidationIssue]:
-        self.issues_list.clear()
         doc = self.current_document()
         if doc is None:
+            self.issues_list.clear()
             self._last_issues = []
             set_badge_style(self.validation_badge, "neutral", "Текст не разобран")
             set_badge_style(self.export_summary_badge, "neutral", "Текст не разобран")
@@ -1297,6 +1301,16 @@ class MainWindow(QMainWindow):
             options=doc.options,
             mermaid_cache_dirs=self._mermaid_cache_dirs(),
             raw_markdown=self.markdown_edit.toPlainText(),
+        )
+        same_issues_rendered = (
+            bool(issues)
+            and issues == self._last_issues
+            and self.issues_list.count() == len(issues)
+            and self.issues_list.item(0) is not None
+            and isinstance(
+                self.issues_list.item(0).data(Qt.ItemDataRole.UserRole),
+                ValidationIssue,
+            )
         )
         self._last_issues = issues
 
@@ -1315,30 +1329,32 @@ class MainWindow(QMainWindow):
             set_badge_style(self.validation_badge, "ok", "OK — ошибок нет")
             set_badge_style(self.export_summary_badge, "ok", "OK — ошибок нет")
 
-        if not issues:
-            ok_item = QListWidgetItem("✓ Проверка пройдена без ошибок и предупреждений.")
-            ok_item.setForeground(QColor("#77EBA9"))
-            self.issues_list.addItem(ok_item)
-        else:
-            for issue in issues:
-                line_suffix = (
-                    f" (стр. {issue.source_line})" if issue.source_line is not None else ""
-                )
-                item = QListWidgetItem(f"{issue}{line_suffix}")
-                item.setData(Qt.ItemDataRole.UserRole, issue)
-                if issue.target_tab == "text" and issue.source_line is not None:
-                    item.setToolTip(
-                        f"Нажмите, чтобы перейти к строке {issue.source_line} в тексте отчёта"
+        if not same_issues_rendered:
+            self.issues_list.clear()
+            if not issues:
+                ok_item = QListWidgetItem("✓ Проверка пройдена без ошибок и предупреждений.")
+                ok_item.setForeground(QColor("#77EBA9"))
+                self.issues_list.addItem(ok_item)
+            else:
+                for issue in issues:
+                    line_suffix = (
+                        f" (стр. {issue.source_line})" if issue.source_line is not None else ""
                     )
-                elif issue.target_tab == "assets" and issue.slot_id:
-                    item.setToolTip("Нажмите, чтобы перейти к карточке слота во вкладке «Вложения»")
-                elif issue.target_tab == "title":
-                    item.setToolTip("Нажмите, чтобы перейти на вкладку «Титульный лист и настройки»")
-                if issue.level == IssueLevel.ERROR:
-                    item.setForeground(QColor("#FCA7B4"))
-                else:
-                    item.setForeground(QColor("#FAD177"))
-                self.issues_list.addItem(item)
+                    item = QListWidgetItem(f"{issue}{line_suffix}")
+                    item.setData(Qt.ItemDataRole.UserRole, issue)
+                    if issue.target_tab == "text" and issue.source_line is not None:
+                        item.setToolTip(
+                            f"Нажмите, чтобы перейти к строке {issue.source_line} в тексте отчёта"
+                        )
+                    elif issue.target_tab == "assets" and issue.slot_id:
+                        item.setToolTip("Нажмите, чтобы перейти к карточке слота во вкладке «Вложения»")
+                    elif issue.target_tab == "title":
+                        item.setToolTip("Нажмите, чтобы перейти на вкладку «Титульный лист и настройки»")
+                    if issue.level == IssueLevel.ERROR:
+                        item.setForeground(QColor("#FCA7B4"))
+                    else:
+                        item.setForeground(QColor("#FAD177"))
+                    self.issues_list.addItem(item)
 
         self._update_parser_warnings_list()
         self._refresh_linter()
@@ -1441,16 +1457,38 @@ class MainWindow(QMainWindow):
         self._bibliography_dialog.activateWindow()
         return self._bibliography_dialog
 
+    def ensure_markdown_parsed(self) -> ParseResult | None:
+        """Пересобрать AST отчёта, если текст во вкладке 2 изменился после последнего парсинга."""
+        text = self.markdown_edit.toPlainText()
+        if not text.strip():
+            return self._parse_result
+        if self._parse_result is None or self._last_parsed_markdown != text:
+            return self.parse_current_markdown()
+        return self._parse_result
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == 3:
+            self.ensure_markdown_parsed()
+
     def insert_citation_into_editor(self, number: int) -> None:
         """Вставить ссылку ``[N]`` в текущую позицию курсора редактора вкладки 2."""
         cursor = self.markdown_edit.textCursor()
+        text = self.markdown_edit.toPlainText()
+        pos = cursor.selectionStart()
+        need_leading_space = (
+            pos > 0
+            and not text[pos - 1].isspace()
+            and text[pos - 1] not in ("(", "[", "«", '"')
+        )
+        snippet = f" [{number}]" if need_leading_space else f"[{number}]"
         cursor.beginEditBlock()
         try:
-            cursor.insertText(f"[{number}]")
+            cursor.insertText(snippet)
         finally:
             cursor.endEditBlock()
         self.markdown_edit.setTextCursor(cursor)
         self.set_dirty(True)
+        self.parse_current_markdown()
         self.statusBar().showMessage(f"Вставлена ссылка [{number}] в текст отчёта", 3000)
 
     def apply_bibliography_markdown(
@@ -1580,16 +1618,14 @@ class MainWindow(QMainWindow):
         return f"Отчет_{kind}{num}_{grp}.docx"
 
     def _on_build_docx(self) -> None:
+        self.ensure_markdown_parsed()
         if self._parse_result is None:
-            if self.markdown_edit.toPlainText().strip():
-                self.parse_current_markdown()
-            else:
-                QMessageBox.warning(
-                    self,
-                    "Нет текста отчёта",
-                    "Сначала вставьте текст отчёта на вкладке «Текст отчёта» и нажмите «Разобрать текст».",
-                )
-                return
+            QMessageBox.warning(
+                self,
+                "Нет текста отчёта",
+                "Сначала вставьте текст отчёта на вкладке «Текст отчёта» и нажмите «Разобрать текст».",
+            )
+            return
 
         doc = self.current_document()
         if doc is None or not doc.blocks:
@@ -1922,6 +1958,7 @@ class MainWindow(QMainWindow):
                 result.document.title = draft.title
                 result.document.options = draft.options
                 self._parse_result = result
+                self._last_parsed_markdown = draft.markdown
                 self.title_form.set_title_hints(result.title_hints)
                 self._populate_structure_tree(result)
                 self.assets_panel.set_document(
@@ -1936,6 +1973,7 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._parse_result = None
+                self._last_parsed_markdown = None
                 self.structure_tree.clear()
                 self.parser_warnings_list.clear()
                 self.title_form.set_title_hints({})

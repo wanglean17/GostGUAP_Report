@@ -62,6 +62,8 @@ class BibliographyDialog(QDialog):
         self._on_insert_citation = on_insert_citation
         self._markdown_provider = markdown_provider
         self._working_markdown: str = markdown_text or ""
+        self._last_provider_snapshot: str = self._working_markdown
+        self._has_pending_reordered_body: bool = False
         self._entries: list[str] = []
         self._field_widgets: dict[str, QWidget] = {}
         self._current_type_id: str = SOURCE_TYPES[0].type_id
@@ -237,6 +239,8 @@ class BibliographyDialog(QDialog):
 
     def load_from_markdown(self, markdown_text: str) -> None:
         self._working_markdown = markdown_text or ""
+        self._last_provider_snapshot = self._working_markdown
+        self._has_pending_reordered_body = False
         section = parse_bibliography_section(self._working_markdown)
         self._entries = [e.text for e in section.entries]
         self._refresh_entries_list()
@@ -245,8 +249,20 @@ class BibliographyDialog(QDialog):
     def get_entries(self) -> list[str]:
         return list(self._entries)
 
+    def _get_current_base_markdown(self) -> str:
+        """Получить актуальный Markdown-основу (из живого редактора, если доступен)."""
+        if self._markdown_provider is not None:
+            live_md = self._markdown_provider()
+            if self._has_pending_reordered_body and live_md == self._last_provider_snapshot:
+                return self._working_markdown
+            self._working_markdown = live_md
+            self._last_provider_snapshot = live_md
+            self._has_pending_reordered_body = False
+            return live_md
+        return self._working_markdown
+
     def build_result_markdown(self) -> str:
-        return upsert_bibliography_section(self._working_markdown, self._entries)
+        return upsert_bibliography_section(self._get_current_base_markdown(), self._entries)
 
     def _refresh_entries_list(self, select_row: int | None = None) -> None:
         self._syncing_list = True
@@ -347,16 +363,25 @@ class BibliographyDialog(QDialog):
         self.insert_citation_requested.emit(num)
         if self._on_insert_citation is not None:
             self._on_insert_citation(num)
+        if self._markdown_provider is not None:
+            live_md = self._markdown_provider()
+            self._working_markdown = live_md
+            self._last_provider_snapshot = live_md
+            self._has_pending_reordered_body = False
+        self._update_consistency_status()
         self.list_status_label.setText(f"Ссылка [{num}] вставлена в текст отчёта.")
         self.list_status_label.setStyleSheet("color: #9BB7F0;")
         return num
 
     def reorder_by_citations(self) -> dict[str, Any]:
         # Если открыт живой редактор, подтягиваем свежий текст до переупорядочивания
-        base_md = self._markdown_provider() if self._markdown_provider is not None else self._working_markdown
+        base_md = self._get_current_base_markdown()
         merged_md = upsert_bibliography_section(base_md, self._entries)
         new_md, stats = reorder_bibliography_by_citations(merged_md)
         self._working_markdown = new_md
+        if self._markdown_provider is not None:
+            self._last_provider_snapshot = base_md
+            self._has_pending_reordered_body = bool(stats["reordered"])
         section = parse_bibliography_section(new_md)
         self._entries = [e.text for e in section.entries]
         self._refresh_entries_list(select_row=0 if self._entries else None)
@@ -390,7 +415,7 @@ class BibliographyDialog(QDialog):
     def _on_subtype_changed(self, index: int) -> None:
         subtype_id = self.subtype_combo.itemData(index)
         self._current_subtype_id = str(subtype_id or "")
-        self._rebuild_fields_only()
+        self._rebuild_fields_only(preserve_values=True)
         self._update_preview()
 
     def _rebuild_form(self) -> None:
@@ -408,11 +433,16 @@ class BibliographyDialog(QDialog):
                 self.subtype_row_widget.setVisible(False)
         finally:
             self.subtype_combo.blockSignals(False)
-        self._rebuild_fields_only()
+        self._rebuild_fields_only(preserve_values=False)
 
-    def _rebuild_fields_only(self) -> None:
-        # Сохраняем уже введённые значения, если переключался подтип
-        prev_values = self.get_form_data()
+    def _reset_form_scroll(self) -> None:
+        scroll_bar = self.form_scroll.verticalScrollBar()
+        if scroll_bar is not None:
+            scroll_bar.setValue(0)
+
+    def _rebuild_fields_only(self, *, preserve_values: bool = False) -> None:
+        # Сохраняем уже введённые значения только при смене подтипа внутри той же категории
+        prev_values = self.get_form_data() if preserve_values else {}
 
         while self.form_layout.rowCount() > 0:
             self.form_layout.removeRow(0)
@@ -427,6 +457,7 @@ class BibliographyDialog(QDialog):
             label_text = f"{fld.label} *" if fld.required else fld.label
             widget = self._create_field_widget(fld, str(prev_values.get(fld.key) or fld.default or ""))
             self.form_layout.addRow(label_text, widget)
+        self._reset_form_scroll()
 
     def _create_field_widget(self, fld: FieldSpec, initial: str) -> QWidget:
         if fld.widget == "multiline":
@@ -501,6 +532,7 @@ class BibliographyDialog(QDialog):
                 widget.clear()
             elif isinstance(widget, QLineEdit):
                 widget.clear()
+        self._reset_form_scroll()
         self._update_preview()
 
     def add_constructed_entry(self) -> str | None:
@@ -510,6 +542,7 @@ class BibliographyDialog(QDialog):
         self._entries.append(entry)
         self._refresh_entries_list(select_row=len(self._entries) - 1)
         self._update_consistency_status()
+        self.clear_form()
         return entry
 
     def copy_preview_to_clipboard(self) -> None:
@@ -528,6 +561,9 @@ class BibliographyDialog(QDialog):
     def apply_to_report(self) -> str:
         new_md = self.build_result_markdown()
         enable_refs = bool(self._entries)
+        self._working_markdown = new_md
+        self._last_provider_snapshot = new_md
+        self._has_pending_reordered_body = False
         self.apply_requested.emit(new_md, enable_refs)
         if self._on_apply is not None:
             self._on_apply(new_md, enable_refs)
