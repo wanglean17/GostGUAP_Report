@@ -13,6 +13,47 @@ QWidget {
     font-size: 13px;
 }
 
+QMenuBar {
+    background-color: #161B24;
+    color: #E8EDF5;
+    border-bottom: 1px solid #283040;
+    padding: 2px 6px;
+}
+
+QMenuBar::item {
+    background: transparent;
+    padding: 4px 10px;
+    border-radius: 4px;
+}
+
+QMenuBar::item:selected {
+    background-color: #2A3344;
+    color: #FFFFFF;
+}
+
+QMenu {
+    background-color: #1A202B;
+    color: #E8EDF5;
+    border: 1px solid #354054;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 20px 6px 12px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: #2F6FEB;
+    color: #FFFFFF;
+}
+
+QMenu::separator {
+    height: 1px;
+    background: #2C3648;
+    margin: 4px 8px;
+}
+
 QMainWindow, QDialog {
     background-color: #13161C;
 }

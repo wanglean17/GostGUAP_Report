@@ -556,7 +556,7 @@ def test_conclusions_and_references(built):
     assert refs.alignment == WD_ALIGN_PARAGRAPH.CENTER
     assert refs.paragraph_format.first_line_indent == Cm(0)
     assert refs.runs[0].bold is True
-    assert any(p.text == "1)\tИсточник один" for p in doc.paragraphs)
+    assert any(p.text == "1. Источник один" for p in doc.paragraphs)
 
 
 def test_no_leftover_markers(built):

@@ -11,6 +11,7 @@ from typing import Mapping, Sequence
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
     QColor,
     QDesktopServices,
@@ -92,6 +93,7 @@ from core.project_io import (
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
+from ui.bibliography_dialog import BibliographyDialog
 from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.prompt_tab import PromptTab
@@ -304,6 +306,7 @@ class MainWindow(QMainWindow):
         self._tray_icon: QSystemTrayIcon | None = None
         self._title_window: TitleStandaloneWindow | None = None
         self._pdf_extractor_dialog: PdfExtractorDialog | None = None
+        self._bibliography_dialog: BibliographyDialog | None = None
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
@@ -323,6 +326,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
+        self._build_menu_bar()
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
@@ -346,6 +350,24 @@ class MainWindow(QMainWindow):
 
         root.addWidget(content, 1)
         self.statusBar().showMessage("Готово к работе")
+
+    def _build_menu_bar(self) -> None:
+        menu_bar = self.menuBar()
+        self.tools_menu = menu_bar.addMenu("Инструменты")
+
+        self.action_bibliography = QAction("Библиография (ГОСТ)...", self)
+        self.action_bibliography.triggered.connect(self.open_bibliography_dialog)
+        self.tools_menu.addAction(self.action_bibliography)
+
+        self.action_pdf_extractor = QAction("PDF-методичка...", self)
+        self.action_pdf_extractor.triggered.connect(self.open_pdf_extractor_dialog)
+        self.tools_menu.addAction(self.action_pdf_extractor)
+
+        self.tools_menu.addSeparator()
+
+        self.action_autofix_typography = QAction("Автофикс типографики", self)
+        self.action_autofix_typography.triggered.connect(self.apply_typography_autofix)
+        self.tools_menu.addAction(self.action_autofix_typography)
 
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
@@ -459,6 +481,12 @@ class MainWindow(QMainWindow):
         )
         self.autofix_typography_btn.clicked.connect(self.apply_typography_autofix)
 
+        self.bibliography_btn = QPushButton("Библиография (ГОСТ)")
+        self.bibliography_btn.setToolTip(
+            "Конструктор списка использованных источников по ГОСТ Р 7.0.100-2018 и проверка ссылок [N]"
+        )
+        self.bibliography_btn.clicked.connect(self.open_bibliography_dialog)
+
         self.parse_btn = QPushButton("Разобрать текст")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self.parse_current_markdown)
@@ -469,6 +497,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.load_md_btn)
         toolbar.addWidget(self.clear_md_btn)
         toolbar.addWidget(self.autofix_typography_btn)
+        toolbar.addWidget(self.bibliography_btn)
         toolbar.addWidget(self.parse_btn)
         toolbar.addStretch(1)
         toolbar.addWidget(self.parse_status_badge)
@@ -1267,6 +1296,7 @@ class MainWindow(QMainWindow):
             assets=assets,
             options=doc.options,
             mermaid_cache_dirs=self._mermaid_cache_dirs(),
+            raw_markdown=self.markdown_edit.toPlainText(),
         )
         self._last_issues = issues
 
@@ -1392,6 +1422,69 @@ class MainWindow(QMainWindow):
             6000,
         )
         return stats
+
+    def open_bibliography_dialog(self) -> BibliographyDialog:
+        """Открыть немодальный конструктор библиографии ГОСТ Р 7.0.100-2018."""
+        current_md = self.markdown_edit.toPlainText()
+        if self._bibliography_dialog is None:
+            self._bibliography_dialog = BibliographyDialog(
+                current_md,
+                on_apply=self.apply_bibliography_markdown,
+                on_insert_citation=self.insert_citation_into_editor,
+                markdown_provider=self.markdown_edit.toPlainText,
+                parent=self,
+            )
+        else:
+            self._bibliography_dialog.load_from_markdown(current_md)
+        self._bibliography_dialog.show()
+        self._bibliography_dialog.raise_()
+        self._bibliography_dialog.activateWindow()
+        return self._bibliography_dialog
+
+    def insert_citation_into_editor(self, number: int) -> None:
+        """Вставить ссылку ``[N]`` в текущую позицию курсора редактора вкладки 2."""
+        cursor = self.markdown_edit.textCursor()
+        cursor.beginEditBlock()
+        try:
+            cursor.insertText(f"[{number}]")
+        finally:
+            cursor.endEditBlock()
+        self.markdown_edit.setTextCursor(cursor)
+        self.set_dirty(True)
+        self.statusBar().showMessage(f"Вставлена ссылка [{number}] в текст отчёта", 3000)
+
+    def apply_bibliography_markdown(
+        self,
+        new_markdown: str,
+        enable_references: bool = True,
+    ) -> None:
+        """Заменить текст отчёта обновлённым вариантом библиографии одним Ctrl+Z."""
+        cursor = self.markdown_edit.textCursor()
+        old_pos = cursor.position()
+        scroll_bar = self.markdown_edit.verticalScrollBar()
+        old_scroll = scroll_bar.value() if scroll_bar is not None else 0
+
+        cursor.beginEditBlock()
+        try:
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(new_markdown)
+        finally:
+            cursor.endEditBlock()
+
+        new_pos = min(old_pos, len(self.markdown_edit.toPlainText()))
+        cursor.setPosition(new_pos)
+        self.markdown_edit.setTextCursor(cursor)
+        if scroll_bar is not None:
+            scroll_bar.setValue(old_scroll)
+
+        if enable_references and not self.include_references_check.isChecked():
+            self.include_references_check.setChecked(True)
+
+        self.set_dirty(True)
+        self.parse_current_markdown()
+        self.statusBar().showMessage(
+            "Список использованных источников обновлён. Отмена — Ctrl+Z.", 5000
+        )
 
     def _on_linter_issue_clicked(self, item: QListWidgetItem) -> None:
         li = item.data(Qt.ItemDataRole.UserRole)

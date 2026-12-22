@@ -926,6 +926,22 @@ class _Builder:
         self._add_inlines(p, block, rewrite_refs=True)
         self._mark("list")
 
+    def reference_item(self, block: DocBlock) -> None:
+        """Запись раздела «СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ» по п. 8.1 правил ГУАП."""
+        self.ref_counter += 1
+        index = block.list_index if block.ordered and block.list_index else self.ref_counter
+        self.ref_counter = index
+        p = self._new_paragraph()
+        self._fmt(
+            p,
+            align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+            left_cm=0.0,
+            first_cm=FIRST_LINE_CM,
+        )
+        self._run(p, f"{index}. ")
+        self._add_inlines(p, block, rewrite_refs=False)
+        self._mark("list")
+
     # -- формулы -----------------------------------------------------------
 
     def formula(self, block: DocBlock) -> None:
@@ -1236,7 +1252,9 @@ class _Builder:
 
         include_refs = self.options.include_references
         skipping_refs = False
+        in_refs = False
         refs_emitted = False
+        self.ref_counter = 0
 
         for block in self.report.blocks:
             bt = block.block_type
@@ -1247,9 +1265,17 @@ class _Builder:
             if bt == BlockType.PAGE_BREAK_SECTION and block.meta.get("kind") == "references":
                 if include_refs:
                     refs_emitted = True
+                    in_refs = True
+                    self.ref_counter = 0
                     self.special_section(block)
                 else:
                     skipping_refs = True
+                    in_refs = False
+                continue
+            if bt in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.PAGE_BREAK_SECTION):
+                in_refs = False
+            if in_refs and bt in (BlockType.LIST_ITEM, BlockType.PARAGRAPH):
+                self.reference_item(block)
                 continue
             self._dispatch(block)
 
@@ -1257,7 +1283,7 @@ class _Builder:
             self.references_heading(page_break_before=self._has_content)
             self._mark("section")
             for ref in self.report.references:
-                self.list_item(
+                self.reference_item(
                     DocBlock(BlockType.LIST_ITEM, text=ref, ordered=True, level=1)
                 )
 

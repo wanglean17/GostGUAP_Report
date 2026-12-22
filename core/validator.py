@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from core.bibliography import check_bibliography_consistency
 from core.code_highlighter import count_code_lines, validate_line_range
 from core.gost_flowchart import validate_gost_flow
 from core.mermaid_renderer import (
@@ -144,6 +145,7 @@ def validate_report(
     options: ReportOptions | None = None,
     *,
     mermaid_cache_dirs: Sequence[Path | str] | None = None,
+    raw_markdown: str | None = None,
 ) -> list[ValidationIssue]:
     """Проверить документ. ``assets``: ``slot_id -> [пути файлов]``."""
     assets = assets or {}
@@ -326,6 +328,17 @@ def validate_report(
                 target_tab="title",
             )
         )
+
+    if raw_markdown:
+        for bib_issue in check_bibliography_consistency(raw_markdown):
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Библиография: {bib_issue.message}",
+                    target_tab="text",
+                    source_line=bib_issue.source_line,
+                )
+            )
     return issues
 
 

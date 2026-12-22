@@ -203,6 +203,11 @@ SPECIAL_SECTIONS = {
     "вывод": "conclusions",
     "заключение": "conclusions",
     "список использованных источников": "references",
+    "список литературы": "references",
+    "список использованной литературы": "references",
+    "библиографический список": "references",
+    "использованные источники": "references",
+    "литература": "references",
 }
 
 _LANG_BY_EXT = {
