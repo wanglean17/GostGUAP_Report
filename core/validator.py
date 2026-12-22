@@ -158,29 +158,70 @@ def validate_report(
     issues: list[ValidationIssue] = []
 
     work_num = (doc.title.work_number or "1").strip()
+    current_section: str | None = None
     fig_slot_idx = 0
     table_idx = 0
     listing_idx = 0
+    sec_fig_idx = 0
+    sec_table_idx = 0
+    sec_listing_idx = 0
 
-    for idx, b in enumerate(doc.blocks):
-        expected_num: str | None = None
-        if b.block_type in (BlockType.FIGURE, BlockType.DIAGRAM):
+    def _next_num(kind: str) -> str:
+        nonlocal fig_slot_idx, table_idx, listing_idx
+        nonlocal sec_fig_idx, sec_table_idx, sec_listing_idx
+        if options.numbering_mode == "by_section":
+            if current_section is not None:
+                if kind == "figure":
+                    sec_fig_idx += 1
+                    return f"{current_section}.{sec_fig_idx}"
+                if kind == "table":
+                    sec_table_idx += 1
+                    return f"{current_section}.{sec_table_idx}"
+                sec_listing_idx += 1
+                return f"{current_section}.{sec_listing_idx}"
+            if kind == "figure":
+                fig_slot_idx += 1
+                return str(fig_slot_idx)
+            if kind == "table":
+                table_idx += 1
+                return str(table_idx)
+            listing_idx += 1
+            return str(listing_idx)
+        if kind == "figure":
             fig_slot_idx += 1
-            expected_num = str(fig_slot_idx)
-        elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            return str(fig_slot_idx)
+        if kind == "table":
             table_idx += 1
-            expected_num = (
+            return (
                 f"{work_num}.{table_idx}"
                 if options.numbering_mode == "by_lab"
                 else str(table_idx)
             )
+        listing_idx += 1
+        return (
+            f"{work_num}.{listing_idx}"
+            if options.numbering_mode == "by_lab"
+            else str(listing_idx)
+        )
+
+    for idx, b in enumerate(doc.blocks):
+        if b.block_type == BlockType.SECTION:
+            sec_num = (b.number or "").strip()
+            current_section = sec_num or None
+            sec_fig_idx = 0
+            sec_table_idx = 0
+            sec_listing_idx = 0
+        elif b.block_type == BlockType.PAGE_BREAK_SECTION:
+            if b.meta.get("kind") in ("introduction", "conclusions", "references"):
+                current_section = None
+
+        expected_num: str | None = None
+        if b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+            expected_num = _next_num("figure")
+        elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            expected_num = _next_num("table")
         elif b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
-            listing_idx += 1
-            expected_num = (
-                f"{work_num}.{listing_idx}"
-                if options.numbering_mode == "by_lab"
-                else str(listing_idx)
-            )
+            expected_num = _next_num("listing")
 
         display_num = expected_num or b.number
 

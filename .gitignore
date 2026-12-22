@@ -19,6 +19,7 @@ data/imported_tables/
 data/imported_images/
 data/pasted_images/
 data/mermaid_cache/
+data/profiles/
 data/autosave_recovery.gostrep
 data/autosave*
 data/.autosave*

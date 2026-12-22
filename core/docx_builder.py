@@ -41,7 +41,14 @@ from core.mermaid_renderer import (
     find_cached_mermaid_png,
     render_mermaid_to_png,
 )
-from core.models import AssetSlot, BlockType, DocBlock, ReportDocument
+from core.models import (
+    DEFAULT_STYLE_NAMES,
+    AssetSlot,
+    BlockType,
+    DocBlock,
+    ReportDocument,
+    ReportOptions,
+)
 from core.parser import tokenize_inline
 from core.tables_import import (
     TableImportError,
@@ -89,7 +96,7 @@ _LISTING_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _FIGURE_REF_RE = re.compile(
-    rf"(?P<prefix>(?<!\w)(?:рисунк[а-яё]*\s+|рис\.\s*))(?P<nums>{_REF_NUM_SEQ})",
+    rf"(?P<prefix>(?<!\w)(?:рисун(?:ок|к[а-яё]*)\s+|рис\.\s*))(?P<nums>{_REF_NUM_SEQ})",
     re.IGNORECASE,
 )
 _FORMULA_REF_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
@@ -131,8 +138,9 @@ def _style_run(
     color: str | None = None,
     underline: bool = False,
     size: float = FONT_SIZE_PT,
+    font_name: str = FONT_NAME,
 ) -> None:
-    run.font.name = FONT_NAME
+    run.font.name = font_name
     run.font.size = Pt(size)
     run.font.color.rgb = RGBColor.from_string(color or "000000")
     if bold is not None:
@@ -142,7 +150,7 @@ def _style_run(
     if underline:
         run.font.underline = True
     rpr = run._r.get_or_add_rPr()
-    _set_rfonts(rpr)
+    _set_rfonts(rpr, font=font_name)
     if rpr.find(qn("w:szCs")) is None:
         sz_cs = OxmlElement("w:szCs")
         sz_cs.set(qn("w:val"), str(int(size * 2)))
@@ -155,14 +163,14 @@ def _add_run(paragraph, text: str, **kwargs: Any):
     return run
 
 
-def _mark_font(paragraph, size: float = FONT_SIZE_PT) -> None:
+def _mark_font(paragraph, size: float = FONT_SIZE_PT, font_name: str = FONT_NAME) -> None:
     """Шрифт знака абзаца (важно для пустых строк ``¶``): TNR 12/14."""
     ppr = paragraph._p.get_or_add_pPr()
     rpr = ppr.find(qn("w:rPr"))
     if rpr is None:
         rpr = OxmlElement("w:rPr")
         ppr.append(rpr)
-    _set_rfonts(rpr)
+    _set_rfonts(rpr, font=font_name)
     for tag in ("w:sz", "w:szCs"):
         el = rpr.find(qn(tag))
         if el is None:
@@ -180,17 +188,39 @@ _PPR_AFTER_SUPPRESS_HYPHENS = frozenset(
 )
 
 
+def _insert_ppr_element(ppr, el, after_tags: frozenset[str]) -> None:
+    """Вставить дочерний элемент в ``w:pPr`` в валидном порядке схемы OOXML."""
+    for child in ppr:
+        if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in after_tags:
+            child.addprevious(el)
+            return
+    ppr.append(el)
+
+
 def _set_suppress_auto_hyphens(paragraph) -> None:
     """Запретить автоматические переносы слов в заголовках (п. 3.9 ГУАП)."""
     ppr = paragraph._p.get_or_add_pPr()
     if ppr.find(qn("w:suppressAutoHyphens")) is not None:
         return
     el = OxmlElement("w:suppressAutoHyphens")
-    for child in ppr:
-        if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in _PPR_AFTER_SUPPRESS_HYPHENS:
-            child.addprevious(el)
-            return
-    ppr.append(el)
+    _insert_ppr_element(ppr, el, _PPR_AFTER_SUPPRESS_HYPHENS)
+
+
+def _set_ppr_outline_level(ppr, level: int | None) -> None:
+    """Выставить или удалить ``w:outlineLvl`` на ``w:pPr``."""
+    existing = ppr.find(qn("w:outlineLvl"))
+    if level is None:
+        if existing is not None:
+            ppr.remove(existing)
+        return
+    if existing is None:
+        existing = OxmlElement("w:outlineLvl")
+        _insert_ppr_element(
+            ppr,
+            existing,
+            frozenset({"divId", "cnfStyle", "rPr", "sectPr", "pPrChange"}),
+        )
+    existing.set(qn("w:val"), str(int(level)))
 
 
 def _format_paragraph(
@@ -204,6 +234,7 @@ def _format_paragraph(
     keep_together: bool = True,
     page_break_before: bool = False,
     size: float = FONT_SIZE_PT,
+    font_name: str = FONT_NAME,
 ) -> None:
     pf = paragraph.paragraph_format
     pf.alignment = align
@@ -220,13 +251,16 @@ def _format_paragraph(
     pf.keep_with_next = keep_next
     if page_break_before:
         pf.page_break_before = True
-    _mark_font(paragraph, size=size)
+    _mark_font(paragraph, size=size, font_name=font_name)
 
 
 def _apply_em_dash(text: str, mode: str = "en_dash") -> str:
-    """Обработать длинное тире '—' (U+2014) согласно настройке em_dash_mode."""
+    """Обработать тире согласно настройке em_dash_mode."""
     if mode == "en_dash":
         return text.replace("\u2014", "\u2013")
+    if mode == "em_dash":
+        # Короткое тире между пробелами приводим к длинному «—», диапазоны 2020–2025 не трогаем
+        return re.sub(r"(?<=\s)\u2013(?=\s)", "\u2014", text)
     if mode == "hyphen":
         return text.replace("\u2014", "-")
     return text
@@ -237,9 +271,16 @@ def _replace_em_dash(text: str) -> str:
     return _apply_em_dash(text, "en_dash")
 
 
-def _caption_text(prefix: str, number: str, caption: str, em_dash_mode: str = "en_dash") -> str:
+def _caption_text(
+    prefix: str,
+    number: str,
+    caption: str,
+    em_dash_mode: str = "en_dash",
+    caption_dash: str = "–",
+) -> str:
     clean_caption = _apply_em_dash(caption, em_dash_mode)
-    return f"{prefix} {number} – {clean_caption}" if clean_caption else f"{prefix} {number}"
+    dash = caption_dash if caption_dash in ("–", "—") else "–"
+    return f"{prefix} {number} {dash} {clean_caption}" if clean_caption else f"{prefix} {number}"
 
 
 def _twips_from_cm(cm: float) -> int:
@@ -282,15 +323,25 @@ def _add_field(
     fld("end")
 
 
-def _setup_section(doc: DocxDocument, title_page: bool, body_font_size: int = FONT_SIZE_PT) -> None:
+def _setup_section(
+    doc: DocxDocument,
+    title_page: bool,
+    body_font_size: int = FONT_SIZE_PT,
+    *,
+    margin_top_cm: float = 2.0,
+    margin_bottom_cm: float = 2.0,
+    margin_left_cm: float = 3.0,
+    margin_right_cm: float = 1.5,
+    font_name: str = FONT_NAME,
+) -> None:
     section = doc.sections[0]
     section.orientation = WD_ORIENT.PORTRAIT
     section.page_width = Mm(210)
     section.page_height = Mm(297)
-    section.top_margin = Cm(2.0)
-    section.bottom_margin = Cm(2.0)
-    section.left_margin = Cm(3.0)
-    section.right_margin = Cm(1.5)
+    section.top_margin = Cm(margin_top_cm)
+    section.bottom_margin = Cm(margin_bottom_cm)
+    section.left_margin = Cm(margin_left_cm)
+    section.right_margin = Cm(margin_right_cm)
     section.gutter = Cm(0)
     section.different_first_page_header_footer = title_page
 
@@ -307,6 +358,7 @@ def _setup_section(doc: DocxDocument, title_page: bool, body_font_size: int = FO
         line=None,
         keep_together=False,
         size=body_font_size,
+        font_name=font_name,
     )
     _add_field(paragraph, "PAGE", "2", size=body_font_size)
 
@@ -326,48 +378,503 @@ def _ensure_style(doc: DocxDocument, name: str):
         return doc.styles.add_style(name, WD_STYLE_TYPE.PARAGRAPH)
 
 
-def _setup_styles(doc: DocxDocument, body_font_size: int = FONT_SIZE_PT) -> None:
-    """Heading 1/2 строго под TNR 12/14 Bold. Normal не трогаем (титульник)."""
+def _strip_style_theme_attrs(style, font_name: str) -> None:
+    rpr = style.element.get_or_add_rPr()
+    _set_rfonts(rpr, font=font_name)
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is not None:
+        for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+            if rfonts.get(qn(attr)) is not None:
+                del rfonts.attrib[qn(attr)]
+    color = rpr.find(qn("w:color"))
+    if color is not None:
+        for attr in ("w:themeColor", "w:themeShade", "w:themeTint"):
+            if color.get(qn(attr)) is not None:
+                del color.attrib[qn(attr)]
+
+
+_RPR_AFTER_CAPS = frozenset(
+    {
+        "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint",
+        "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w",
+        "kern", "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd",
+        "fitText", "vertAlign", "rtl", "cs", "em", "lang", "eastAsianLayout",
+        "specVanish", "oMath", "rPrChange",
+    }
+)
+
+
+def _set_rpr_caps(rpr, enabled: bool, *, explicit_val: str | None = None) -> None:
+    caps = rpr.find(qn("w:caps"))
+    if enabled:
+        if caps is None:
+            caps = OxmlElement("w:caps")
+            for child in rpr:
+                if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] in _RPR_AFTER_CAPS:
+                    child.addprevious(caps)
+                    break
+            else:
+                rpr.append(caps)
+        if explicit_val is not None:
+            caps.set(qn("w:val"), explicit_val)
+    elif caps is not None:
+        rpr.remove(caps)
+
+
+def _set_style_caps(style, enabled: bool) -> None:
+    _set_rpr_caps(style.element.get_or_add_rPr(), enabled)
+
+
+def _set_style_sz_cs(style, size_pt: int) -> None:
+    rpr = style.element.get_or_add_rPr()
+    sz_cs = rpr.find(qn("w:szCs"))
+    if sz_cs is None:
+        sz_cs = OxmlElement("w:szCs")
+        sz_el = rpr.find(qn("w:sz"))
+        if sz_el is not None:
+            sz_el.addnext(sz_cs)
+        else:
+            rpr.append(sz_cs)
+    sz_cs.set(qn("w:val"), str(int(size_pt) * 2))
+
+
+def _configure_para_style(
+    style,
+    *,
+    base_style=None,
+    next_style=None,
+    font_name: str = FONT_NAME,
+    size_pt: int = FONT_SIZE_PT,
+    bold: bool | None = False,
+    italic: bool | None = False,
+    caps: bool = False,
+    align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+    left_twips: int = 0,
+    first_line_twips: int = 0,
+    space_before_pt: float = 0.0,
+    space_after_pt: float = 0.0,
+    line_spacing: float | None = LINE_SPACING,
+    keep_next: bool = False,
+    keep_together: bool = True,
+    page_break_before: bool = False,
+    suppress_hyphens: bool = False,
+    outline_level: int | None = None,
+    right_tab_pos_twips: int | None = None,
+) -> None:
+    if base_style is not None:
+        style.base_style = base_style
+    if next_style is not None:
+        style.next_paragraph_style = next_style
+    style.font.name = font_name
+    style.font.size = Pt(size_pt)
+    if bold is not None:
+        style.font.bold = bold
+    if italic is not None:
+        style.font.italic = italic
+    style.font.color.rgb = RGBColor(0, 0, 0)
+    _strip_style_theme_attrs(style, font_name)
+    _set_style_sz_cs(style, size_pt)
+    _set_style_caps(style, caps)
+
+    pf = style.paragraph_format
+    pf.alignment = align
+    pf.left_indent = Twips(left_twips)
+    pf.first_line_indent = Twips(first_line_twips)
+    pf.space_before = Pt(space_before_pt)
+    pf.space_after = Pt(space_after_pt)
+    if line_spacing is None:
+        pf.line_spacing_rule = WD_LINE_SPACING.SINGLE
+    else:
+        pf.line_spacing = line_spacing
+    pf.keep_with_next = keep_next
+    pf.keep_together = keep_together
+    pf.widow_control = True
+    pf.page_break_before = page_break_before
+
+    ppr = style.element.get_or_add_pPr()
+    existing_sh = ppr.find(qn("w:suppressAutoHyphens"))
+    if suppress_hyphens:
+        if existing_sh is None:
+            _insert_ppr_element(
+                ppr,
+                OxmlElement("w:suppressAutoHyphens"),
+                _PPR_AFTER_SUPPRESS_HYPHENS,
+            )
+    elif existing_sh is not None:
+        ppr.remove(existing_sh)
+
+    _set_ppr_outline_level(ppr, outline_level)
+
+    if right_tab_pos_twips is not None:
+        existing_tabs = ppr.find(qn("w:tabs"))
+        if existing_tabs is not None:
+            ppr.remove(existing_tabs)
+        tabs = OxmlElement("w:tabs")
+        tab = OxmlElement("w:tab")
+        tab.set(qn("w:val"), "right")
+        tab.set(qn("w:leader"), "dot")
+        tab.set(qn("w:pos"), str(int(right_tab_pos_twips)))
+        tabs.append(tab)
+        _insert_ppr_element(
+            ppr,
+            tabs,
+            frozenset(
+                {
+                    "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+                    "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi",
+                    "adjustRightInd", "snapToGrid", "spacing", "ind",
+                    "contextualSpacing", "mirrorIndents", "suppressOverlap", "jc",
+                    "textDirection", "textAlignment", "textboxTightWrap",
+                    "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange",
+                }
+            ),
+        )
+
+
+def _ensure_builtin_toc_style(doc: DocxDocument, style_name: str, style_id: str):
+    """Создать/найти встроенный стиль оглавления Word (toc 1/2/3 -> TOC1/TOC2/TOC3)."""
+    for st in doc.styles:
+        if st.style_id == style_id or (st.name or "").strip().lower() == style_name.strip().lower():
+            return st
+    style = doc.styles.add_style(style_name, WD_STYLE_TYPE.PARAGRAPH)
+    el = style.element
+    el.set(qn("w:styleId"), style_id)
+    if el.get(qn("w:customStyle")) is not None:
+        del el.attrib[qn("w:customStyle")]
+    return style
+
+
+def _setup_styles(
+    doc: DocxDocument,
+    body_font_size: int = FONT_SIZE_PT,
+    *,
+    options: ReportOptions | None = None,
+    text_width_twips: int = TEXT_WIDTH_TWIPS,
+) -> dict[str, Any]:
+    """Настроить Heading 1/2 и (при use_guap_styles=True) официальную карту стилей ГУАП.
+
+    Normal не трогаем, чтобы не сломать форматирование титульного листа.
+    """
+    opts = options or ReportOptions(body_font_size=body_font_size)
+    font_name = opts.font_name or FONT_NAME
+    first_line_twips = _twips_from_cm(opts.first_line_indent_cm)
+    line_spacing = float(opts.line_spacing or LINE_SPACING)
+    suppress_hyphens = bool(opts.suppress_heading_hyphens)
     normal = doc.styles["Normal"]
 
     for level in (1, 2):
         style = _ensure_style(doc, f"Heading {level}")
-        style.base_style = normal
-        style.next_paragraph_style = normal
-        style.font.name = FONT_NAME
-        style.font.size = Pt(body_font_size)
-        style.font.bold = True
-        style.font.italic = False
-        style.font.color.rgb = RGBColor(0, 0, 0)
-        rpr = style.element.get_or_add_rPr()
-        _set_rfonts(rpr)
-        for tag in ("w:rFonts",):
-            rfonts = rpr.find(qn(tag))
-            for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
-                if rfonts is not None and rfonts.get(qn(attr)) is not None:
-                    del rfonts.attrib[qn(attr)]
-        # убрать темовые цвета, если они были в стиле
-        color = rpr.find(qn("w:color"))
-        if color is not None:
-            for attr in ("w:themeColor", "w:themeShade", "w:themeTint"):
-                if color.get(qn(attr)) is not None:
-                    del color.attrib[qn(attr)]
-        pf = style.paragraph_format
-        pf.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-        pf.left_indent = Cm(0)
-        pf.first_line_indent = Cm(FIRST_LINE_CM)
-        pf.space_before = Pt(0)
-        pf.space_after = Pt(0)
-        pf.line_spacing = LINE_SPACING
-        pf.keep_with_next = True
-        pf.keep_together = True
-        pf.widow_control = True
-        ppr = style.element.get_or_add_pPr()
-        outline = ppr.find(qn("w:outlineLvl"))
-        if outline is None:
-            outline = OxmlElement("w:outlineLvl")
-            ppr.append(outline)
-        outline.set(qn("w:val"), str(level - 1))
+        _configure_para_style(
+            style,
+            base_style=normal,
+            next_style=normal,
+            font_name=font_name,
+            size_pt=body_font_size,
+            bold=True,
+            italic=False,
+            align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+            left_twips=0,
+            first_line_twips=first_line_twips,
+            space_before_pt=0.0,
+            space_after_pt=0.0,
+            line_spacing=line_spacing,
+            keep_next=True,
+            keep_together=True,
+            suppress_hyphens=suppress_hyphens,
+            outline_level=level - 1,
+        )
+
+    if not opts.use_guap_styles:
+        return {}
+
+    names = dict(DEFAULT_STYLE_NAMES)
+    if opts.style_names:
+        names.update(opts.style_names)
+
+    body_style = _ensure_style(doc, names["body"])
+    _configure_para_style(
+        body_style,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        italic=False,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        left_twips=0,
+        first_line_twips=first_line_twips,
+        line_spacing=line_spacing,
+        outline_level=None,
+    )
+
+    styles_map: dict[str, Any] = {"body": body_style}
+
+    for role in ("list_numbered", "list_bulleted", "list_numbered_paren"):
+        st = _ensure_style(doc, names[role])
+        _configure_para_style(
+            st,
+            base_style=body_style,
+            next_style=st,
+            font_name=font_name,
+            size_pt=body_font_size,
+            bold=False,
+            align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+            left_twips=0,
+            first_line_twips=first_line_twips,
+            line_spacing=line_spacing,
+            outline_level=None,
+        )
+        styles_map[role] = st
+
+    note_style = _ensure_style(doc, names["note"])
+    _configure_para_style(
+        note_style,
+        base_style=body_style,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        left_twips=0,
+        first_line_twips=first_line_twips,
+        space_before_pt=6.0,
+        line_spacing=line_spacing,
+        outline_level=None,
+    )
+    styles_map["note"] = note_style
+
+    struct_toc = _ensure_style(doc, names["structural_toc"])
+    _configure_para_style(
+        struct_toc,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        caps=True,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        left_twips=0,
+        first_line_twips=0,
+        space_after_pt=6.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=True,
+        suppress_hyphens=suppress_hyphens,
+        outline_level=0,
+    )
+    styles_map["structural_toc"] = struct_toc
+
+    struct_no_toc = _ensure_style(doc, names["structural_no_toc"])
+    _configure_para_style(
+        struct_no_toc,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        caps=True,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        left_twips=0,
+        first_line_twips=0,
+        space_after_pt=6.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=True,
+        suppress_hyphens=suppress_hyphens,
+        outline_level=None,
+    )
+    styles_map["structural_no_toc"] = struct_no_toc
+
+    h_sec = _ensure_style(doc, names["heading_section"])
+    _configure_para_style(
+        h_sec,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        left_twips=0,
+        first_line_twips=first_line_twips,
+        space_before_pt=0.0,
+        space_after_pt=0.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=bool(opts.section_page_breaks),
+        suppress_hyphens=suppress_hyphens,
+        outline_level=0,
+    )
+    styles_map["heading_section"] = h_sec
+
+    h_sub = _ensure_style(doc, names["heading_subsection"])
+    _configure_para_style(
+        h_sub,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        left_twips=0,
+        first_line_twips=first_line_twips,
+        space_before_pt=6.0,
+        space_after_pt=0.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=False,
+        suppress_hyphens=suppress_hyphens,
+        outline_level=1,
+    )
+    styles_map["heading_subsection"] = h_sub
+
+    h_item = _ensure_style(doc, names["heading_item"])
+    _configure_para_style(
+        h_item,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+        left_twips=0,
+        first_line_twips=first_line_twips,
+        space_before_pt=0.0,
+        space_after_pt=0.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=False,
+        suppress_hyphens=suppress_hyphens,
+        outline_level=2,
+    )
+    styles_map["heading_item"] = h_item
+
+    h_app = _ensure_style(doc, names["heading_appendix"])
+    _configure_para_style(
+        h_app,
+        base_style=normal,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=True,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        left_twips=0,
+        first_line_twips=0,
+        space_after_pt=24.0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        keep_together=True,
+        page_break_before=True,
+        suppress_hyphens=suppress_hyphens,
+        outline_level=0,
+    )
+    styles_map["heading_appendix"] = h_app
+
+    cap_align = (
+        WD_ALIGN_PARAGRAPH.LEFT
+        if opts.table_caption_align == "left"
+        else WD_ALIGN_PARAGRAPH.RIGHT
+    )
+    tbl_cap = _ensure_style(doc, names["table_caption"])
+    _configure_para_style(
+        tbl_cap,
+        base_style=body_style,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        align=cap_align,
+        left_twips=0,
+        first_line_twips=0,
+        line_spacing=line_spacing,
+        keep_next=True,
+        outline_level=None,
+    )
+    styles_map["table_caption"] = tbl_cap
+
+    tbl_style = _ensure_style(doc, names["table"])
+    _configure_para_style(
+        tbl_style,
+        base_style=normal,
+        next_style=tbl_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        align=WD_ALIGN_PARAGRAPH.LEFT,
+        left_twips=0,
+        first_line_twips=0,
+        space_after_pt=0.0,
+        line_spacing=line_spacing,
+        outline_level=None,
+    )
+    styles_map["table"] = tbl_style
+
+    fig_style = _ensure_style(doc, names["figure"])
+    _configure_para_style(
+        fig_style,
+        base_style=body_style,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        left_twips=0,
+        first_line_twips=0,
+        line_spacing=None,
+        keep_next=True,
+        outline_level=None,
+    )
+    styles_map["figure"] = fig_style
+
+    fig_cap = _ensure_style(doc, names["figure_caption"])
+    _configure_para_style(
+        fig_cap,
+        base_style=body_style,
+        next_style=body_style,
+        font_name=font_name,
+        size_pt=body_font_size,
+        bold=False,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        left_twips=0,
+        first_line_twips=0,
+        line_spacing=None,
+        outline_level=None,
+    )
+    styles_map["figure_caption"] = fig_cap
+    fig_style.next_paragraph_style = fig_cap
+
+    for role, style_id, left_twips in (
+        ("toc_1", "TOC1", 0),
+        ("toc_2", "TOC2", 238),
+        ("toc_3", "TOC3", 482),
+    ):
+        st_name = names[role]
+        if st_name.strip().lower() in ("toc 1", "toc 2", "toc 3"):
+            toc_st = _ensure_builtin_toc_style(doc, st_name, style_id)
+        else:
+            toc_st = _ensure_style(doc, st_name)
+        _configure_para_style(
+            toc_st,
+            base_style=normal,
+            next_style=normal,
+            font_name=font_name,
+            size_pt=body_font_size,
+            bold=False,
+            align=WD_ALIGN_PARAGRAPH.LEFT,
+            left_twips=left_twips,
+            first_line_twips=0,
+            space_after_pt=5.0,
+            line_spacing=None,
+            outline_level=None,
+            right_tab_pos_twips=text_width_twips,
+        )
+        styles_map[role] = toc_st
+
+    return styles_map
 
 
 _SETTINGS_AFTER = (
@@ -410,8 +917,14 @@ def _read_text_file(path: Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _load_picture_bytes(data: bytes, source_label: str = "image") -> tuple[io.BytesIO, float, float]:
-    """Прочитать картинку из bytes и вписать в 16.5×13.5 см (только уменьшение)."""
+def _load_picture_bytes(
+    data: bytes,
+    source_label: str = "image",
+    *,
+    max_width_cm: float = MAX_FIG_WIDTH_CM,
+    max_height_cm: float = MAX_FIG_HEIGHT_CM,
+) -> tuple[io.BytesIO, float, float]:
+    """Прочитать картинку из bytes и вписать в текстовую область (только уменьшение)."""
     try:
         with Image.open(io.BytesIO(data)) as im:
             fmt = im.format or ""
@@ -429,17 +942,27 @@ def _load_picture_bytes(data: bytes, source_label: str = "image") -> tuple[io.By
         raise ReportBuildError(f"Пустое изображение: {source_label}")
     w_cm = w_px / x_dpi * 2.54
     h_cm = h_px / y_dpi * 2.54
-    scale = min(1.0, MAX_FIG_WIDTH_CM / w_cm, MAX_FIG_HEIGHT_CM / h_cm)
+    scale = min(1.0, max_width_cm / w_cm, max_height_cm / h_cm)
     return io.BytesIO(data), w_cm * scale, h_cm * scale
 
 
-def _load_picture(path: Path) -> tuple[io.BytesIO, float, float]:
-    """Прочитать картинку и вписать в 16.5×13.5 см (только уменьшение)."""
+def _load_picture(
+    path: Path,
+    *,
+    max_width_cm: float = MAX_FIG_WIDTH_CM,
+    max_height_cm: float = MAX_FIG_HEIGHT_CM,
+) -> tuple[io.BytesIO, float, float]:
+    """Прочитать картинку и вписать в текстовую область (только уменьшение)."""
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise ReportBuildError(f"Не удалось прочитать изображение {path}: {exc}") from exc
-    return _load_picture_bytes(data, str(path))
+    return _load_picture_bytes(
+        data,
+        str(path),
+        max_width_cm=max_width_cm,
+        max_height_cm=max_height_cm,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -482,14 +1005,19 @@ def _style_table(table, widths: list[int]) -> None:
             cell.width = Twips(width)
 
 
-def _column_widths(rows: list[list[str]], ncols: int) -> list[int]:
+def _column_widths(
+    rows: list[list[str]],
+    ncols: int,
+    *,
+    text_width_twips: int = TEXT_WIDTH_TWIPS,
+) -> list[int]:
     weights = []
     for c in range(ncols):
         longest = max((len(r[c]) if c < len(r) else 0 for r in rows), default=0)
         weights.append(min(max(longest, 5), 40))
     total = sum(weights) or 1
-    widths = [max(int(TEXT_WIDTH_TWIPS * w / total), 600) for w in weights]
-    widths[-1] += TEXT_WIDTH_TWIPS - sum(widths)
+    widths = [max(int(text_width_twips * w / total), 600) for w in weights]
+    widths[-1] += text_width_twips - sum(widths)
     return widths
 
 
@@ -509,12 +1037,34 @@ class _Builder:
         start_on_new_page: bool = False,
         mermaid_cache_dir: Path | None = None,
         extra_mermaid_cache_dirs: Sequence[Path] = (),
+        styles_map: Mapping[str, Any] | None = None,
+        text_width_cm: float = TEXT_WIDTH_CM,
+        text_width_twips: int = TEXT_WIDTH_TWIPS,
     ) -> None:
         self.report = report
         self.doc = doc
         self.options = report.options
         raw_fs = getattr(self.options, "body_font_size", FONT_SIZE_PT)
         self.body_font_size: int = int(raw_fs) if int(raw_fs) in (12, 14) else FONT_SIZE_PT
+        self.font_name: str = self.options.font_name or FONT_NAME
+        self.line_spacing: float = float(self.options.line_spacing or LINE_SPACING)
+        self.first_line_cm: float = float(
+            self.options.first_line_indent_cm
+            if self.options.first_line_indent_cm is not None
+            else FIRST_LINE_CM
+        )
+        self.caption_dash: str = (
+            self.options.caption_dash
+            if self.options.caption_dash in ("–", "—")
+            else "–"
+        )
+        self.references_title: str = (
+            (self.options.references_title or REFERENCES_TITLE).strip()
+        )
+        self.use_guap_styles: bool = bool(self.options.use_guap_styles)
+        self.styles_map: dict[str, Any] = dict(styles_map or {})
+        self.text_width_cm: float = float(text_width_cm)
+        self.text_width_twips: int = int(text_width_twips)
         self.base_dir = base_dir
         self.mermaid_cache_dir = mermaid_cache_dir or DEFAULT_MERMAID_CACHE_DIR
         self.extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
@@ -525,10 +1075,15 @@ class _Builder:
         self.last_blank = False
         self._has_content = False
         self._pending_page_break = start_on_new_page
+        self.current_section: str | None = None
         self.figure_counter = 0
         self.table_counter = 0
         self.listing_counter = 0
         self.formula_counter = 0
+        self.sec_figure_counter = 0
+        self.sec_table_counter = 0
+        self.sec_listing_counter = 0
+        self.sec_formula_counter = 0
         self.list_counters: dict[int, int] = {1: 0, 2: 0}
         self.toc_mode = report.options.include_toc
         (
@@ -540,8 +1095,26 @@ class _Builder:
 
     # -- состояние ---------------------------------------------------------
 
-    def _format_object_number(self, idx: int) -> str:
-        if self.options.numbering_mode == "by_lab":
+    def _style(self, role: str):
+        if not self.use_guap_styles:
+            return None
+        return self.styles_map.get(role)
+
+    def _format_object_number(
+        self,
+        idx: int,
+        *,
+        kind: str = "table",
+        section_num: str | None = None,
+    ) -> str:
+        mode = self.options.numbering_mode
+        if mode == "by_section":
+            if section_num is not None:
+                return f"{section_num}.{idx}"
+            return str(idx)
+        if mode == "by_lab":
+            if kind == "figure":
+                return str(idx)
             work = (self.report.title.work_number or "1").strip()
             return f"{work}.{idx}"
         return str(idx)
@@ -554,32 +1127,57 @@ class _Builder:
         listing_map: dict[str, str] = {}
         formula_map: dict[str, str] = {}
         figure_map: dict[str, str] = {}
-        t_idx = 0
-        l_idx = 0
-        f_idx = 0
-        fig_idx = 0
+        cur_sec: str | None = None
+        t_idx = l_idx = f_idx = fig_idx = 0
+        sec_t = sec_l = sec_f = sec_fig = 0
+        by_section = self.options.numbering_mode == "by_section"
 
         for block in self.report.blocks:
             bt = block.block_type
+            if bt == BlockType.SECTION:
+                cur_sec = (block.number or "").strip() or None
+                sec_t = sec_l = sec_f = sec_fig = 0
+                continue
+            if bt == BlockType.PAGE_BREAK_SECTION:
+                if block.meta.get("kind") in ("introduction", "conclusions", "references"):
+                    cur_sec = None
+                continue
+
             old_num = (block.number or "").strip()
             if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
-                t_idx += 1
-                new_num = self._format_object_number(t_idx)
+                if by_section and cur_sec is not None:
+                    sec_t += 1
+                    new_num = self._format_object_number(sec_t, kind="table", section_num=cur_sec)
+                else:
+                    t_idx += 1
+                    new_num = self._format_object_number(t_idx, kind="table")
                 if old_num and old_num != new_num and old_num not in table_map:
                     table_map[old_num] = new_num
             elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
-                l_idx += 1
-                new_num = self._format_object_number(l_idx)
+                if by_section and cur_sec is not None:
+                    sec_l += 1
+                    new_num = self._format_object_number(sec_l, kind="listing", section_num=cur_sec)
+                else:
+                    l_idx += 1
+                    new_num = self._format_object_number(l_idx, kind="listing")
                 if old_num and old_num != new_num and old_num not in listing_map:
                     listing_map[old_num] = new_num
             elif bt == BlockType.FORMULA_BLOCK and old_num:
-                f_idx += 1
-                new_num = self._format_object_number(f_idx)
+                if by_section and cur_sec is not None:
+                    sec_f += 1
+                    new_num = self._format_object_number(sec_f, kind="formula", section_num=cur_sec)
+                else:
+                    f_idx += 1
+                    new_num = self._format_object_number(f_idx, kind="formula")
                 if old_num != new_num and old_num not in formula_map:
                     formula_map[old_num] = new_num
             elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
-                fig_idx += 1
-                new_num = str(fig_idx)
+                if by_section and cur_sec is not None:
+                    sec_fig += 1
+                    new_num = self._format_object_number(sec_fig, kind="figure", section_num=cur_sec)
+                else:
+                    fig_idx += 1
+                    new_num = self._format_object_number(fig_idx, kind="figure")
                 if old_num and old_num != new_num and old_num not in figure_map:
                     figure_map[old_num] = new_num
 
@@ -659,6 +1257,24 @@ class _Builder:
         return _apply_em_dash(text, self.options.em_dash_mode)
 
     def _next_object_number(self, kind: str) -> str:
+        by_section = self.options.numbering_mode == "by_section"
+        if by_section and self.current_section is not None:
+            if kind == "table":
+                self.sec_table_counter += 1
+                idx = self.sec_table_counter
+            elif kind == "listing":
+                self.sec_listing_counter += 1
+                idx = self.sec_listing_counter
+            elif kind == "formula":
+                self.sec_formula_counter += 1
+                idx = self.sec_formula_counter
+            elif kind == "figure":
+                self.sec_figure_counter += 1
+                idx = self.sec_figure_counter
+            else:
+                raise ValueError(f"Unknown object kind: {kind}")
+            return self._format_object_number(idx, kind=kind, section_num=self.current_section)
+
         if kind == "table":
             self.table_counter += 1
             idx = self.table_counter
@@ -668,9 +1284,12 @@ class _Builder:
         elif kind == "formula":
             self.formula_counter += 1
             idx = self.formula_counter
+        elif kind == "figure":
+            self.figure_counter += 1
+            idx = self.figure_counter
         else:
             raise ValueError(f"Unknown object kind: {kind}")
-        return self._format_object_number(idx)
+        return self._format_object_number(idx, kind=kind)
 
     def _mark(self, kind: str) -> None:
         self.last_kind = kind
@@ -689,10 +1308,13 @@ class _Builder:
 
     def _fmt(self, paragraph, **kwargs: Any) -> None:
         kwargs.setdefault("size", self.body_font_size)
+        kwargs.setdefault("font_name", self.font_name)
+        kwargs.setdefault("line", self.line_spacing)
         _format_paragraph(paragraph, **kwargs)
 
     def _run(self, paragraph, text: str, **kwargs: Any):
         kwargs.setdefault("size", self.body_font_size)
+        kwargs.setdefault("font_name", self.font_name)
         return _add_run(paragraph, text, **kwargs)
 
     def blank(self) -> None:
@@ -735,7 +1357,13 @@ class _Builder:
         link.set(qn("r:id"), r_id)
         link.set(qn("w:history"), "1")
         run = paragraph.add_run(self._fix_dashes(text))
-        _style_run(run, color=HYPERLINK_COLOR, underline=True, size=self.body_font_size)
+        _style_run(
+            run,
+            color=HYPERLINK_COLOR,
+            underline=True,
+            size=self.body_font_size,
+            font_name=self.font_name,
+        )
         link.append(run._r)  # переносим run внутрь w:hyperlink
         paragraph._p.append(link)
 
@@ -817,24 +1445,44 @@ class _Builder:
         level: int,
         *,
         align=WD_ALIGN_PARAGRAPH.JUSTIFY,
-        first_cm: float = FIRST_LINE_CM,
+        first_cm: float | None = None,
         page_break_before: bool = False,
+        style_role: str | None = None,
     ):
         p = self._new_paragraph()
-        if self.toc_mode:
+        if self.use_guap_styles:
+            role = style_role or (
+                "heading_section" if level == 1
+                else "heading_subsection" if level == 2
+                else "heading_item"
+            )
+            st = self._style(role)
+            if st is not None:
+                p.style = st
+        elif self.toc_mode:
             p.style = self.doc.styles[f"Heading {level}"]
         self._fmt(
             p,
             align=align,
-            first_cm=first_cm,
+            first_cm=self.first_line_cm if first_cm is None else first_cm,
             keep_next=True,
             page_break_before=page_break_before,
         )
-        _set_suppress_auto_hyphens(p)
-        self._run(p, self._fix_dashes(text), bold=True)
+        if self.options.suppress_heading_hyphens:
+            _set_suppress_auto_hyphens(p)
+        run = self._run(p, self._fix_dashes(text), bold=True)
+        if self.use_guap_styles and style_role == "structural_toc" and not text.isupper():
+            # Убираем унаследованное w:caps со стиля структурного элемента для «Выводы» / «Введение»
+            _set_rpr_caps(run._r.get_or_add_rPr(), True, explicit_val="0")
         return p
 
     def section(self, block: DocBlock, level: int) -> None:
+        if level == 1:
+            self.current_section = (block.number or "").strip() or None
+            self.sec_table_counter = 0
+            self.sec_listing_counter = 0
+            self.sec_formula_counter = 0
+            self.sec_figure_counter = 0
         need_break = (
             level == 1
             and self.options.section_page_breaks
@@ -848,6 +1496,8 @@ class _Builder:
 
     def special_section(self, block: DocBlock) -> None:
         kind = block.meta.get("kind")
+        if kind in ("introduction", "conclusions", "references"):
+            self.current_section = None
         if kind == "conclusions":
             need_break = self._has_content
             if self.options.conclusion_title == CONCLUSIONS_STRICT_TITLE:
@@ -857,12 +1507,14 @@ class _Builder:
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     first_cm=0.0,
                     page_break_before=need_break,
+                    style_role="structural_toc",
                 )
             else:
                 self._heading_paragraph(
                     CONCLUSIONS_TITLE,
                     1,
                     page_break_before=need_break,
+                    style_role="structural_toc",
                 )
         elif kind == "introduction":
             need_break = self.options.section_page_breaks and self._has_content
@@ -878,30 +1530,40 @@ class _Builder:
                     align=WD_ALIGN_PARAGRAPH.CENTER,
                     first_cm=0.0,
                     page_break_before=need_break,
+                    style_role="structural_toc",
                 )
             else:
                 if not need_break and not self.last_blank and self.last_kind in _TEXTISH:
                     self.blank()
-                self._heading_paragraph(block.text, 1, page_break_before=need_break)
+                self._heading_paragraph(
+                    block.text,
+                    1,
+                    page_break_before=need_break,
+                    style_role="structural_toc",
+                )
         else:
             self.references_heading(page_break_before=self._has_content)
         self._mark("section")
 
     def references_heading(self, *, page_break_before: bool = True) -> None:
         self._heading_paragraph(
-            REFERENCES_TITLE,
+            self.references_title,
             1,
             align=WD_ALIGN_PARAGRAPH.CENTER,
             first_cm=0.0,
             page_break_before=page_break_before,
+            style_role="structural_toc",
         )
 
     # -- текст и списки ----------------------------------------------------
 
     def paragraph(self, block: DocBlock) -> None:
         p = self._new_paragraph()
+        st = self._style("body")
+        if st is not None:
+            p.style = st
         intro = block.text.rstrip().endswith(":")
-        self._fmt(p, first_cm=FIRST_LINE_CM, keep_next=intro)
+        self._fmt(p, first_cm=self.first_line_cm, keep_next=intro)
         self._add_inlines(p, block, rewrite_refs=True)
         self._mark("paragraph")
 
@@ -912,15 +1574,20 @@ class _Builder:
             index = block.list_index or self.list_counters[level]
             self.list_counters[level] = index
             marker = f"{index})"
+            role = "list_numbered_paren"
         else:
             marker = _BULLET_MARKERS.get(self.options.bullet_style, "-")
+            role = "list_bulleted"
         if level == 1:
             self.list_counters[2] = 0
         p = self._new_paragraph()
+        st = self._style(role)
+        if st is not None:
+            p.style = st
         self._fmt(
             p,
-            left_cm=0.0 if level == 1 else FIRST_LINE_CM,
-            first_cm=FIRST_LINE_CM,
+            left_cm=0.0 if level == 1 else self.first_line_cm,
+            first_cm=self.first_line_cm,
         )
         self._run(p, f"{marker}\t")
         self._add_inlines(p, block, rewrite_refs=True)
@@ -932,11 +1599,14 @@ class _Builder:
         index = block.list_index if block.ordered and block.list_index else self.ref_counter
         self.ref_counter = index
         p = self._new_paragraph()
+        st = self._style("list_numbered")
+        if st is not None:
+            p.style = st
         self._fmt(
             p,
             align=WD_ALIGN_PARAGRAPH.JUSTIFY,
             left_cm=0.0,
-            first_cm=FIRST_LINE_CM,
+            first_cm=self.first_line_cm,
         )
         self._run(p, f"{index}. ")
         self._add_inlines(p, block, rewrite_refs=False)
@@ -971,13 +1641,25 @@ class _Builder:
 
         number = self._next_object_number("table")
         cap = self._new_paragraph()
+        cap_style = self._style("table_caption")
+        if cap_style is not None:
+            cap.style = cap_style
         cap_align = (
             WD_ALIGN_PARAGRAPH.LEFT
             if self.options.table_caption_align == "left"
             else WD_ALIGN_PARAGRAPH.RIGHT
         )
         self._fmt(cap, align=cap_align, left_cm=0.0, first_cm=0.0, keep_next=True)
-        self._run(cap, _caption_text("Таблица", number, block.caption, self.options.em_dash_mode))
+        self._run(
+            cap,
+            _caption_text(
+                "Таблица",
+                number,
+                block.caption,
+                self.options.em_dash_mode,
+                self.caption_dash,
+            ),
+        )
 
         raw_rows = block.meta.get("raw_rows") if block.block_type == BlockType.TABLE else None
         use_raw = (
@@ -995,8 +1677,9 @@ class _Builder:
 
         total_rows = len(rows) + (1 if add_col_nums else 0)
         table = self.doc.add_table(rows=total_rows, cols=ncols)
-        _style_table(table, _column_widths(rows, ncols))
+        _style_table(table, _column_widths(rows, ncols, text_width_twips=self.text_width_twips))
 
+        tbl_p_style = self._style("table")
         target_row_idx = 0
         for r_idx, row in enumerate(rows):
             tr = table.rows[target_row_idx]._tr
@@ -1007,6 +1690,8 @@ class _Builder:
             raw_row = raw_rows[r_idx] if use_raw else None
             for c_idx, value in enumerate(row):
                 paragraph = table.cell(target_row_idx, c_idx).paragraphs[0]
+                if tbl_p_style is not None:
+                    paragraph.style = tbl_p_style
                 self._fmt(
                     paragraph,
                     align=WD_ALIGN_PARAGRAPH.LEFT,
@@ -1028,13 +1713,16 @@ class _Builder:
                 num_tr_pr.append(OxmlElement("w:tblHeader"))
                 for c_idx in range(ncols):
                     paragraph = table.cell(target_row_idx, c_idx).paragraphs[0]
+                    if tbl_p_style is not None:
+                        paragraph.style = tbl_p_style
                     _format_paragraph(
                         paragraph,
                         align=WD_ALIGN_PARAGRAPH.CENTER,
                         line=None,
                         keep_together=True,
+                        font_name=self.font_name,
                     )
-                    _add_run(paragraph, str(c_idx + 1), size=11)
+                    _add_run(paragraph, str(c_idx + 1), size=11, font_name=self.font_name)
                 target_row_idx += 1
 
         self._mark("table")
@@ -1057,11 +1745,23 @@ class _Builder:
     def listing(self, block: DocBlock, code: str, language: str, filename: str = "") -> None:
         number = self._next_object_number("listing")
         cap = self._new_paragraph()
+        cap_style = self._style("table_caption")
+        if cap_style is not None:
+            cap.style = cap_style
         self._fmt(cap, align=WD_ALIGN_PARAGRAPH.LEFT, keep_next=True)
-        self._run(cap, _caption_text("Листинг", number, block.caption, self.options.em_dash_mode))
+        self._run(
+            cap,
+            _caption_text(
+                "Листинг",
+                number,
+                block.caption,
+                self.options.em_dash_mode,
+                self.caption_dash,
+            ),
+        )
 
         table = self.doc.add_table(rows=1, cols=1)
-        _style_table(table, [TEXT_WIDTH_TWIPS])
+        _style_table(table, [self.text_width_twips])
         fill_cell_with_code(
             table.cell(0, 0),
             code,
@@ -1070,6 +1770,8 @@ class _Builder:
             highlight=self.options.syntax_highlight,
             soft_wrap=self.options.code_soft_wrap,
             wrap_width=self.options.code_wrap_width,
+            code_font=self.options.code_font_name or "Courier New",
+            code_size_pt=int(self.options.code_font_size or 10),
         )
         self._mark("listing")
         self.blank()
@@ -1095,26 +1797,31 @@ class _Builder:
     def figure(self, block: DocBlock) -> None:
         files = self._require_files(block, "скриншот")
         many = len(files) > 1
-        self.figure_counter += 1
-        fig_num = self.figure_counter
+        fig_num = self._next_object_number("figure")
         name = self._fix_dashes(block.caption)
+        fig_style = self._style("figure")
+        cap_style = self._style("figure_caption")
         for idx, path in enumerate(files, start=1):
-            stream, w_cm, h_cm = _load_picture(path)
+            stream, w_cm, h_cm = _load_picture(path, max_width_cm=self.text_width_cm)
             pic = self._new_paragraph()
+            if fig_style is not None:
+                pic.style = fig_style
             _format_paragraph(
                 pic,
                 align=WD_ALIGN_PARAGRAPH.CENTER,
                 line=None,
                 keep_next=True,
+                size=self.body_font_size,
+                font_name=self.font_name,
             )
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
 
-            label = f"Рисунок {fig_num}"
-            if name:
-                label += f" – {name}"
+            label = _caption_text("Рисунок", fig_num, name, self.options.em_dash_mode, self.caption_dash)
             if many:
                 label += f" (часть {idx})"
             cap = self._new_paragraph()
+            if cap_style is not None:
+                cap.style = cap_style
             self._fmt(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
             self._run(cap, label)
             self._mark("figure")  # части одного слота склеены без пустой строки
@@ -1122,22 +1829,23 @@ class _Builder:
         if not grouped or block.meta.get("group_pos") == "last":
             self.blank()
 
-    def _emit_figure_caption(self, fig_num: int, name: str) -> None:
-        label = f"Рисунок {fig_num}"
-        if name:
-            label += f" – {name}"
+    def _emit_figure_caption(self, fig_num: str, name: str) -> None:
+        label = _caption_text("Рисунок", fig_num, name, self.options.em_dash_mode, self.caption_dash)
         cap = self._new_paragraph()
+        cap_style = self._style("figure_caption")
+        if cap_style is not None:
+            cap.style = cap_style
         self._fmt(cap, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=False)
         self._run(cap, label)
 
-    def _emit_diagram_placeholder(self, fig_num: int, name: str, notice: str) -> None:
+    def _emit_diagram_placeholder(self, fig_num: str, name: str, notice: str) -> None:
         """Вставить рамку-заглушку 1×1 с пояснением и подписью рисунка (сохраняя нумерацию)."""
         if self._pending_page_break:
             # Переносим page_break на абзац внутри рамки невозможно без лишнего абзаца,
             # поэтому ставим мягкий сброс через первый абзац ячейки после создания таблицы
             pass
         table = self.doc.add_table(rows=1, cols=1)
-        _style_table(table, [TEXT_WIDTH_TWIPS])
+        _style_table(table, [self.text_width_twips])
         p = table.cell(0, 0).paragraphs[0]
         self._fmt(
             p,
@@ -1151,8 +1859,7 @@ class _Builder:
         self._mark("figure")
 
     def diagram(self, block: DocBlock) -> None:
-        self.figure_counter += 1
-        fig_num = self.figure_counter
+        fig_num = self._next_object_number("figure")
         name = self._fix_dashes(block.caption)
         engine = str(block.meta.get("engine") or block.language or "").lower()
 
@@ -1171,7 +1878,11 @@ class _Builder:
                 raise ReportBuildError(
                     f"Ошибка синтаксиса блок-схемы gost-flow (Рисунок {fig_num}): {exc}"
                 ) from exc
-            stream, w_cm, h_cm = _load_picture_bytes(png_bytes, f"gost-flow Рисунок {fig_num}")
+            stream, w_cm, h_cm = _load_picture_bytes(
+                png_bytes,
+                f"gost-flow Рисунок {fig_num}",
+                max_width_cm=self.text_width_cm,
+            )
         elif engine == "mermaid":
             search_dirs = [self.mermaid_cache_dir, *self.extra_mermaid_cache_dirs]
             cached = find_cached_mermaid_png(block.text, search_dirs)
@@ -1200,7 +1911,7 @@ class _Builder:
                         f"Рисунок {fig_num} (Mermaid): вставлена заглушка (онлайн-рендер выключен и кэш отсутствует)."
                     )
             if png_path is not None:
-                stream, w_cm, h_cm = _load_picture(png_path)
+                stream, w_cm, h_cm = _load_picture(png_path, max_width_cm=self.text_width_cm)
             else:
                 self._emit_diagram_placeholder(fig_num, name, notice or "[Диаграмма Mermaid не отрендерена]")
         else:
@@ -1208,11 +1919,16 @@ class _Builder:
 
         if stream is not None:
             pic = self._new_paragraph()
+            fig_style = self._style("figure")
+            if fig_style is not None:
+                pic.style = fig_style
             _format_paragraph(
                 pic,
                 align=WD_ALIGN_PARAGRAPH.CENTER,
                 line=None,
                 keep_next=True,
+                size=self.body_font_size,
+                font_name=self.font_name,
             )
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
             self._emit_figure_caption(fig_num, name)
@@ -1226,14 +1942,23 @@ class _Builder:
 
     def toc(self) -> None:
         title = self._new_paragraph()
+        st = self._style("structural_no_toc")
+        if st is not None:
+            title.style = st
         self._fmt(title, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
-        _set_suppress_auto_hyphens(title)
+        if self.options.suppress_heading_hyphens:
+            _set_suppress_auto_hyphens(title)
         self._run(title, TOC_TITLE, bold=True)
         field_p = self._new_paragraph()
         self._fmt(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
+        toc_instr = (
+            'TOC \\o "1-3" \\h \\z \\u'
+            if self.use_guap_styles
+            else 'TOC \\o "1-2" \\h \\z \\u'
+        )
         _add_field(
             field_p,
-            'TOC \\o "1-2" \\h \\z \\u',
+            toc_instr,
             "Нажмите F9 (Обновить поле), чтобы построить содержание.",
             dirty=True,
             size=self.body_font_size,
@@ -1349,16 +2074,41 @@ def build_report_document(
     body_font_size = int(getattr(report.options, "body_font_size", FONT_SIZE_PT) or FONT_SIZE_PT)
     if body_font_size not in (12, 14):
         body_font_size = FONT_SIZE_PT
-    _setup_section(doc, report.options.include_title_page, body_font_size=body_font_size)
-    _setup_styles(doc, body_font_size=body_font_size)
+    opts = report.options
+    margin_top_cm = float(getattr(opts, "margin_top_cm", 2.0) or 2.0)
+    margin_bottom_cm = float(getattr(opts, "margin_bottom_cm", 2.0) or 2.0)
+    margin_left_cm = float(getattr(opts, "margin_left_cm", 3.0) or 3.0)
+    margin_right_cm = float(getattr(opts, "margin_right_cm", 1.5) or 1.5)
+    font_name = str(getattr(opts, "font_name", FONT_NAME) or FONT_NAME)
+    text_width_cm = max(5.0, 21.0 - margin_left_cm - margin_right_cm)
+    text_width_twips = _twips_from_cm(text_width_cm)
+    _setup_section(
+        doc,
+        opts.include_title_page,
+        body_font_size=body_font_size,
+        margin_top_cm=margin_top_cm,
+        margin_bottom_cm=margin_bottom_cm,
+        margin_left_cm=margin_left_cm,
+        margin_right_cm=margin_right_cm,
+        font_name=font_name,
+    )
+    styles_map = _setup_styles(
+        doc,
+        body_font_size=body_font_size,
+        options=opts,
+        text_width_twips=text_width_twips,
+    )
     builder = _Builder(
         report,
         doc,
         assets,
         Path(base_dir) if base_dir else None,
-        start_on_new_page=report.options.include_title_page,
+        start_on_new_page=opts.include_title_page,
         mermaid_cache_dir=Path(mermaid_cache_dir) if mermaid_cache_dir else None,
         extra_mermaid_cache_dirs=[Path(d) for d in extra_mermaid_cache_dirs if d],
+        styles_map=styles_map,
+        text_width_cm=text_width_cm,
+        text_width_twips=text_width_twips,
     )
     builder.run()
     return doc

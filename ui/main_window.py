@@ -83,6 +83,7 @@ from core.pdf_preview import (
     is_pymupdf_available,
 )
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets
+from core.profiles import ProfileManager
 from core.project_io import (
     LEGACY_FORMAT_VERSION,
     PROJECT_EXTENSION,
@@ -99,6 +100,7 @@ from ui.bibliography_dialog import BibliographyDialog
 from ui.docx_import_dialog import DocxImportDialog
 from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
+from ui.profile_editor_dialog import ProfileEditorDialog
 from ui.prompt_tab import PromptTab
 from ui.theme import set_badge_style
 from ui.title_dialog import TitleStandaloneWindow
@@ -280,6 +282,7 @@ class MainWindow(QMainWindow):
         autosave_path: Path | str | None = None,
         enable_autosave_recovery_prompt: bool = False,
         confirm_on_close: bool = False,
+        profile_manager: ProfileManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -292,6 +295,9 @@ class MainWindow(QMainWindow):
 
         self._presets_path = Path(presets_path)
         self._presets: PresetsStore = load_presets(self._presets_path)
+        self._profile_manager: ProfileManager = profile_manager or ProfileManager()
+        self._doc_type: str = "lab"
+        self._extra_meta: dict[str, object] = {}
         self._imported_tables_dir = Path(imported_tables_dir)
         self._pasted_images_dir = (
             Path(pasted_images_dir) if pasted_images_dir is not None else None
@@ -327,6 +333,7 @@ class MainWindow(QMainWindow):
         self._pdf_extractor_dialog: PdfExtractorDialog | None = None
         self._bibliography_dialog: BibliographyDialog | None = None
         self._docx_import_dialog: DocxImportDialog | None = None
+        self._profile_editor_dialog: ProfileEditorDialog | None = None
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
@@ -387,6 +394,10 @@ class MainWindow(QMainWindow):
         self.action_docx_import = QAction("Переверстать .docx по ГОСТ...", self)
         self.action_docx_import.triggered.connect(self.open_docx_import_dialog)
         self.tools_menu.addAction(self.action_docx_import)
+
+        self.action_profile_editor = QAction("Редактор профилей оформления...", self)
+        self.action_profile_editor.triggered.connect(self.open_profile_editor_dialog)
+        self.tools_menu.addAction(self.action_profile_editor)
 
         self.tools_menu.addSeparator()
 
@@ -471,8 +482,12 @@ class MainWindow(QMainWindow):
         self.title_form.data_changed.connect(self._on_title_or_options_changed)
         layout.addWidget(self.title_form)
 
-        self.options_widget = ReportOptionsWidget(parent=page)
+        self.options_widget = ReportOptionsWidget(
+            parent=page,
+            profile_manager=self._profile_manager,
+        )
         self.options_widget.options_changed.connect(self._on_title_or_options_changed)
+        self.options_widget.manage_profiles_requested.connect(self.open_profile_editor_dialog)
 
         # Прямые ссылки на виджеты опций для удобства доступа и обратной совместимости
         self.include_toc_check = self.options_widget.include_toc_check
@@ -2042,13 +2057,44 @@ class MainWindow(QMainWindow):
     # Проекты .gostrep и отдельное окно титульника
     # ------------------------------------------------------------------
 
+    def open_profile_editor_dialog(self) -> ProfileEditorDialog:
+        """Открыть диалог управления JSON-профилями оформления."""
+        dlg = ProfileEditorDialog(
+            self._profile_manager,
+            initial_profile_id=self.options_widget.active_profile_id(),
+            parent=self,
+        )
+        dlg.profiles_changed.connect(self._on_profiles_updated)
+        self._profile_editor_dialog = dlg
+        dlg.exec()
+        self._profile_editor_dialog = None
+        return dlg
+
+    def _on_profiles_updated(self) -> None:
+        current_id = self.options_widget.active_profile_id()
+        current_overrides = self.options_widget.active_profile_overrides()
+        self.options_widget.reload_profiles(select_id=current_id)
+        # Обновляем эффективные параметры из отредактированного профиля (сохраняя переопределения проекта)
+        resolved = self._profile_manager.resolve_options(
+            current_id,
+            current_overrides,
+            base_options=self.get_report_options(),
+        )
+        self.set_report_options(resolved)
+        self.statusBar().showMessage("Профили оформления обновлены", 3000)
+
     def to_project_draft(self) -> ProjectDraft:
+        opts = self.get_report_options()
         return ProjectDraft(
             title=self.title_form.get_title_data(),
-            options=self.get_report_options(),
+            options=opts,
             markdown=self.markdown_edit.toPlainText(),
             assets=self.assets_panel.get_assets(),
             asset_sources=self.assets_panel.get_asset_sources(),
+            profile_id=opts.profile_id,
+            profile_overrides=dict(opts.profile_overrides),
+            doc_type=self._doc_type,
+            extra_meta=dict(self._extra_meta),
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -2071,6 +2117,14 @@ class MainWindow(QMainWindow):
             self._replace_project_temp_dir(temp_dir)
             self._project_mermaid_cache_dir = mermaid_cache_dir
             self._project_path = project_path
+            self._doc_type = draft.doc_type or "lab"
+            self._extra_meta = dict(draft.extra_meta or {})
+            draft.options.profile_id = draft.profile_id or draft.options.profile_id
+            draft.options.profile_overrides = dict(
+                draft.profile_overrides
+                if draft.profile_overrides
+                else draft.options.profile_overrides
+            )
             self.title_form.set_title_data(draft.title)
             self.set_report_options(draft.options)
             self.markdown_edit.setPlainText(draft.markdown)

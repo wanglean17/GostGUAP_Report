@@ -237,39 +237,67 @@ def iter_highlighted(
         yield value, color_for_token(ttype)
 
 
-def _style_code_run(run, color: str) -> None:
-    run.font.name = CODE_FONT
-    run.font.size = Pt(CODE_SIZE_PT)
+def _style_code_run(
+    run,
+    color: str,
+    *,
+    code_font: str = CODE_FONT,
+    code_size_pt: int = CODE_SIZE_PT,
+) -> None:
+    run.font.name = code_font
+    run.font.size = Pt(code_size_pt)
     run.font.color.rgb = RGBColor.from_string(color)
     rpr = run._r.get_or_add_rPr()
     rfonts = rpr.find(qn("w:rFonts"))
     for attr in ("w:eastAsia", "w:cs"):
-        rfonts.set(qn(attr), CODE_FONT)
+        rfonts.set(qn(attr), code_font)
     sz_cs = rpr.find(qn("w:szCs"))
     if sz_cs is None:
         sz_cs = OxmlElement("w:szCs")
         rpr.find(qn("w:sz")).addnext(sz_cs)
-    sz_cs.set(qn("w:val"), str(CODE_SIZE_PT * 2))
+    sz_cs.set(qn("w:val"), str(int(code_size_pt) * 2))
 
 
-def _add_text(paragraph, text: str, color: str) -> None:
+def _add_text(
+    paragraph,
+    text: str,
+    color: str,
+    *,
+    code_font: str = CODE_FONT,
+    code_size_pt: int = CODE_SIZE_PT,
+) -> None:
     """Добавить текст одним run; ``\\n`` -> ``<w:br/>``; пробелы сохраняются."""
     parts = text.split("\n")
     for idx, part in enumerate(parts):
         if idx > 0:
             br_run = paragraph.add_run()
-            _style_code_run(br_run, DEFAULT_COLOR)
+            _style_code_run(
+                br_run,
+                DEFAULT_COLOR,
+                code_font=code_font,
+                code_size_pt=code_size_pt,
+            )
             br_run._r.append(OxmlElement("w:br"))
         if part:
             run = paragraph.add_run()
-            _style_code_run(run, color)
+            _style_code_run(
+                run,
+                color,
+                code_font=code_font,
+                code_size_pt=code_size_pt,
+            )
             t = OxmlElement("w:t")
             t.text = part
             t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             run._r.append(t)
 
 
-def format_code_paragraph(paragraph) -> None:
+def format_code_paragraph(
+    paragraph,
+    *,
+    code_font: str = CODE_FONT,
+    code_size_pt: int = CODE_SIZE_PT,
+) -> None:
     """Параметры абзаца листинга: слева, одинарный интервал, без отступов."""
     pf = paragraph.paragraph_format
     pf.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -293,11 +321,11 @@ def format_code_paragraph(paragraph) -> None:
             rpr.remove(old)
     rfonts = OxmlElement("w:rFonts")
     for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
-        rfonts.set(qn(attr), CODE_FONT)
+        rfonts.set(qn(attr), code_font)
     sz = OxmlElement("w:sz")
-    sz.set(qn("w:val"), str(CODE_SIZE_PT * 2))
+    sz.set(qn("w:val"), str(int(code_size_pt) * 2))
     sz_cs = OxmlElement("w:szCs")
-    sz_cs.set(qn("w:val"), str(CODE_SIZE_PT * 2))
+    sz_cs.set(qn("w:val"), str(int(code_size_pt) * 2))
     rpr.extend([rfonts, sz, sz_cs])
 
 
@@ -310,12 +338,18 @@ def fill_cell_with_code(
     *,
     soft_wrap: bool = False,
     wrap_width: int = DEFAULT_CODE_WRAP_WIDTH,
+    code_font: str = CODE_FONT,
+    code_size_pt: int = CODE_SIZE_PT,
 ) -> None:
     """Заполнить ячейку 1×1 кодом одним абзацем (без хвостового переноса)."""
     paragraph = cell.paragraphs[0]
     for run in list(paragraph.runs):
         run._r.getparent().remove(run._r)
-    format_code_paragraph(paragraph)
+    format_code_paragraph(
+        paragraph,
+        code_font=code_font,
+        code_size_pt=code_size_pt,
+    )
     for text, color in iter_highlighted(
         code,
         language,
@@ -324,7 +358,13 @@ def fill_cell_with_code(
         soft_wrap=soft_wrap,
         wrap_width=wrap_width,
     ):
-        _add_text(paragraph, text, color)
+        _add_text(
+            paragraph,
+            text,
+            color,
+            code_font=code_font,
+            code_size_pt=code_size_pt,
+        )
 
 
 def language_from_path(path: str | Path) -> str:

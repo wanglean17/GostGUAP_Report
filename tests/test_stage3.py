@@ -265,7 +265,7 @@ def test_toc_block_and_update_fields(built):
     _, doc, _ = built
     body = doc.element.body
     instrs = [t.text for t in body.iter(qn("w:instrText"))]
-    assert any(t.strip() == 'TOC \\o "1-2" \\h \\z \\u' for t in instrs)
+    assert any(t.strip() == 'TOC \\o "1-3" \\h \\z \\u' for t in instrs)
     assert doc.settings.element.find(qn("w:updateFields")).get(qn("w:val")) == "true"
     paras = doc.paragraphs
     idx = next(i for i, p in enumerate(paras) if p.text == "СОДЕРЖАНИЕ")
@@ -284,7 +284,7 @@ def test_headings_use_styled_heading_and_gost_params(built):
     _, doc, _ = built
     h1 = next(p for p in doc.paragraphs if p.text.startswith("1\tПостановка"))
     h11 = next(p for p in doc.paragraphs if p.text.startswith("1.1\tЦель"))
-    assert h1.style.name == "Heading 1" and h11.style.name == "Heading 2"
+    assert h1.style.name == "Заголовок раздела" and h11.style.name == "Заголовок подраздела"
     for p in (h1, h11):
         assert p.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
         assert p.paragraph_format.left_indent == Cm(0)
@@ -579,7 +579,12 @@ def test_saved_file_roundtrip(built):
 def test_toc_off_uses_plain_bold_paragraphs_and_no_references(tmp_path):
     parsed = parse_markdown(MARKDOWN.split("[ВСТАВИТЬ СКРИНШОТ")[0] + "\n## Выводы\nOK\n\n## Список использованных источников\n1. A\n")
     report = parsed.document
-    report.options = ReportOptions(include_toc=False, include_references=False, syntax_highlight=False)
+    report.options = ReportOptions(
+        include_toc=False,
+        include_references=False,
+        syntax_highlight=False,
+        use_guap_styles=False,
+    )
     doc = build_report_document(report)
     assert "TOC" not in doc.element.xml
     assert doc.settings.element.find(qn("w:updateFields")) is None

@@ -24,6 +24,8 @@ from core.models import (
     BULLET_STYLES,
     CONCLUSION_TITLES,
     COURSE_LABELS,
+    DEFAULT_PROFILE_ID,
+    DEFAULT_STYLE_NAMES,
     EM_DASH_MODES,
     FLOWCHART_ARROW_STYLES,
     NUMBERING_MODES,
@@ -35,6 +37,7 @@ from core.models import (
     ReportOptions,
     TitleData,
 )
+from core.profiles import ProfileManager
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets, save_presets
 
 
@@ -423,16 +426,66 @@ class ReportOptionsWidget(QGroupBox):
     """Блок «Настройки сборки отчёта» (параметры ГОСТ ГУАП v1.0.2)."""
 
     options_changed = Signal()
+    manage_profiles_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        profile_manager: ProfileManager | None = None,
+    ) -> None:
         super().__init__("Настройки сборки отчёта", parent)
         self._updating = False
+        self._profile_manager = profile_manager or ProfileManager()
+        self._profile_id = DEFAULT_PROFILE_ID
+        self._profile_overrides: dict[str, object] = {}
         self._code_wrap_width = 86
+        self._font_name = "Times New Roman"
+        self._line_spacing = 1.5
+        self._first_line_indent_cm = 1.25
+        self._margin_top_cm = 2.0
+        self._margin_bottom_cm = 2.0
+        self._margin_left_cm = 3.0
+        self._margin_right_cm = 1.5
+        self._caption_dash = "–"
+        self._references_title = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
+        self._suppress_heading_hyphens = True
+        self._use_guap_styles = True
+        self._code_font_name = "Courier New"
+        self._code_font_size = 10
+        self._auto_move_long_code_to_appendix = False
+        self._code_appendix_line_threshold = 60
+        self._style_names: dict[str, str] = dict(DEFAULT_STYLE_NAMES)
         self._build_ui()
+        self.reload_profiles(select_id=self._profile_id)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(10)
+
+        profile_row = QHBoxLayout()
+        profile_row.setSpacing(8)
+        profile_row.addWidget(QLabel("Профиль оформления:"))
+        self.profile_combo = QComboBox()
+        self.profile_combo.setMinimumWidth(260)
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_combo_changed)
+        profile_row.addWidget(self.profile_combo, 1)
+
+        self.overrides_badge = QLabel("")
+        self.overrides_badge.setObjectName("SectionHint")
+        self.overrides_badge.setVisible(False)
+        profile_row.addWidget(self.overrides_badge)
+
+        self.reset_overrides_btn = QPushButton("Сбросить к профилю")
+        self.reset_overrides_btn.setToolTip("Сбросить локальные переопределения проекта к значениям выбранного профиля")
+        self.reset_overrides_btn.clicked.connect(self.reset_to_active_profile)
+        self.reset_overrides_btn.setVisible(False)
+        profile_row.addWidget(self.reset_overrides_btn)
+
+        self.edit_profiles_btn = QPushButton("Редактор профилей...")
+        self.edit_profiles_btn.clicked.connect(self.manage_profiles_requested.emit)
+        profile_row.addWidget(self.edit_profiles_btn)
+        root.addLayout(profile_row)
 
         form = QFormLayout()
         form.setSpacing(8)
@@ -548,9 +601,68 @@ class ReportOptionsWidget(QGroupBox):
         self.table_continuation_align_label.setEnabled(enabled)
         self.table_continuation_align_combo.setEnabled(enabled)
 
+    def _update_overrides_indicator(self) -> None:
+        count = len(self._profile_overrides)
+        if count > 0:
+            self.overrides_badge.setText(f"Переопределено: {count}")
+            self.overrides_badge.setVisible(True)
+            self.reset_overrides_btn.setVisible(True)
+        else:
+            self.overrides_badge.setText("")
+            self.overrides_badge.setVisible(False)
+            self.reset_overrides_btn.setVisible(False)
+
+    def _recompute_overrides(self) -> None:
+        profile = self._profile_manager.get(self._profile_id)
+        if profile is None:
+            return
+        self._profile_overrides = profile.compute_overrides(self._build_options_raw())
+        self._update_overrides_indicator()
+
     def _emit_changed(self) -> None:
         if not self._updating:
+            self._recompute_overrides()
             self.options_changed.emit()
+
+    def reload_profiles(self, select_id: str | None = None) -> None:
+        target_id = select_id or self._profile_id or DEFAULT_PROFILE_ID
+        prev = self._updating
+        self._updating = True
+        try:
+            self.profile_combo.clear()
+            for profile in self._profile_manager.list_profiles():
+                suffix = "" if profile.builtin else " [польз.]"
+                self.profile_combo.addItem(f"{profile.name}{suffix}", profile.id)
+            idx = self.profile_combo.findData(target_id)
+            if idx < 0:
+                idx = self.profile_combo.findData(self._profile_manager.get_default().id)
+            if idx >= 0:
+                self.profile_combo.setCurrentIndex(idx)
+                self._profile_id = str(self.profile_combo.currentData())
+        finally:
+            self._updating = prev
+
+    def _on_profile_combo_changed(self, index: int) -> None:
+        if self._updating or index < 0:
+            return
+        new_id = str(self.profile_combo.itemData(index) or DEFAULT_PROFILE_ID)
+        self.apply_profile(new_id, clear_overrides=True)
+
+    def apply_profile(self, profile_id: str, *, clear_overrides: bool = True) -> None:
+        profile = self._profile_manager.get_or_default(profile_id)
+        cur = self._build_options_raw()
+        overrides = {} if clear_overrides else self._profile_overrides
+        resolved = profile.apply_to_options(base_options=cur, overrides=overrides)
+        self.set_options(resolved)
+
+    def reset_to_active_profile(self) -> None:
+        self.apply_profile(self._profile_id, clear_overrides=True)
+
+    def active_profile_id(self) -> str:
+        return self._profile_id
+
+    def active_profile_overrides(self) -> dict[str, object]:
+        return dict(self._profile_overrides)
 
     @staticmethod
     def _set_combo_by_data(combo: QComboBox, value: str) -> None:
@@ -558,7 +670,7 @@ class ReportOptionsWidget(QGroupBox):
         if idx >= 0:
             combo.setCurrentIndex(idx)
 
-    def get_options(self) -> ReportOptions:
+    def _build_options_raw(self) -> ReportOptions:
         return ReportOptions(
             include_toc=self.include_toc_check.isChecked(),
             include_references=self.include_references_check.isChecked(),
@@ -568,8 +680,12 @@ class ReportOptionsWidget(QGroupBox):
             numbering_mode=str(self.numbering_mode_combo.currentData() or "continuous"),
             bullet_style=str(self.bullet_style_combo.currentData() or "hyphen"),
             em_dash_mode=str(self.em_dash_mode_combo.currentData() or "en_dash"),
+            caption_dash=self._caption_dash,
             conclusion_title=str(self.conclusion_title_combo.currentData() or "Выводы"),
+            references_title=self._references_title,
             section_page_breaks=self.section_page_breaks_check.isChecked(),
+            suppress_heading_hyphens=self._suppress_heading_hyphens,
+            use_guap_styles=self._use_guap_styles,
             table_continuation=self.table_continuation_check.isChecked(),
             table_continuation_align=str(
                 self.table_continuation_align_combo.currentData() or "left"
@@ -577,18 +693,59 @@ class ReportOptionsWidget(QGroupBox):
             table_caption_align=str(
                 self.table_caption_align_combo.currentData() or "right"
             ),
+            font_name=self._font_name,
             body_font_size=int(self.body_font_size_combo.currentData() or 12),
+            line_spacing=self._line_spacing,
+            first_line_indent_cm=self._first_line_indent_cm,
+            margin_top_cm=self._margin_top_cm,
+            margin_bottom_cm=self._margin_bottom_cm,
+            margin_left_cm=self._margin_left_cm,
+            margin_right_cm=self._margin_right_cm,
+            code_font_name=self._code_font_name,
+            code_font_size=self._code_font_size,
             code_soft_wrap=self.code_soft_wrap_check.isChecked(),
             code_wrap_width=self._code_wrap_width,
+            auto_move_long_code_to_appendix=self._auto_move_long_code_to_appendix,
+            code_appendix_line_threshold=self._code_appendix_line_threshold,
             flowchart_arrow_style=str(
                 self.flowchart_arrow_style_combo.currentData() or "gost"
             ),
             render_mermaid_online=self.render_mermaid_online_check.isChecked(),
+            style_names=dict(self._style_names),
+            profile_id=self._profile_id,
+            profile_overrides=dict(self._profile_overrides),
         )
+
+    def get_options(self) -> ReportOptions:
+        return self._build_options_raw()
 
     def set_options(self, options: ReportOptions) -> None:
         self._updating = True
         try:
+            self._profile_id = options.profile_id or DEFAULT_PROFILE_ID
+            self._profile_overrides = dict(options.profile_overrides or {})
+            self._font_name = options.font_name
+            self._line_spacing = options.line_spacing
+            self._first_line_indent_cm = options.first_line_indent_cm
+            self._margin_top_cm = options.margin_top_cm
+            self._margin_bottom_cm = options.margin_bottom_cm
+            self._margin_left_cm = options.margin_left_cm
+            self._margin_right_cm = options.margin_right_cm
+            self._caption_dash = options.caption_dash
+            self._references_title = options.references_title
+            self._suppress_heading_hyphens = options.suppress_heading_hyphens
+            self._use_guap_styles = options.use_guap_styles
+            self._code_font_name = options.code_font_name
+            self._code_font_size = options.code_font_size
+            self._auto_move_long_code_to_appendix = options.auto_move_long_code_to_appendix
+            self._code_appendix_line_threshold = options.code_appendix_line_threshold
+            self._style_names = dict(DEFAULT_STYLE_NAMES)
+            self._style_names.update(options.style_names or {})
+
+            idx_prof = self.profile_combo.findData(self._profile_id)
+            if idx_prof >= 0:
+                self.profile_combo.setCurrentIndex(idx_prof)
+
             self.include_toc_check.setChecked(options.include_toc)
             self.include_references_check.setChecked(options.include_references)
             self.syntax_highlight_check.setChecked(options.syntax_highlight)
@@ -618,6 +775,7 @@ class ReportOptionsWidget(QGroupBox):
             if idx_fs >= 0:
                 self.body_font_size_combo.setCurrentIndex(idx_fs)
             self._sync_table_continuation_controls(options.table_continuation)
+            self._update_overrides_indicator()
         finally:
             self._updating = False
         self.options_changed.emit()

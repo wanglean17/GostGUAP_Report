@@ -105,6 +105,8 @@ class PromptTab(QWidget):
         super().__init__(parent)
         self._numbering_mode: str = "continuous"
         self._conclusion_title: str = "Выводы"
+        self._references_title: str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
+        self._caption_dash: str = "–"
         self._ai_store: AIConfigStore = ai_config_store or AIConfigStore()
         self._ai_config: AIConfig = self._ai_store.load()
         self._code_sources_provider = code_sources_provider
@@ -320,12 +322,16 @@ class PromptTab(QWidget):
             include_diagrams=self.include_diagrams_check.isChecked(),
             numbering_mode=self._numbering_mode,
             conclusion_title=self._conclusion_title,
+            references_title=self._references_title,
+            caption_dash=self._caption_dash,
         )
 
     def sync_options(self, options: ReportOptions) -> None:
         """Автоматически синхронизировать настройки оформления (нумерация, итог) с вкладкой 1."""
         self._numbering_mode = options.numbering_mode
         self._conclusion_title = options.conclusion_title
+        self._references_title = options.references_title
+        self._caption_dash = options.caption_dash
         self.refresh_preview()
 
     def sync_from_title(
@@ -344,6 +350,8 @@ class PromptTab(QWidget):
         if options is not None:
             self._numbering_mode = options.numbering_mode
             self._conclusion_title = options.conclusion_title
+            self._references_title = options.references_title
+            self._caption_dash = options.caption_dash
         self.refresh_preview()
 
     def set_or_append_requirements(self, text: str, *, append: bool = False) -> None:

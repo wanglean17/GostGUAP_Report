@@ -33,6 +33,7 @@ TITLE_HEADER_MODES: tuple[tuple[str, str], ...] = (
 NUMBERING_MODES: tuple[tuple[str, str], ...] = (
     ("continuous", "Сквозная по ГОСТ (Таблица 1, Листинг 1, (1))"),
     ("by_lab", "По номеру работы (Таблица N.1, Листинг N.1, (N.1))"),
+    ("by_section", "По разделам (Таблица 1.1, Рисунок 2.1, Листинг 2.1, (3.1))"),
 )
 
 BULLET_STYLES: tuple[tuple[str, str], ...] = (
@@ -43,8 +44,67 @@ BULLET_STYLES: tuple[tuple[str, str], ...] = (
 
 EM_DASH_MODES: tuple[tuple[str, str], ...] = (
     ("en_dash", "Заменять «—» на короткое тире «–»"),
+    ("em_dash", "Длинное тире «—» (ГОСТ 7.32)"),
     ("hyphen", "Заменять «—» на дефис «-»"),
     ("keep", "Не заменять «—»"),
+)
+
+CAPTION_DASHES: tuple[str, ...] = ("–", "—")
+
+REFERENCES_TITLES: tuple[str, ...] = (
+    "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ",
+    "БИБЛИОГРАФИЧЕСКИЙ СПИСОК",
+)
+
+DEFAULT_PROFILE_ID = "guap_lab_12"
+
+DEFAULT_STYLE_NAMES: dict[str, str] = {
+    "body": "Основной текст",
+    "list_numbered": "Список нумерованный",
+    "list_bulleted": "Список маркированный",
+    "list_numbered_paren": "Список нумерованный со скобкой",
+    "note": "Примечание",
+    "structural_toc": "Структурный элемент (содержание)",
+    "structural_no_toc": "Структурный элемент (без содержания)",
+    "heading_section": "Заголовок раздела",
+    "heading_subsection": "Заголовок подраздела",
+    "heading_item": "Заголовок пункта",
+    "heading_appendix": "Заголовок приложения",
+    "table_caption": "Название объекта, таблицы",
+    "table": "Таблица",
+    "figure": "Рисунок",
+    "figure_caption": "Подрисуночный текст",
+    "toc_1": "toc 1",
+    "toc_2": "toc 2",
+    "toc_3": "toc 3",
+}
+
+PROFILE_OVERRIDE_KEYS: tuple[str, ...] = (
+    "margin_top_cm",
+    "margin_bottom_cm",
+    "margin_left_cm",
+    "margin_right_cm",
+    "font_name",
+    "body_font_size",
+    "line_spacing",
+    "first_line_indent_cm",
+    "em_dash_mode",
+    "caption_dash",
+    "bullet_style",
+    "use_guap_styles",
+    "section_page_breaks",
+    "suppress_heading_hyphens",
+    "conclusion_title",
+    "references_title",
+    "numbering_mode",
+    "table_caption_align",
+    "table_continuation",
+    "table_continuation_align",
+    "code_font_name",
+    "code_font_size",
+    "auto_move_long_code_to_appendix",
+    "code_appendix_line_threshold",
+    "style_names",
 )
 
 CONCLUSION_TITLES: tuple[str, ...] = (
@@ -160,21 +220,41 @@ class ReportOptions:
     include_title_page: bool = True
     syntax_highlight: bool = True
     title_header_mode: str = "short"  # "short" | "official"
-    numbering_mode: str = "continuous"  # "continuous" | "by_lab"
+    numbering_mode: str = "continuous"  # "continuous" | "by_lab" | "by_section"
     bullet_style: str = "hyphen"  # "hyphen" | "en_dash" | "dot"
-    em_dash_mode: str = "en_dash"  # "en_dash" | "hyphen" | "keep"
+    em_dash_mode: str = "en_dash"  # "en_dash" | "em_dash" | "hyphen" | "keep"
+    caption_dash: str = "–"  # "–" | "—"
     conclusion_title: str = "Выводы"  # "Выводы" | "ЗАКЛЮЧЕНИЕ"
+    references_title: str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
     section_page_breaks: bool = False
+    suppress_heading_hyphens: bool = True
+    use_guap_styles: bool = True
     table_continuation: bool = False
     table_continuation_align: str = "left"  # "left" | "right"
     table_caption_align: str = "right"  # "right" | "left"
+    font_name: str = "Times New Roman"
     body_font_size: int = 12  # 12 | 14
+    line_spacing: float = 1.5
+    first_line_indent_cm: float = 1.25
+    margin_top_cm: float = 2.0
+    margin_bottom_cm: float = 2.0
+    margin_left_cm: float = 3.0
+    margin_right_cm: float = 1.5
+    code_font_name: str = "Courier New"
+    code_font_size: int = 10
     code_soft_wrap: bool = True
     code_wrap_width: int = 86
+    auto_move_long_code_to_appendix: bool = False
+    code_appendix_line_threshold: int = 60
     flowchart_arrow_style: str = "gost"  # "gost" | "minimal"
     render_mermaid_online: bool = False
+    style_names: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_STYLE_NAMES))
+    profile_id: str = DEFAULT_PROFILE_ID
+    profile_overrides: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        merged_styles = dict(DEFAULT_STYLE_NAMES)
+        merged_styles.update(self.style_names)
         return {
             "include_toc": self.include_toc,
             "include_references": self.include_references,
@@ -184,16 +264,34 @@ class ReportOptions:
             "numbering_mode": self.numbering_mode,
             "bullet_style": self.bullet_style,
             "em_dash_mode": self.em_dash_mode,
+            "caption_dash": self.caption_dash,
             "conclusion_title": self.conclusion_title,
+            "references_title": self.references_title,
             "section_page_breaks": self.section_page_breaks,
+            "suppress_heading_hyphens": self.suppress_heading_hyphens,
+            "use_guap_styles": self.use_guap_styles,
             "table_continuation": self.table_continuation,
             "table_continuation_align": self.table_continuation_align,
             "table_caption_align": self.table_caption_align,
+            "font_name": self.font_name,
             "body_font_size": self.body_font_size,
+            "line_spacing": self.line_spacing,
+            "first_line_indent_cm": self.first_line_indent_cm,
+            "margin_top_cm": self.margin_top_cm,
+            "margin_bottom_cm": self.margin_bottom_cm,
+            "margin_left_cm": self.margin_left_cm,
+            "margin_right_cm": self.margin_right_cm,
+            "code_font_name": self.code_font_name,
+            "code_font_size": self.code_font_size,
             "code_soft_wrap": self.code_soft_wrap,
             "code_wrap_width": self.code_wrap_width,
+            "auto_move_long_code_to_appendix": self.auto_move_long_code_to_appendix,
+            "code_appendix_line_threshold": self.code_appendix_line_threshold,
             "flowchart_arrow_style": self.flowchart_arrow_style,
             "render_mermaid_online": self.render_mermaid_online,
+            "style_names": merged_styles,
+            "profile_id": self.profile_id,
+            "profile_overrides": dict(self.profile_overrides),
         }
 
     @classmethod
@@ -206,21 +304,57 @@ class ReportOptions:
             val = str(data.get(key, default))
             return val if val in valid else default
 
-        raw_wrap_width = data.get("code_wrap_width", defaults.code_wrap_width)
-        try:
-            wrap_width = int(raw_wrap_width)
-        except (TypeError, ValueError):
-            wrap_width = defaults.code_wrap_width
-        if not (40 <= wrap_width <= 200):
-            wrap_width = defaults.code_wrap_width
+        def _float_range(key: str, default: float, lo: float, hi: float) -> float:
+            raw = data.get(key, default)
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return default
+            return val if lo <= val <= hi else default
 
-        raw_body_font_size = data.get("body_font_size", defaults.body_font_size)
-        try:
-            body_font_size = int(raw_body_font_size)
-        except (TypeError, ValueError):
-            body_font_size = defaults.body_font_size
+        def _int_range(key: str, default: int, lo: int, hi: int) -> int:
+            raw = data.get(key, default)
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return default
+            return val if lo <= val <= hi else default
+
+        wrap_width = _int_range("code_wrap_width", defaults.code_wrap_width, 40, 200)
+        body_font_size = _int_range("body_font_size", defaults.body_font_size, 8, 24)
         if body_font_size not in _VALID_BODY_FONT_SIZES:
             body_font_size = defaults.body_font_size
+
+        raw_refs_title = data.get("references_title", defaults.references_title)
+        references_title = (
+            str(raw_refs_title).strip() if isinstance(raw_refs_title, str) and raw_refs_title.strip()
+            else defaults.references_title
+        )
+        raw_font_name = data.get("font_name", defaults.font_name)
+        font_name = (
+            str(raw_font_name).strip() if isinstance(raw_font_name, str) and raw_font_name.strip()
+            else defaults.font_name
+        )
+        raw_code_font = data.get("code_font_name", defaults.code_font_name)
+        code_font_name = (
+            str(raw_code_font).strip() if isinstance(raw_code_font, str) and raw_code_font.strip()
+            else defaults.code_font_name
+        )
+        merged_styles = dict(DEFAULT_STYLE_NAMES)
+        raw_styles = data.get("style_names")
+        if isinstance(raw_styles, dict):
+            for k, v in raw_styles.items():
+                if isinstance(v, str) and v.strip():
+                    merged_styles[str(k)] = v.strip()
+
+        raw_profile_id = data.get("profile_id", defaults.profile_id)
+        profile_id = (
+            str(raw_profile_id).strip()
+            if isinstance(raw_profile_id, str) and raw_profile_id.strip()
+            else defaults.profile_id
+        )
+        raw_overrides = data.get("profile_overrides")
+        profile_overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
 
         return cls(
             include_toc=bool(data.get("include_toc", defaults.include_toc)),
@@ -245,11 +379,21 @@ class ReportOptions:
             em_dash_mode=_pick(
                 "em_dash_mode", _VALID_EM_DASH_MODES, defaults.em_dash_mode
             ),
+            caption_dash=_pick(
+                "caption_dash", set(CAPTION_DASHES), defaults.caption_dash
+            ),
             conclusion_title=_pick(
                 "conclusion_title", _VALID_CONCLUSION_TITLES, defaults.conclusion_title
             ),
+            references_title=references_title,
             section_page_breaks=bool(
                 data.get("section_page_breaks", defaults.section_page_breaks)
+            ),
+            suppress_heading_hyphens=bool(
+                data.get("suppress_heading_hyphens", defaults.suppress_heading_hyphens)
+            ),
+            use_guap_styles=bool(
+                data.get("use_guap_styles", defaults.use_guap_styles)
             ),
             table_continuation=bool(
                 data.get("table_continuation", defaults.table_continuation)
@@ -264,11 +408,34 @@ class ReportOptions:
                 _VALID_TABLE_CAPTION_ALIGNS,
                 defaults.table_caption_align,
             ),
+            font_name=font_name,
             body_font_size=body_font_size,
+            line_spacing=_float_range("line_spacing", defaults.line_spacing, 1.0, 2.5),
+            first_line_indent_cm=_float_range(
+                "first_line_indent_cm", defaults.first_line_indent_cm, 0.0, 4.0
+            ),
+            margin_top_cm=_float_range("margin_top_cm", defaults.margin_top_cm, 0.5, 6.0),
+            margin_bottom_cm=_float_range("margin_bottom_cm", defaults.margin_bottom_cm, 0.5, 6.0),
+            margin_left_cm=_float_range("margin_left_cm", defaults.margin_left_cm, 0.5, 6.0),
+            margin_right_cm=_float_range("margin_right_cm", defaults.margin_right_cm, 0.5, 6.0),
+            code_font_name=code_font_name,
+            code_font_size=_int_range("code_font_size", defaults.code_font_size, 6, 16),
             code_soft_wrap=bool(
                 data.get("code_soft_wrap", defaults.code_soft_wrap)
             ),
             code_wrap_width=wrap_width,
+            auto_move_long_code_to_appendix=bool(
+                data.get(
+                    "auto_move_long_code_to_appendix",
+                    defaults.auto_move_long_code_to_appendix,
+                )
+            ),
+            code_appendix_line_threshold=_int_range(
+                "code_appendix_line_threshold",
+                defaults.code_appendix_line_threshold,
+                10,
+                1000,
+            ),
             flowchart_arrow_style=_pick(
                 "flowchart_arrow_style",
                 _VALID_FLOWCHART_ARROW_STYLES,
@@ -277,6 +444,9 @@ class ReportOptions:
             render_mermaid_online=bool(
                 data.get("render_mermaid_online", defaults.render_mermaid_online)
             ),
+            style_names=merged_styles,
+            profile_id=profile_id,
+            profile_overrides=profile_overrides,
         )
 
 
@@ -428,12 +598,29 @@ class ProjectDraft:
     assets: dict[str, list[str]] = field(default_factory=dict)
     asset_sources: dict[str, list[str]] = field(default_factory=dict)
     version: int = 1
+    profile_id: str = DEFAULT_PROFILE_ID
+    profile_overrides: dict[str, Any] = field(default_factory=dict)
+    doc_type: str = "lab"
+    extra_meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        eff_profile_id = self.profile_id or self.options.profile_id or DEFAULT_PROFILE_ID
+        eff_overrides = (
+            dict(self.profile_overrides)
+            if self.profile_overrides
+            else dict(self.options.profile_overrides)
+        )
+        opts_dict = self.options.to_dict()
+        opts_dict["profile_id"] = eff_profile_id
+        opts_dict["profile_overrides"] = dict(eff_overrides)
         payload: dict[str, Any] = {
             "version": self.version,
+            "profile_id": eff_profile_id,
+            "profile_overrides": eff_overrides,
+            "doc_type": self.doc_type or "lab",
+            "extra_meta": dict(self.extra_meta),
             "title": self.title.to_dict(),
-            "options": self.options.to_dict(),
+            "options": opts_dict,
             "markdown": self.markdown,
             "assets": {k: list(v) for k, v in self.assets.items()},
         }
@@ -464,11 +651,58 @@ class ProjectDraft:
                     normalized_sources[str(key)] = [value]
                 elif isinstance(value, list):
                     normalized_sources[str(key)] = [str(item) for item in value]
+
+        raw_options = data.get("options")
+        options = ReportOptions.from_dict(raw_options if isinstance(raw_options, dict) else None)
+
+        has_explicit_profile_id = "profile_id" in data
+        has_explicit_overrides = "profile_overrides" in data
+        raw_profile_id = data.get("profile_id", options.profile_id or DEFAULT_PROFILE_ID)
+        profile_id = (
+            str(raw_profile_id).strip()
+            if isinstance(raw_profile_id, str) and raw_profile_id.strip()
+            else DEFAULT_PROFILE_ID
+        )
+
+        if has_explicit_overrides and isinstance(data.get("profile_overrides"), dict):
+            profile_overrides = dict(data["profile_overrides"])
+        elif isinstance(raw_options, dict) and not has_explicit_profile_id:
+            # Legacy .gostrep (v1/v2 без profile_id): считаем базовым профилем guap_lab_12
+            # и переносим отличающиеся старые параметры оформления в profile_overrides.
+            default_opts_dict = ReportOptions().to_dict()
+            opt_dict = options.to_dict()
+            profile_overrides = {}
+            for key in PROFILE_OVERRIDE_KEYS:
+                if key not in raw_options:
+                    continue
+                cur = opt_dict.get(key)
+                base = default_opts_dict.get(key)
+                if cur != base:
+                    profile_overrides[key] = cur
+        else:
+            profile_overrides = dict(options.profile_overrides)
+
+        options.profile_id = profile_id
+        options.profile_overrides = dict(profile_overrides)
+
+        raw_doc_type = data.get("doc_type", "lab")
+        doc_type = (
+            str(raw_doc_type).strip()
+            if isinstance(raw_doc_type, str) and raw_doc_type.strip()
+            else "lab"
+        )
+        raw_extra = data.get("extra_meta")
+        extra_meta = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+
         return cls(
             version=int(data.get("version", 1)),
             title=TitleData.from_dict(data.get("title")),
-            options=ReportOptions.from_dict(data.get("options")),
+            options=options,
             markdown=str(data.get("markdown", "")),
             assets=normalized_assets,
             asset_sources=normalized_sources,
+            profile_id=profile_id,
+            profile_overrides=profile_overrides,
+            doc_type=doc_type,
+            extra_meta=extra_meta,
         )
