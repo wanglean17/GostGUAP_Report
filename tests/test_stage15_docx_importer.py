@@ -639,3 +639,282 @@ def test_code_box_preserves_w_br_line_breaks(tmp_path: Path) -> None:
     res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
     assert "```\ndef hello():\n    x = 1\n    return x + 1\n```" in res.markdown
     assert res.stats["code_blocks"] == 1
+
+
+def _add_custom_numbering_with_lvl_text(
+    doc: DocxDocument,
+    abstract_id: int,
+    num_id: int,
+    levels: list[tuple[int, str, int, str]],
+) -> None:
+    """Добавить определение списка ``(ilvl, numFmt, start, lvlText)`` в ``numbering.xml``."""
+    np_el = doc.part.numbering_part.element
+    lvl_xml = "".join(
+        f'<w:lvl w:ilvl="{ilvl}">'
+        f'  <w:start w:val="{start}"/>'
+        f'  <w:numFmt w:val="{num_fmt}"/>'
+        f'  <w:lvlText w:val="{lvl_text}"/>'
+        f"</w:lvl>"
+        for ilvl, num_fmt, start, lvl_text in levels
+    )
+    ab_el = parse_xml(
+        f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{abstract_id}">'
+        f"{lvl_xml}"
+        f"</w:abstractNum>"
+    )
+    num_el = parse_xml(
+        f'<w:num {nsdecls("w")} w:numId="{num_id}">'
+        f'  <w:abstractNumId w:val="{abstract_id}"/>'
+        f"</w:num>"
+    )
+    first_num = np_el.find(qn("w:num"))
+    if first_num is not None:
+        first_num.addprevious(ab_el)
+    else:
+        np_el.append(ab_el)
+    np_el.append(num_el)
+
+
+def _set_outline_lvl(paragraph, val: int) -> None:
+    ppr = paragraph._p.get_or_add_pPr()
+    ppr.append(parse_xml(f'<w:outlineLvl {nsdecls("w")} w:val="{val}"/>'))
+
+
+def test_garbage_outline_lvl_on_body_and_lists_does_not_create_headings(tmp_path: Path) -> None:
+    """Мусорный <w:outlineLvl w:val='2'/> на обычных абзацах и списках не должен создавать ###."""
+    doc = DocxDocument()
+    _add_custom_numbering_with_lvl_text(doc, 940, 940, [(0, "bullet", 1, "•")])
+    _add_custom_numbering_with_lvl_text(doc, 941, 941, [(0, "decimal", 1, "%1)")])
+    _add_custom_numbering_with_lvl_text(doc, 942, 942, [(0, "bullet", 1, "•")])
+    _add_custom_numbering_with_lvl_text(doc, 943, 943, [(0, "decimal", 3, "%1")])
+
+    h1 = doc.add_paragraph()
+    h1.add_run("1\tЦель работы").bold = True
+    h2 = doc.add_paragraph()
+    h2.add_run("2\tДобавление коллайдеров").bold = True
+
+    p_body = doc.add_paragraph(
+        "В игровом движке видимая сетка и физическая оболочка не зависят друг от друга. "
+        "За столкновения отвечает отдельный компонент.",
+        style="List Paragraph",
+    )
+    _set_outline_lvl(p_body, 2)
+
+    p_intro = doc.add_paragraph("При выборе типа учитывается баланс точности и нагрузки:", style="List Paragraph")
+    _set_outline_lvl(p_intro, 2)
+
+    for btxt in ("Mesh Collider повторяет сетку, но дороже;", "примитивные коллайдеры работают быстрее."):
+        bp = doc.add_paragraph(btxt, style="List Paragraph")
+        _set_outline_lvl(bp, 2)
+        _set_paragraph_num_pr(bp, "940", 0)
+        bp.paragraph_format.left_indent = Cm(0)
+
+    # Нумерованный список %1) с вложенным буллит-списком другого numId (left_indent=1.25 см)
+    n1 = doc.add_paragraph("Цоколь и фасад: добавлен Mesh Collider.", style="List Paragraph")
+    _set_outline_lvl(n1, 2)
+    _set_paragraph_num_pr(n1, "941", 0)
+    n1.paragraph_format.left_indent = Cm(0)
+
+    n2 = doc.add_paragraph("Колонны ротонды: назначен составной коллайдер:", style="List Paragraph")
+    _set_outline_lvl(n2, 2)
+    _set_paragraph_num_pr(n2, "941", 0)
+    n2.paragraph_format.left_indent = Cm(0)
+
+    for subtxt in ("для ствола - Capsule Collider;", "для базы и капители - Box Collider."):
+        sp = doc.add_paragraph(subtxt, style="List Paragraph")
+        _set_outline_lvl(sp, 2)
+        _set_paragraph_num_pr(sp, "942", 0)
+        sp.paragraph_format.left_indent = Cm(1.25)
+
+    n3 = doc.add_paragraph("Крыша ротонды: создан выпуклый цилиндрический коллайдер.", style="List Paragraph")
+    _set_outline_lvl(n3, 2)
+    _set_paragraph_num_pr(n3, "941", 0)
+    n3.paragraph_format.left_indent = Cm(0)
+
+    # Полужирный автонумерованный заголовок раздела 3, на котором тоже висит мусорный outlineLvl=2
+    h3_real = doc.add_paragraph(style="List Paragraph")
+    h3_real.add_run("Краткое описание процесса запекания света").bold = True
+    _set_outline_lvl(h3_real, 2)
+    _set_paragraph_num_pr(h3_real, "943", 0)
+
+    docx_path = tmp_path / "garbage_outline.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    assert "### 2.1" not in res.markdown
+    assert "## 1 Цель работы" in res.markdown
+    assert "## 2 Добавление коллайдеров" in res.markdown
+    assert "## 3 Краткое описание процесса запекания света" in res.markdown
+    assert "В игровом движке видимая сетка" in res.markdown
+    assert "- Mesh Collider повторяет сетку, но дороже;" in res.markdown
+    expected_nested = "\n".join(
+        [
+            "1. Цоколь и фасад: добавлен Mesh Collider.",
+            "2. Колонны ротонды: назначен составной коллайдер:",
+            "    - для ствола - Capsule Collider;",
+            "    - для базы и капители - Box Collider.",
+            "3. Крыша ротонды: создан выпуклый цилиндрический коллайдер.",
+        ]
+    )
+    assert expected_nested in res.markdown
+    assert res.stats["headings"] == 3
+
+
+def test_autonumbered_bold_headings_on_list_paragraph_and_trailing_bullet_sentence(tmp_path: Path) -> None:
+    """Полужирные автонумерованные заголовки (%1, %1.%2) на List Paragraph -> ## N / ### N.M, а не 5)."""
+    doc = DocxDocument()
+    _add_custom_numbering_with_lvl_text(
+        doc, 950, 950, [(0, "decimal", 3, "%1"), (1, "decimal", 1, "%1.%2")]
+    )
+    _add_custom_numbering_with_lvl_text(doc, 951, 951, [(0, "decimal", 5, "%1")])
+    _add_custom_numbering_with_lvl_text(doc, 952, 952, [(0, "bullet", 1, "•")])
+    _add_custom_numbering_with_lvl_text(doc, 953, 953, [(0, "decimal", 1, "%1)")])
+
+    p_h1 = doc.add_paragraph()
+    p_h1.add_run("1\tЦель работы").bold = True
+    p_h2 = doc.add_paragraph()
+    p_h2.add_run("2\tПодготовка сцены").bold = True
+
+    p_h3 = doc.add_paragraph(style="List Paragraph")
+    p_h3.add_run("Запекание света").bold = True
+    _set_paragraph_num_pr(p_h3, "950", 0)
+
+    p_h4 = doc.add_paragraph(style="List Paragraph")
+    p_h4.add_run("Настройка физических свойств").bold = True
+    _set_paragraph_num_pr(p_h4, "950", 0)
+
+    p_h41 = doc.add_paragraph(style="List Paragraph")
+    p_h41.add_run("Настройка мяча и материала").bold = True
+    _set_paragraph_num_pr(p_h41, "950", 1)
+
+    # Буллит-список на ';' закрытый точкой, за которым идёт обычный абзац с остаточным маркером
+    for txt in (
+        "Dynamic Friction = 0.8;",
+        "Static Friction = 0.5;",
+        "Bounciness = 0.9.",
+        "Созданный физический материал назначен в компонент Sphere Collider мяча.",
+    ):
+        bp = doc.add_paragraph(txt, style="List Paragraph")
+        _set_paragraph_num_pr(bp, "952", 0)
+
+    p_h42 = doc.add_paragraph(style="List Paragraph")
+    p_h42.add_run("Настройка ваз").bold = True
+    _set_paragraph_num_pr(p_h42, "950", 1)
+
+    # Второй независимый numId с start=5 для разделов 5, 6, 7 — не должен залипать на 5.
+    for title in ("Листинг скрипта", "Логика работы скрипта", "Параметры сборки"):
+        hp = doc.add_paragraph(style="List Paragraph")
+        hp.add_run(title).bold = True
+        _set_paragraph_num_pr(hp, "951", 0)
+        doc.add_paragraph(f"Пояснительный абзац для раздела «{title}».")
+        # Реальный пункт списка с полужирным термином до двоеточия — не должен становиться заголовком
+        lp = doc.add_paragraph(style="List Paragraph")
+        lp.add_run("Шаг проверки:").bold = True
+        lp.add_run(" убедиться, что нумерация списков не ломает заголовки.")
+        _set_paragraph_num_pr(lp, "953", 0)
+
+    docx_path = tmp_path / "autonum_list_para_headings.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    md = res.markdown
+    for expected in (
+        "## 1 Цель работы",
+        "## 2 Подготовка сцены",
+        "## 3 Запекание света",
+        "## 4 Настройка физических свойств",
+        "### 4.1 Настройка мяча и материала",
+        "### 4.2 Настройка ваз",
+        "## 5 Листинг скрипта",
+        "## 6 Логика работы скрипта",
+        "## 7 Параметры сборки",
+    ):
+        assert expected in md
+
+    assert "5. Листинг скрипта" not in md
+    assert "5. Логика работы скрипта" not in md
+    assert "5. Параметры сборки" not in md
+    assert "- Bounciness = 0.9." in md
+    assert "- Созданный физический материал назначен" not in md
+    assert "Созданный физический материал назначен в компонент Sphere Collider мяча." in md
+    assert "1. Шаг проверки: убедиться, что нумерация списков не ломает заголовки." in md
+
+
+def test_code_box_multipara_consolas_nbsp_roundtrip(tmp_path: Path) -> None:
+    """Таблица 1×1 с несколькими <w:p>, Consolas, пустыми строками и NBSP сохраняет строки при round-trip."""
+    doc = DocxDocument()
+    doc.add_heading("1 Листинг", level=1)
+    doc.add_paragraph("Листинг 1 – Скрипт ThrowBall.cs")
+    tbl = doc.add_table(rows=1, cols=1)
+    cell = tbl.cell(0, 0)
+
+    raw_lines = [
+        "using UnityEngine;",
+        "",
+        "public class ThrowBall : MonoBehaviour",
+        "{",
+        "\xa0 \xa0 public float throwForce = 10f;",
+        "\xa0 \xa0 private void Throw() {}",
+        "}",
+    ]
+    for i, line in enumerate(raw_lines):
+        cp = cell.paragraphs[0] if i == 0 else cell.add_paragraph()
+        ppr = cp._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:rPr {nsdecls("w")}><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr>'
+            )
+        )
+        if line:
+            r = cp.add_run(line)
+            r.font.name = "Consolas"
+            r.font.size = Pt(10.5)
+
+    # Вторая таблица 1×1 под подписью «Листинг» даже без моноширинного шрифта
+    doc.add_paragraph("Листинг 2 – Фрагмент конфигурации")
+    tbl2 = doc.add_table(rows=1, cols=1)
+    c2 = tbl2.cell(0, 0)
+    c2.paragraphs[0].add_run("key = value")
+    c2.add_paragraph().add_run("mode = release")
+
+    docx_path = tmp_path / "code_multipara.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    assert res.stats["code_blocks"] == 2
+    assert "\xa0" not in res.markdown
+    expected_code = (
+        "```\n"
+        "using UnityEngine;\n"
+        "\n"
+        "public class ThrowBall : MonoBehaviour\n"
+        "{\n"
+        "    public float throwForce = 10f;\n"
+        "    private void Throw() {}\n"
+        "}\n"
+        "```"
+    )
+    assert expected_code in res.markdown
+    assert "```\nkey = value\nmode = release\n```" in res.markdown
+
+    # Полный round-trip: import -> parse_markdown -> build_report -> проверка переносов в итоговом .docx
+    parsed = parse_markdown(res.markdown, work_num="6")
+    parsed.document.options = ReportOptions(include_title_page=False)
+    out_docx = tmp_path / "code_roundtrip_out.docx"
+    build_report(parsed.document, out_docx)
+
+    rebuilt = DocxDocument(str(out_docx))
+    assert len(rebuilt.tables) == 2
+    rebuilt_code_cell = rebuilt.tables[0].cell(0, 0)
+    br_count = len(rebuilt_code_cell._tc.findall(f".//{qn('w:br')}"))
+    assert br_count == len(raw_lines) - 1
+    assert rebuilt_code_cell.text.splitlines() == [
+        "using UnityEngine;",
+        "",
+        "public class ThrowBall : MonoBehaviour",
+        "{",
+        "    public float throwForce = 10f;",
+        "    private void Throw() {}",
+        "}",
+    ]
+    assert rebuilt.tables[1].cell(0, 0).text.splitlines() == ["key = value", "mode = release"]

@@ -443,6 +443,17 @@ def _effective_paragraph_fonts(
     has_color = False
     non_empty_runs = 0
 
+    style_bold = False
+    for st in _resolve_style_chain(paragraph.style):
+        try:
+            b_val = st.font.bold if st.font is not None else None
+            if b_val is not None:
+                style_bold = bool(b_val)
+                break
+        except Exception:  # noqa: BLE001
+            continue
+
+    bold_flags: list[bool] = []
     for run in paragraph.runs:
         txt = run.text or ""
         if not txt.strip():
@@ -454,7 +465,9 @@ def _effective_paragraph_fonts(
         fs = _effective_run_font_size(run, paragraph, default_size)
         if fs is not None:
             sizes.append(fs)
-        if run.bold is True:
+        is_run_bold = (run.bold is True) or (run.bold is None and style_bold)
+        bold_flags.append(is_run_bold)
+        if is_run_bold:
             has_bold = True
         try:
             rgb = run.font.color.rgb if run.font.color is not None else None
@@ -476,9 +489,7 @@ def _effective_paragraph_fonts(
 
     dominant_font = max(set(fonts), key=fonts.count) if fonts else (default_font or "")
     dominant_size = max(set(sizes), key=sizes.count) if sizes else default_size
-    all_bold = non_empty_runs > 0 and all(
-        (r.bold is True) for r in paragraph.runs if (r.text or "").strip()
-    )
+    all_bold = bool(bold_flags) and all(bold_flags)
     return {
         "font": dominant_font,
         "fonts": sorted(set(fonts)),
@@ -527,6 +538,51 @@ _ORDERED_NUM_FMTS = frozenset(
         "russianupper",
     }
 )
+_HEADING_NUM_FMTS = frozenset({"decimal", "decimalzero"})
+_HEADING_LVL_TEXT_RE = re.compile(r"^\s*(%\d+(?:\.%\d+)*)\.?\s*$")
+_LEADING_SECTION_NUM_RE = re.compile(r"^\s*\d+(?:\.\d+)*[.)]?\s+")
+_MULTI_SENTENCE_RE = re.compile(r"(?<![А-ЯЁA-Z])\.\s+[А-ЯЁA-Z]|[!?]\s+\S")
+_TERM_PREFIX_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 ()_/\-«»\"']{1,42}:\s+\S")
+
+
+@dataclass
+class _NumberingLevelInfo:
+    num_fmt: str | None = None
+    start: int | None = None
+    lvl_text: str | None = None
+    lvl_left_cm: float | None = None
+
+
+def _is_heading_candidate_text(
+    plain_text: str,
+    *,
+    allow_trailing_dot: bool = False,
+    max_len: int = 140,
+) -> bool:
+    """Проверить, что текст похож на заголовок, а не на длинный абзац или элемент перечисления."""
+    s = plain_text.strip()
+    if not s or len(s) > max_len:
+        return False
+    if s.endswith((";", ":", ",", "?", "!")):
+        return False
+    if not allow_trailing_dot and s.endswith("."):
+        return False
+    body = _LEADING_SECTION_NUM_RE.sub("", s, count=1).strip() or s
+    if _MULTI_SENTENCE_RE.search(body):
+        return False
+    return True
+
+
+def _heading_level_from_lvl_text(lvl_text: str | None, ilvl: int) -> int | None:
+    """Определить уровень заголовка (1..3) по ``w:lvlText`` (``%1``, ``%1.``, ``%1.%2``)."""
+    if not lvl_text:
+        return None
+    if not _HEADING_LVL_TEXT_RE.match(lvl_text):
+        return None
+    placeholders = re.findall(r"%\d+", lvl_text)
+    if len(placeholders) >= 2:
+        return min(len(placeholders), 3)
+    return min(max(ilvl, 0) + 1, 3)
 
 
 def _effective_outline_level(paragraph: Paragraph) -> int | None:
@@ -616,12 +672,12 @@ def _resolve_effective_num_pr(paragraph: Paragraph) -> tuple[str | None, int]:
 
 def _lookup_numbering_level(
     doc: DocumentType, num_id: str, level: int
-) -> tuple[str | None, int | None]:
-    """Прочитать ``(numFmt, start)`` из ``word/numbering.xml`` с учётом ``w:lvlOverride``."""
+) -> _NumberingLevelInfo:
+    """Прочитать ``(numFmt, start, lvlText, lvl_left_cm)`` из ``word/numbering.xml`` с учётом ``w:lvlOverride``."""
     try:
         numbering_part = doc.part.numbering_part
         if numbering_part is None:
-            return None, None
+            return _NumberingLevelInfo()
         root = numbering_part.element
         target_num = None
         for num in root.findall(f"{{{_NS_W}}}num"):
@@ -629,7 +685,7 @@ def _lookup_numbering_level(
                 target_num = num
                 break
         if target_num is None:
-            return None, None
+            return _NumberingLevelInfo()
 
         start_override: int | None = None
         lvl_override_lvl = None
@@ -651,7 +707,7 @@ def _lookup_numbering_level(
             ab = target_num.find(f"{{{_NS_W}}}abstractNumId")
             abstract_id = ab.get(f"{{{_NS_W}}}val") if ab is not None else None
             if abstract_id is None:
-                return None, start_override
+                return _NumberingLevelInfo(start=start_override)
             for ab_el in root.findall(f"{{{_NS_W}}}abstractNum"):
                 if ab_el.get(f"{{{_NS_W}}}abstractNumId") == abstract_id:
                     for lvl in ab_el.findall(f"{{{_NS_W}}}lvl"):
@@ -663,10 +719,13 @@ def _lookup_numbering_level(
                     break
 
         if target_lvl is None:
-            return None, start_override
+            return _NumberingLevelInfo(start=start_override)
 
         fmt_el = target_lvl.find(f"{{{_NS_W}}}numFmt")
         num_fmt = (fmt_el.get(f"{{{_NS_W}}}val") or "").strip().lower() if fmt_el is not None else None
+        lt_el = target_lvl.find(f"{{{_NS_W}}}lvlText")
+        lvl_text = lt_el.get(f"{{{_NS_W}}}val") if lt_el is not None else None
+
         start_val = start_override
         if start_val is None:
             st_el = target_lvl.find(f"{{{_NS_W}}}start")
@@ -675,31 +734,48 @@ def _lookup_numbering_level(
                     start_val = int(st_el.get(f"{{{_NS_W}}}val"))
                 except ValueError:
                     start_val = None
-        return num_fmt, start_val
+
+        lvl_left_cm: float | None = None
+        lvl_ppr = target_lvl.find(f"{{{_NS_W}}}pPr")
+        if lvl_ppr is not None:
+            ind_el = lvl_ppr.find(f"{{{_NS_W}}}ind")
+            if ind_el is not None and ind_el.get(f"{{{_NS_W}}}left") is not None:
+                try:
+                    lvl_left_cm = int(ind_el.get(f"{{{_NS_W}}}left")) / _TWIPS_PER_CM
+                except ValueError:
+                    lvl_left_cm = None
+
+        return _NumberingLevelInfo(
+            num_fmt=num_fmt,
+            start=start_val,
+            lvl_text=lvl_text,
+            lvl_left_cm=lvl_left_cm,
+        )
     except Exception:  # noqa: BLE001
-        return None, None
+        return _NumberingLevelInfo()
 
 
 def _get_list_info(
     paragraph: Paragraph, doc: DocumentType
-) -> tuple[bool, bool, int, str | None, int | None]:
-    """Вернуть ``(is_list, is_ordered, level_0_based, num_id, start_val)`` строго по ``numbering.xml``.
+) -> tuple[bool, bool, int, str | None, int | None, str | None, float | None]:
+    """Вернуть ``(is_list, is_ordered, level_0_based, num_id, start_val, lvl_text, lvl_left_cm)`` строго по ``numbering.xml``.
 
     Стиль ``List Paragraph`` (``Абзац списка``) и наличие ``<w:numPr>`` с ``numId="0"``
     или ``numFmt="none"`` НЕ считаются списком.
     """
     num_id, level = _resolve_effective_num_pr(paragraph)
     if num_id is None:
-        return False, False, 0, None, None
+        return False, False, 0, None, None, None, None
 
-    num_fmt, start_val = _lookup_numbering_level(doc, num_id, level)
+    lvl_info = _lookup_numbering_level(doc, num_id, level)
+    num_fmt = lvl_info.num_fmt
     if not num_fmt or num_fmt == "none":
-        return False, False, 0, None, None
+        return False, False, 0, None, None, None, None
     if num_fmt == "bullet":
-        return True, False, level, num_id, start_val
+        return True, False, level, num_id, lvl_info.start, lvl_info.lvl_text, lvl_info.lvl_left_cm
     if num_fmt in _ORDERED_NUM_FMTS:
-        return True, True, level, num_id, start_val
-    return False, False, 0, None, None
+        return True, True, level, num_id, lvl_info.start, lvl_info.lvl_text, lvl_info.lvl_left_cm
+    return False, False, 0, None, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -1013,6 +1089,18 @@ def _extract_table_grid_info(tbl: Table) -> tuple[list[list[str]], bool, bool, b
             checked_fonts: list[str] = []
             for p_el in tc.findall(f"{{{_NS_W}}}p"):
                 p = Paragraph(p_el, tbl._parent)
+                ppr_el = p_el.find(f"{{{_NS_W}}}pPr")
+                p_rpr_font: str | None = None
+                if ppr_el is not None:
+                    p_rpr = ppr_el.find(f"{{{_NS_W}}}rPr")
+                    if p_rpr is not None:
+                        prf = p_rpr.find(f"{{{_NS_W}}}rFonts")
+                        if prf is not None:
+                            p_rpr_font = (
+                                prf.get(f"{{{_NS_W}}}ascii")
+                                or prf.get(f"{{{_NS_W}}}hAnsi")
+                                or prf.get(f"{{{_NS_W}}}cs")
+                            )
                 for r in p.runs:
                     if not (r.text or "").strip():
                         continue
@@ -1027,6 +1115,8 @@ def _extract_table_grid_info(tbl: Table) -> tuple[list[list[str]], bool, bool, b
                                     or rf.get(f"{{{_NS_W}}}hAnsi")
                                     or rf.get(f"{{{_NS_W}}}cs")
                                 )
+                    if not fn and p_rpr_font:
+                        fn = p_rpr_font
                     if not fn:
                         for st in _resolve_style_chain(p.style):
                             try:
@@ -1049,7 +1139,10 @@ def _extract_code_box_text(tbl: Table) -> str:
     tc = tbl_el.find(f"{{{_NS_W}}}tr/{{{_NS_W}}}tc")
     if tc is None:
         return ""
-    lines = [_read_xml_paragraph_text(p_el) for p_el in tc.findall(f"{{{_NS_W}}}p")]
+    p_els = tc.findall(f"{{{_NS_W}}}p")
+    if not p_els:
+        p_els = tc.findall(f".//{{{_NS_W}}}p")
+    lines = [_read_xml_paragraph_text(p_el).replace("\xa0", " ") for p_el in p_els]
     return "\n".join(lines).rstrip("\n")
 
 
@@ -1333,13 +1426,21 @@ def import_docx_for_gost(
     cur_h1 = 0
     cur_h2 = 0
     cur_h3 = 0
+    seen_heading_num_keys: set[tuple[str, int]] = set()
     active_list_num_id: str | None = None
+    active_list_left_cm: float | None = None
     list_counters: dict[int, int] = {}
+    bullet_semicolon_count = 0
+    bullet_closed_by_period = False
 
     def _reset_list_state() -> None:
-        nonlocal active_list_num_id
+        nonlocal active_list_num_id, active_list_left_cm
+        nonlocal bullet_semicolon_count, bullet_closed_by_period
         active_list_num_id = None
+        active_list_left_cm = None
         list_counters.clear()
+        bullet_semicolon_count = 0
+        bullet_closed_by_period = False
 
     idx = skip_until_idx
     while idx < len(items):
@@ -1356,6 +1457,17 @@ def import_docx_for_gost(
             # Если в ячейках пусто — пропускаем декоративные пустые таблицы
             if not any(cell.strip() for row in rows_data for cell in row):
                 continue
+
+            # Если перед таблицей 1×1 стоит подпись «Листинг ...», всегда считаем её листингом кода
+            if (
+                not is_code_box
+                and not has_nested
+                and len(rows_data) == 1
+                and len(rows_data[0]) == 1
+                and pending_caption is not None
+                and pending_caption[0] == "Листинг"
+            ):
+                is_code_box = True
 
             if is_code_box:
                 _reset_list_state()
@@ -1632,10 +1744,38 @@ def import_docx_for_gost(
                 )
             continue
 
-        # --- Заголовки 1 / 2 / 3 (строго до списков, включая outlineLvl и автонумерацию) ---
+        # --- Предварительное чтение сведений списка/автонумерации из numbering.xml ---
+        (
+            xml_is_list,
+            xml_is_ordered,
+            xml_list_level,
+            xml_list_num_id,
+            xml_list_start_val,
+            xml_lvl_text,
+            xml_lvl_left_cm,
+        ) = _get_list_info(p, doc)
+        xml_num_fmt = (
+            _lookup_numbering_level(doc, xml_list_num_id, xml_list_level).num_fmt
+            if xml_list_num_id is not None
+            else None
+        )
+
+        # --- Заголовки 1 / 2 / 3 (явный стиль > автонумерованный заголовок > проверенный outlineLvl > ручной полужирный) ---
         heading_level: int | None = None
         is_structural_heading = False
+        auto_num_heading_key: tuple[str, int] | None = None
+        auto_num_start_val: int | None = None
         outline_lvl = _effective_outline_level(p)
+        is_visual_heading = bool(
+            finfo["all_bold"]
+            or (finfo["size"] is not None and finfo["size"] >= target_fs + 1.5)
+        )
+        auto_lvl_from_xml = (
+            _heading_level_from_lvl_text(xml_lvl_text, xml_list_level)
+            if (xml_is_list and xml_is_ordered and xml_num_fmt in _HEADING_NUM_FMTS)
+            else None
+        )
+
         if st_low in _HEADING1_STYLES or st_low in _SPECIAL_SECTION_STYLES:
             heading_level = 1
             is_structural_heading = True
@@ -1645,15 +1785,47 @@ def import_docx_for_gost(
         elif st_low in _HEADING3_STYLES:
             heading_level = 3
             is_structural_heading = True
-        elif outline_lvl in (0, 1, 2):
+        elif auto_lvl_from_xml is not None and (
+            (is_visual_heading and _is_heading_candidate_text(plain_text, allow_trailing_dot=True))
+            or (
+                outline_lvl in (0, 1, 2)
+                and _is_heading_candidate_text(plain_text, allow_trailing_dot=False, max_len=120)
+            )
+        ):
+            heading_level = auto_lvl_from_xml
+            is_structural_heading = True
+            if xml_list_num_id is not None:
+                auto_num_heading_key = (xml_list_num_id, xml_list_level)
+                auto_num_start_val = xml_list_start_val
+        elif (
+            outline_lvl in (0, 1, 2)
+            and not xml_is_list
+            and not _PLAIN_BULLET_RE.match(plain_text)
+            and not (
+                _PLAIN_NUMBERED_RE.match(plain_text)
+                and _PLAIN_NUMBERED_RE.match(plain_text).group(2) == ")"
+            )
+            and _is_heading_candidate_text(plain_text, allow_trailing_dot=False, max_len=120)
+            and (
+                is_visual_heading
+                or bool(_NUMERIC_H3_RE.match(plain_text))
+                or bool(_NUMERIC_H2_RE.match(plain_text))
+                or bool(_NUMERIC_H1_RE.match(plain_text))
+            )
+        ):
             heading_level = outline_lvl + 1
             is_structural_heading = True
-        elif finfo["all_bold"] or (finfo["size"] is not None and finfo["size"] >= target_fs + 1.5):
-            if _NUMERIC_H3_RE.match(plain_text) and len(plain_text) < 120:
+        elif is_visual_heading and _is_heading_candidate_text(
+            plain_text, allow_trailing_dot=True
+        ):
+            m3_cand = _NUMERIC_H3_RE.match(plain_text)
+            m2_cand = _NUMERIC_H2_RE.match(plain_text)
+            m1_cand = _NUMERIC_H1_RE.match(plain_text)
+            if m3_cand and m3_cand.group(2) != ")":
                 heading_level = 3
-            elif _NUMERIC_H2_RE.match(plain_text) and len(plain_text) < 120:
+            elif m2_cand and m2_cand.group(2) != ")":
                 heading_level = 2
-            elif _NUMERIC_H1_RE.match(plain_text) and len(plain_text) < 120:
+            elif m1_cand and m1_cand.group(2) != ")":
                 heading_level = 1
 
         if heading_level is not None:
@@ -1692,6 +1864,13 @@ def import_docx_for_gost(
                 # Восстанавливаем сквозную нумерацию для автонумерованных заголовков Word (w:numPr без цифр в тексте)
                 if heading_level == 1:
                     cur_h1 += 1
+                    if (
+                        auto_num_heading_key is not None
+                        and auto_num_heading_key not in seen_heading_num_keys
+                    ):
+                        seen_heading_num_keys.add(auto_num_heading_key)
+                        if auto_num_start_val is not None and auto_num_start_val > cur_h1:
+                            cur_h1 = auto_num_start_val
                     cur_h2 = 0
                     cur_h3 = 0
                     number = str(cur_h1)
@@ -1765,7 +1944,11 @@ def import_docx_for_gost(
             continue
 
         # --- Списки (строго по numbering.xml или явному текстовому маркеру) ---
-        is_list, is_ordered, list_level, list_num_id, list_start_val = _get_list_info(p, doc)
+        is_list = xml_is_list
+        is_ordered = xml_is_ordered
+        list_level = xml_list_level
+        list_num_id = xml_list_num_id
+        list_start_val = xml_list_start_val
         list_item_text = text
         explicit_text_num: int | None = None
         if not is_list:
@@ -1781,16 +1964,81 @@ def import_docx_for_gost(
                 list_item_text = bm_bul.group(2)
                 list_num_id = "__text_bullet__"
 
+        # Отсекаем «хвостовой» повествовательный абзац с остаточным маркером Word сразу после
+        # уже закрытого точкой маркированного перечисления на точках с запятой.
+        if (
+            is_list
+            and not is_ordered
+            and list_level == 0
+            and list_num_id is not None
+            and list_num_id == active_list_num_id
+            and bullet_semicolon_count >= 2
+            and bullet_closed_by_period
+        ):
+            cand_txt = list_item_text.strip()
+            next_continues_semicolon = False
+            if idx < len(items) and isinstance(items[idx], Paragraph):
+                nxt_info = _get_list_info(items[idx], doc)
+                if (
+                    nxt_info[0]
+                    and not nxt_info[1]
+                    and nxt_info[3] == list_num_id
+                    and items[idx].text.strip().endswith(";")
+                ):
+                    next_continues_semicolon = True
+            if (
+                len(cand_txt) >= 25
+                and cand_txt[0].isupper()
+                and cand_txt.endswith(".")
+                and " = " not in cand_txt
+                and not _TERM_PREFIX_RE.match(cand_txt)
+                and not next_continues_semicolon
+            ):
+                is_list = False
+                _add_audit(
+                    "Списки",
+                    f"Абзац №{para_counter}",
+                    plain_text,
+                    "Остаточный маркер списка после завершённого точкой перечисления",
+                    "Оформлен как обычный абзац основного текста",
+                    severity="fixed",
+                    markdown_line=_cur_line(),
+                )
+
         if is_list:
+            eff_left_cm = (
+                pfmt["left_indent_cm"]
+                if pfmt["left_indent_cm"] is not None
+                else (xml_lvl_left_cm if xml_lvl_left_cm is not None else 0.0)
+            )
             eff_level = 1 if list_level >= 1 else 0
+            if (
+                eff_level == 0
+                and active_list_num_id is not None
+                and list_num_id != active_list_num_id
+                and active_list_left_cm is not None
+                and eff_left_cm >= active_list_left_cm + 0.6
+            ):
+                # Вложенный список с отдельным numId, но смещённым левым отступом (например 1.25 см)
+                eff_level = 1
+
             indent_prefix = "    " if eff_level >= 1 else ""
+            if eff_level == 0 and list_num_id != active_list_num_id:
+                list_counters.clear()
+                active_list_num_id = list_num_id
+                active_list_left_cm = eff_left_cm
+                bullet_semicolon_count = 0
+                bullet_closed_by_period = False
+                if is_ordered and list_start_val is not None and list_start_val > 0:
+                    list_counters[0] = list_start_val - 1
+
             if is_ordered:
-                if eff_level == 0 and list_num_id != active_list_num_id:
-                    list_counters.clear()
-                    active_list_num_id = list_num_id
-                    if list_start_val is not None and list_start_val > 0:
-                        list_counters[0] = list_start_val - 1
-                elif eff_level >= 1 and list_counters.get(eff_level) is None and list_start_val is not None and list_start_val > 0:
+                if (
+                    eff_level >= 1
+                    and list_counters.get(eff_level) is None
+                    and list_start_val is not None
+                    and list_start_val > 0
+                ):
                     list_counters[eff_level] = list_start_val - 1
 
                 if explicit_text_num is not None:
@@ -1805,9 +2053,12 @@ def import_docx_for_gost(
                 marker = f"{item_num}."
             else:
                 if eff_level == 0:
-                    if list_num_id != active_list_num_id:
-                        list_counters.clear()
-                        active_list_num_id = list_num_id
+                    stxt = list_item_text.strip()
+                    if stxt.endswith(";"):
+                        bullet_semicolon_count += 1
+                        bullet_closed_by_period = False
+                    elif stxt.endswith(".") and bullet_semicolon_count >= 1:
+                        bullet_closed_by_period = True
                 marker = "-"
 
             line_no = _emit_line(f"{indent_prefix}{marker} {list_item_text}")
@@ -1911,11 +2162,17 @@ def import_docx_for_gost(
             if entry.markdown_line is not None and entry.markdown_line > 1:
                 entry.markdown_line = max(1, entry.markdown_line - leading_blanks)
 
-    # Схлопываем возможные двойные пустые строки и корректируем индексы
+    # Схлопываем возможные двойные пустые строки (вне блоков кода ```) и корректируем индексы
     compact_lines: list[str] = []
     line_map: dict[int, int] = {}
+    in_code_fence = False
     for orig_idx, ln in enumerate(md_lines, start=1):
-        if ln == "" and (not compact_lines or compact_lines[-1] == ""):
+        if ln.strip().startswith("```"):
+            in_code_fence = not in_code_fence
+            compact_lines.append(ln)
+            line_map[orig_idx] = len(compact_lines)
+            continue
+        if not in_code_fence and ln == "" and (not compact_lines or compact_lines[-1] == ""):
             line_map[orig_idx] = max(1, len(compact_lines))
             continue
         compact_lines.append(ln)
