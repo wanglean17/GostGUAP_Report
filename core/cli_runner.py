@@ -1,0 +1,546 @@
+"""Headless CLI для пакетной сборки, линтера, библиографии и перевёрстки .docx (без PySide6)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any, Sequence
+
+from core.bibliography import (
+    check_bibliography_consistency,
+    parse_bibliography_section,
+    reorder_bibliography_by_citations,
+)
+from core.docx_builder import ReportBuildError, build_report
+from core.docx_importer import (
+    DEFAULT_IMPORTED_IMAGES_DIR,
+    DocxImportOptions,
+    format_audit_report_markdown,
+    format_audit_report_text,
+    import_docx_for_gost,
+)
+from core.linter import apply_safe_typography_fixes, lint_markdown_report
+from core.models import ReportOptions, TitleData
+from core.parser import parse_markdown
+from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
+from core.validator import IssueLevel, validate_report
+from core.version import APP_NAME, APP_VERSION
+
+EXIT_OK = 0
+EXIT_STRICT_FAIL = 1
+EXIT_USAGE_OR_IO_ERROR = 2
+
+
+def configure_utf8_stdio() -> None:
+    """Включить UTF-8 на Windows-консоли без падения в перехваченных потоках pytest."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError, AttributeError):
+                pass
+
+
+def _print_err(msg: str) -> None:
+    print(f"Ошибка: {msg}", file=sys.stderr)
+
+
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _read_utf8(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _write_utf8(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _apply_common_build_flags(options: ReportOptions, args: argparse.Namespace) -> None:
+    if args.font_size is not None:
+        options.body_font_size = int(args.font_size)
+    if args.table_caption_align is not None:
+        options.table_caption_align = args.table_caption_align
+    if args.syntax_highlight is not None:
+        options.syntax_highlight = bool(args.syntax_highlight)
+    if args.references is not None:
+        options.include_references = bool(args.references)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cli.py",
+        description=f"{APP_NAME} v{APP_VERSION} — headless CLI (без GUI)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{APP_NAME} v{APP_VERSION}",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # --- build ---
+    p_build = subparsers.add_parser(
+        "build",
+        help="Собрать итоговый .docx из проекта .gostrep или Markdown-файла (.md/.txt)",
+    )
+    p_build.add_argument("input", help="Путь к .gostrep или .md/.txt")
+    p_build.add_argument("-o", "--output", help="Путь к выходному .docx")
+    p_build.add_argument("--title-json", help="Путь к JSON с полями TitleData (для .md/.txt)")
+    p_build.add_argument("--font-size", type=int, choices=(12, 14), default=None)
+    p_build.add_argument("--table-caption-align", choices=("left", "right"), default=None)
+    p_build.add_argument(
+        "--syntax-highlight",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Включить/выключить подсветку синтаксиса в листингах",
+    )
+    p_build.add_argument(
+        "--references",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Включить/выключить раздел списка использованных источников",
+    )
+    p_build.add_argument(
+        "--strict",
+        action="store_true",
+        help="Завершиться с кодом 1 при ошибках валидатора уровня ERROR",
+    )
+
+    # --- lint ---
+    p_lint = subparsers.add_parser(
+        "lint",
+        help="Академический линтер, валидатор и проверка библиографии для .md",
+    )
+    p_lint.add_argument("input", help="Путь к входному Markdown-файлу")
+    p_lint.add_argument("--fix", action="store_true", help="Применить безопасный автофикс типографики")
+    p_lint.add_argument("-o", "--output", help="Путь сохранения после --fix (по умолчанию поверх input)")
+    p_lint.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-отчёт в stdout")
+    p_lint.add_argument(
+        "--strict",
+        action="store_true",
+        help="Завершиться с кодом 1 при ошибках валидатора уровня ERROR",
+    )
+
+    # --- bib-check ---
+    p_bib = subparsers.add_parser(
+        "bib-check",
+        help="Проверить и при необходимости переупорядочить ссылки [N] и список источников",
+    )
+    p_bib.add_argument("input", help="Путь к входному Markdown-файлу")
+    p_bib.add_argument("--reorder", action="store_true", help="Перенумеровать по порядку первого упоминания")
+    p_bib.add_argument("-o", "--output", help="Путь сохранения после --reorder (по умолчанию поверх input)")
+    p_bib.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-отчёт в stdout")
+
+    # --- import-docx ---
+    p_imp = subparsers.add_parser(
+        "import-docx",
+        help="Разобрать .docx, выполнить ГОСТ-аудит и при необходимости пересобрать .docx",
+    )
+    p_imp.add_argument("input", help="Путь к входному .docx")
+    p_imp.add_argument("--out-md", help="Сохранить извлечённый Markdown в файл")
+    p_imp.add_argument("--audit-out", help="Сохранить журнал аудита (.md или .txt)")
+    p_imp.add_argument("--images-dir", help="Папка для извлечения изображений из .docx")
+    p_imp.add_argument("--rebuild-docx", help="Сразу пересобрать чистый .docx по ГОСТ в указанный путь")
+    p_imp.add_argument("--keep-title-page", action="store_true", help="Не пропускать титульный лист исходника")
+    p_imp.add_argument("--keep-toc", action="store_true", help="Не пропускать старое оглавление исходника")
+    p_imp.add_argument("--font-size", type=int, choices=(12, 14), default=None)
+    p_imp.add_argument("--table-caption-align", choices=("left", "right"), default=None)
+    p_imp.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-сводку в stdout")
+
+    return parser
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _print_err(f"Входной файл не найден: {in_path}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    suffix = in_path.suffix.lower()
+    if suffix not in {".gostrep", ".md", ".txt"}:
+        _print_err(f"Неподдерживаемый формат входа '{suffix}'. Ожидается .gostrep, .md или .txt.")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    out_path = Path(args.output) if args.output else in_path.with_suffix(".docx")
+
+    temp_dir: Path | None = None
+    extra_mermaid_dirs: tuple[Path, ...] = ()
+    base_dir: Path | None = in_path.parent
+    raw_markdown = ""
+    title = TitleData()
+    options = ReportOptions()
+    assets: dict[str, list[str]] = {}
+
+    try:
+        if suffix == ".gostrep":
+            if args.title_json:
+                _print_err("Флаг --title-json поддерживается только для входных .md/.txt файлов.")
+                return EXIT_USAGE_OR_IO_ERROR
+            bundle = load_project_bundle(in_path)
+            temp_dir = bundle.temp_dir
+            if bundle.mermaid_cache_dir is not None:
+                extra_mermaid_dirs = (bundle.mermaid_cache_dir,)
+            title = bundle.draft.title
+            options = bundle.draft.options
+            raw_markdown = bundle.draft.markdown
+            assets = {k: list(v) for k, v in bundle.draft.assets.items()}
+            base_dir = bundle.temp_dir or in_path.parent
+        else:
+            raw_markdown = _read_utf8(in_path)
+            if args.title_json:
+                title_path = Path(args.title_json)
+                if not title_path.is_file():
+                    _print_err(f"Файл --title-json не найден: {title_path}")
+                    return EXIT_USAGE_OR_IO_ERROR
+                try:
+                    title_data_raw = json.loads(_read_utf8(title_path))
+                except (ValueError, OSError) as exc:
+                    _print_err(f"Не удалось прочитать --title-json: {exc}")
+                    return EXIT_USAGE_OR_IO_ERROR
+                if not isinstance(title_data_raw, dict):
+                    _print_err("Содержимое --title-json должно быть JSON-объектом.")
+                    return EXIT_USAGE_OR_IO_ERROR
+                title = TitleData.from_dict(title_data_raw)
+
+        _apply_common_build_flags(options, args)
+
+        parsed = parse_markdown(raw_markdown, work_num=title.work_number or "1")
+        report = parsed.document
+        report.title = title
+        report.options = options
+
+        # Если есть раздел источников и флаг --references не передавали явно, оставляем опцию как есть.
+        issues = validate_report(
+            report,
+            assets=assets,
+            options=options,
+            mermaid_cache_dirs=extra_mermaid_dirs or None,
+            raw_markdown=raw_markdown,
+        )
+        errors = [i for i in issues if i.level == IssueLevel.ERROR]
+        warnings = [i for i in issues if i.level == IssueLevel.WARNING]
+
+        for issue in issues:
+            line_info = f" (стр. {issue.source_line})" if issue.source_line else ""
+            print(f"[{issue.level.value}] {issue.message}{line_info}", file=sys.stderr)
+
+        if args.strict and errors:
+            print(
+                f"Сборка остановлена (--strict): ошибок={len(errors)}, предупреждений={len(warnings)}.",
+                file=sys.stderr,
+            )
+            return EXIT_STRICT_FAIL
+
+        saved = build_report(
+            report,
+            out_path,
+            assets=assets,
+            base_dir=base_dir,
+            extra_mermaid_cache_dirs=extra_mermaid_dirs,
+        )
+        print(
+            f"Готово: {saved} (ошибок валидации: {len(errors)}, предупреждений: {len(warnings)})"
+        )
+        return EXIT_OK
+    except (ProjectIOError, ReportBuildError, OSError, ValueError) as exc:
+        _print_err(str(exc))
+        return EXIT_USAGE_OR_IO_ERROR
+    finally:
+        cleanup_temp_dir(temp_dir)
+
+
+def _cmd_lint(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _print_err(f"Входной файл не найден: {in_path}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    try:
+        text = _read_utf8(in_path)
+    except OSError as exc:
+        _print_err(f"Не удалось прочитать файл: {exc}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    fix_stats: dict[str, int] | None = None
+    fixed_path: str | None = None
+    if args.fix:
+        text, fix_stats = apply_safe_typography_fixes(text)
+        target = Path(args.output) if args.output else in_path
+        try:
+            _write_utf8(target, text)
+        except OSError as exc:
+            _print_err(f"Не удалось записать исправленный файл: {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+        fixed_path = str(target)
+
+    lint_issues = lint_markdown_report(text)
+    parsed = parse_markdown(text)
+    val_issues = validate_report(parsed.document, raw_markdown=text)
+    bib_issues = check_bibliography_consistency(text)
+
+    error_count = sum(1 for i in val_issues if i.level == IssueLevel.ERROR)
+    warning_count = (
+        sum(1 for i in val_issues if i.level == IssueLevel.WARNING)
+        + sum(1 for i in lint_issues if i.severity == "warning")
+        + sum(1 for i in bib_issues if i.severity == "warning")
+    )
+
+    if args.as_json:
+        payload: dict[str, Any] = {
+            "file": str(in_path),
+            "fixed_file": fixed_path,
+            "fix_stats": fix_stats,
+            "summary": {
+                "errors": error_count,
+                "warnings": warning_count,
+                "lint_count": len(lint_issues),
+                "validation_count": len(val_issues),
+                "bib_count": len(bib_issues),
+            },
+            "lint_issues": [
+                {
+                    "rule_id": i.rule_id,
+                    "severity": i.severity,
+                    "message": i.message,
+                    "source_line": i.source_line,
+                    "snippet": i.snippet,
+                    "auto_fixable": i.auto_fixable,
+                }
+                for i in lint_issues
+            ],
+            "validation_issues": [
+                {
+                    "level": i.level.value,
+                    "message": i.message,
+                    "source_line": i.source_line,
+                    "slot_id": i.slot_id,
+                }
+                for i in val_issues
+            ],
+            "bib_issues": [
+                {
+                    "kind": i.kind,
+                    "severity": i.severity,
+                    "message": i.message,
+                    "source_line": i.source_line,
+                    "number": i.number,
+                }
+                for i in bib_issues
+            ],
+        }
+        _print_json(payload)
+    else:
+        if fix_stats is not None:
+            print(
+                f"Автофикс типографики сохранён в {fixed_path}: "
+                f"всего={fix_stats.get('total', 0)} "
+                f"(nbsp={fix_stats.get('nbsp', 0)}, quotes={fix_stats.get('quotes', 0)}, "
+                f"spaces={fix_stats.get('spaces', 0)})"
+            )
+        print(
+            f"Проверка {in_path}: ошибок={error_count}, предупреждений={warning_count}, "
+            f"линтер={len(lint_issues)}, валидатор={len(val_issues)}, библиография={len(bib_issues)}"
+        )
+        for i in val_issues:
+            line_info = f" (стр. {i.source_line})" if i.source_line else ""
+            print(f"  [VAL/{i.level.value}] {i.message}{line_info}")
+        for i in lint_issues:
+            print(f"  [LINT/{i.severity.upper()}/{i.rule_id}] стр. {i.source_line}: {i.message}")
+        for i in bib_issues:
+            line_info = f" стр. {i.source_line}:" if i.source_line else ""
+            print(f"  [BIB/{i.severity.upper()}/{i.kind}]{line_info} {i.message}")
+
+    if args.strict and error_count > 0:
+        return EXIT_STRICT_FAIL
+    return EXIT_OK
+
+
+def _cmd_bib_check(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _print_err(f"Входной файл не найден: {in_path}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    try:
+        text = _read_utf8(in_path)
+    except OSError as exc:
+        _print_err(f"Не удалось прочитать файл: {exc}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    reorder_stats: dict[str, Any] | None = None
+    output_file: str | None = None
+    if args.reorder:
+        text, reorder_stats = reorder_bibliography_by_citations(text)
+        target = Path(args.output) if args.output else in_path
+        try:
+            _write_utf8(target, text)
+        except OSError as exc:
+            _print_err(f"Не удалось записать файл: {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+        output_file = str(target)
+
+    section = parse_bibliography_section(text)
+    issues = check_bibliography_consistency(text)
+
+    if args.as_json:
+        _print_json(
+            {
+                "file": str(in_path),
+                "output_file": output_file,
+                "section_exists": section.exists,
+                "entries_count": len(section.entries),
+                "reorder_stats": reorder_stats,
+                "issues": [
+                    {
+                        "kind": i.kind,
+                        "severity": i.severity,
+                        "message": i.message,
+                        "source_line": i.source_line,
+                        "number": i.number,
+                    }
+                    for i in issues
+                ],
+            }
+        )
+    else:
+        if reorder_stats is not None:
+            print(
+                f"Переупорядочивание выполнено ({output_file}): "
+                f"изменено={reorder_stats.get('reordered', False)}, "
+                f"обновлено ссылок={reorder_stats.get('updated_citations', 0)}, "
+                f"неиспользованных={reorder_stats.get('unused_count', 0)}"
+            )
+        print(
+            f"Библиография {in_path}: раздел={'есть' if section.exists else 'нет'}, "
+            f"источников={len(section.entries)}, замечаний={len(issues)}"
+        )
+        for i in issues:
+            line_info = f" (стр. {i.source_line})" if i.source_line else ""
+            print(f"  [{i.severity.upper()}/{i.kind}] {i.message}{line_info}")
+
+    return EXIT_OK
+
+
+def _cmd_import_docx(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _print_err(f"Входной файл не найден: {in_path}")
+        return EXIT_USAGE_OR_IO_ERROR
+    if in_path.suffix.lower() != ".docx":
+        _print_err(f"Ожидается файл .docx, получено: {in_path.suffix}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    target_opts = ReportOptions()
+    if args.font_size is not None:
+        target_opts.body_font_size = int(args.font_size)
+    if args.table_caption_align is not None:
+        target_opts.table_caption_align = args.table_caption_align
+
+    import_opts = DocxImportOptions(
+        skip_title_page=not args.keep_title_page,
+        skip_toc=not args.keep_toc,
+        extract_images=True,
+        target_options=target_opts,
+    )
+    images_dir = Path(args.images_dir) if args.images_dir else DEFAULT_IMPORTED_IMAGES_DIR
+
+    try:
+        result = import_docx_for_gost(in_path, options=import_opts, output_images_dir=images_dir)
+
+        out_md_path: str | None = None
+        if args.out_md:
+            p_md = Path(args.out_md)
+            _write_utf8(p_md, result.markdown)
+            out_md_path = str(p_md)
+
+        audit_out_path: str | None = None
+        if args.audit_out:
+            p_audit = Path(args.audit_out)
+            if p_audit.suffix.lower() == ".md":
+                audit_text = format_audit_report_markdown(result)
+            else:
+                audit_text = format_audit_report_text(result)
+            _write_utf8(p_audit, audit_text)
+            audit_out_path = str(p_audit)
+
+        rebuilt_docx_path: str | None = None
+        if args.rebuild_docx:
+            parsed = parse_markdown(result.markdown, work_num="1")
+            report = parsed.document
+            report.options = target_opts
+            saved = build_report(
+                report,
+                args.rebuild_docx,
+                assets=result.image_attachments,
+                base_dir=images_dir,
+            )
+            rebuilt_docx_path = str(saved)
+    except (ReportBuildError, OSError, ValueError) as exc:
+        _print_err(str(exc))
+        return EXIT_USAGE_OR_IO_ERROR
+    except Exception as exc:  # noqa: BLE001
+        _print_err(f"Не удалось обработать .docx: {exc}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    if args.as_json:
+        _print_json(
+            {
+                "source": str(in_path),
+                "out_md": out_md_path,
+                "audit_out": audit_out_path,
+                "rebuild_docx": rebuilt_docx_path,
+                "images_dir": str(images_dir),
+                "stats": result.stats,
+                "audit_entries_count": len(result.audit_entries),
+                "manual_review_count": len(result.manual_review_items),
+            }
+        )
+    else:
+        print(
+            f"Импорт {in_path} завершён: записей аудита={len(result.audit_entries)}, "
+            f"ручная проверка={len(result.manual_review_items)}, "
+            f"статистика={result.stats}"
+        )
+        if out_md_path:
+            print(f"  Markdown: {out_md_path}")
+        if audit_out_path:
+            print(f"  Аудит: {audit_out_path}")
+        if rebuilt_docx_path:
+            print(f"  Пересобранный DOCX: {rebuilt_docx_path}")
+
+    return EXIT_OK
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа headless CLI. Возвращает код выхода (0 / 1 / 2)."""
+    configure_utf8_stdio()
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return EXIT_OK
+        if isinstance(code, int):
+            return code
+        return EXIT_USAGE_OR_IO_ERROR
+
+    if args.command == "build":
+        return _cmd_build(args)
+    if args.command == "lint":
+        return _cmd_lint(args)
+    if args.command == "bib-check":
+        return _cmd_bib_check(args)
+    if args.command == "import-docx":
+        return _cmd_import_docx(args)
+
+    _print_err(f"Неизвестная команда: {args.command}")
+    return EXIT_USAGE_OR_IO_ERROR

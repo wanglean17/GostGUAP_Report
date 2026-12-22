@@ -93,6 +93,7 @@ from core.project_io import (
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
 from core.docx_importer import DocxImportResult
+from core.updater import GITHUB_REPO_URL, UpdateCheckResult, check_for_updates
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.bibliography_dialog import BibliographyDialog
 from ui.docx_import_dialog import DocxImportDialog
@@ -148,6 +149,20 @@ class BuildWorkerResult:
     postprocess: PostprocessResult | None = None
     preview_warning: str = ""
     used_external_engine: bool = False
+
+
+class UpdateCheckWorker(QThread):
+    """Фоновый поток для неблокирующей проверки обновлений через GitHub API."""
+
+    finished_check = Signal(object)
+
+    def __init__(self, current_version: str = APP_VERSION, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._current_version = current_version
+
+    def run(self) -> None:  # noqa: D102
+        result = check_for_updates(current_version=self._current_version)
+        self.finished_check.emit(result)
 
 
 class BuildReportWorker(QThread):
@@ -305,6 +320,7 @@ class MainWindow(QMainWindow):
         self._pdf_renderer: PdfPreviewRenderer | None = None
         self._syncing_table_align = False
         self._build_worker: BuildReportWorker | None = None
+        self._update_worker: UpdateCheckWorker | None = None
         self._last_build_used_external_engine: bool = False
         self._tray_icon: QSystemTrayIcon | None = None
         self._title_window: TitleStandaloneWindow | None = None
@@ -377,6 +393,18 @@ class MainWindow(QMainWindow):
         self.action_autofix_typography = QAction("Автофикс типографики", self)
         self.action_autofix_typography.triggered.connect(self.apply_typography_autofix)
         self.tools_menu.addAction(self.action_autofix_typography)
+
+        self.help_menu = menu_bar.addMenu("Справка")
+
+        self.action_check_updates = QAction("Проверить обновления...", self)
+        self.action_check_updates.triggered.connect(self.check_for_updates_async)
+        self.help_menu.addAction(self.action_check_updates)
+
+        self.help_menu.addSeparator()
+
+        self.action_about = QAction("О программе", self)
+        self.action_about.triggered.connect(self.show_about_dialog)
+        self.help_menu.addAction(self.action_about)
 
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
@@ -2463,12 +2491,99 @@ class MainWindow(QMainWindow):
                 self.prompt_tab._gen_worker.wait(1500)
         if self._build_worker is not None and self._build_worker.isRunning():
             self._build_worker.wait(3000)
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(1000)
         if self._pdf_extractor_dialog is not None:
             self._pdf_extractor_dialog.close()
         self._cleanup_tray_icon()
         self._clear_pdf_preview()
         self._replace_project_temp_dir(None)
         super().closeEvent(event)
+
+    def check_for_updates_async(self) -> None:
+        """Запустить проверку обновлений на GitHub в фоновом QThread (без блокировки UI)."""
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self.statusBar().showMessage("Проверка обновлений уже выполняется...")
+            return
+        self.action_check_updates.setEnabled(False)
+        self.statusBar().showMessage("Проверяю обновления на GitHub...")
+        worker = UpdateCheckWorker(current_version=APP_VERSION, parent=self)
+        worker.finished_check.connect(self._on_update_check_finished)
+        worker.finished.connect(self._cleanup_update_worker)
+        self._update_worker = worker
+        worker.start()
+
+    def _cleanup_update_worker(self) -> None:
+        self.action_check_updates.setEnabled(True)
+        self._update_worker = None
+
+    def _on_update_check_finished(self, result: UpdateCheckResult) -> None:
+        self.action_check_updates.setEnabled(True)
+        if result.status == "update_available":
+            self.statusBar().showMessage(f"Доступна новая версия v{result.latest_version}")
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("Доступно обновление")
+            text = (
+                f"Доступна новая версия {APP_NAME} v{result.latest_version}\n"
+                f"(текущая: v{result.current_version})."
+            )
+            if result.release_notes:
+                text += f"\n\nЧто нового:\n{result.release_notes}"
+            box.setText(text)
+            open_btn = box.addButton(
+                "Открыть страницу релиза",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            download_btn = None
+            if result.asset_url:
+                download_btn = box.addButton(
+                    "Скачать архив",
+                    QMessageBox.ButtonRole.ActionRole,
+                )
+            box.addButton("Позже", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is open_btn and result.release_url:
+                QDesktopServices.openUrl(QUrl(result.release_url))
+            elif download_btn is not None and clicked is download_btn and result.asset_url:
+                QDesktopServices.openUrl(QUrl(result.asset_url))
+            return
+
+        if result.status == "up_to_date":
+            self.statusBar().showMessage(f"Установлена актуальная версия v{result.current_version}")
+            QMessageBox.information(
+                self,
+                "Обновления",
+                f"У вас установлена актуальная версия {APP_NAME} v{result.current_version}.",
+            )
+            return
+
+        self.statusBar().showMessage("Не удалось проверить обновления")
+        QMessageBox.warning(
+            self,
+            "Проверка обновлений",
+            result.error_message or "Не удалось проверить обновления. Попробуйте позже.",
+        )
+
+    def show_about_dialog(self) -> None:
+        """Показать окно «О программе» с версией и ссылкой на репозиторий."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(f"О программе {APP_NAME}")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        box.setText(
+            f"<h3>{APP_NAME} v{APP_VERSION}</h3>"
+            "<p>Автономное desktop-приложение для генерации, проверки и перевёрстки "
+            "учебных отчётов ГУАП в формате <code>.docx</code> по требованиям ГОСТ.</p>"
+            "<p><b>Возможности:</b> титульный лист, академический линтер и типографика, "
+            "библиография ГОСТ Р 7.0.100-2018, перевёрстка и аудит <code>.docx</code>, "
+            "графики, блок-схемы ГОСТ 19.701-90, формулы OMML, headless CLI.</p>"
+            f'<p>Репозиторий: <a href="{GITHUB_REPO_URL}">{GITHUB_REPO_URL}</a></p>'
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
 
     def open_standalone_title_window(self) -> TitleStandaloneWindow:
         win = TitleStandaloneWindow(

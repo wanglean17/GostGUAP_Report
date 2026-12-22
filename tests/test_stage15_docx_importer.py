@@ -332,7 +332,7 @@ def test_tables_merged_cells_and_code_box(tmp_path: Path) -> None:
     assert "Таблица 1 – Сравнение алгоритмов" in res.markdown
     assert "| Алгоритм | Сложность |" in res.markdown
     assert "Листинг 1 – Функция сортировки" in res.markdown
-    assert "```\ndef sort_items(arr):" in res.markdown
+    assert "```python\ndef sort_items(arr):" in res.markdown
     assert res.stats["tables"] == 2
     assert res.stats["code_blocks"] == 1
     assert any(e.category == "Таблицы" and "жирная шапка" in e.before for e in res.audit_entries)
@@ -637,7 +637,7 @@ def test_code_box_preserves_w_br_line_breaks(tmp_path: Path) -> None:
     doc.save(docx_path)
 
     res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
-    assert "```\ndef hello():\n    x = 1\n    return x + 1\n```" in res.markdown
+    assert "```python\ndef hello():\n    x = 1\n    return x + 1\n```" in res.markdown
     assert res.stats["code_blocks"] == 1
 
 
@@ -884,7 +884,7 @@ def test_code_box_multipara_consolas_nbsp_roundtrip(tmp_path: Path) -> None:
     assert res.stats["code_blocks"] == 2
     assert "\xa0" not in res.markdown
     expected_code = (
-        "```\n"
+        "```csharp\n"
         "using UnityEngine;\n"
         "\n"
         "public class ThrowBall : MonoBehaviour\n"

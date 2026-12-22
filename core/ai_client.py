@@ -24,6 +24,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.version import APP_VERSION
+
 
 DEFAULT_SOURCE_MAX_CHARS = 80_000
 DEFAULT_TEMPERATURE = 0.2
@@ -585,7 +587,7 @@ def _build_request_spec(
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "GostGUAP-Report/1.2.0",
+        "User-Agent": f"GostGUAP-Report/{APP_VERSION}",
     }
 
     if is_native_gemini_url(base):

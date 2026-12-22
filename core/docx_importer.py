@@ -27,6 +27,202 @@ from core.paths import get_data_path
 
 DEFAULT_IMPORTED_IMAGES_DIR: Path = get_data_path("imported_images")
 
+_EXT_TO_LANG: dict[str, str] = {
+    "cs": "csharp",
+    "py": "python",
+    "pyw": "python",
+    "cpp": "cpp",
+    "cc": "cpp",
+    "cxx": "cpp",
+    "hpp": "cpp",
+    "hh": "cpp",
+    "hxx": "cpp",
+    "c": "c",
+    "h": "c",
+    "js": "javascript",
+    "mjs": "javascript",
+    "cjs": "javascript",
+    "jsx": "javascript",
+    "ts": "typescript",
+    "tsx": "typescript",
+    "java": "java",
+    "kt": "kotlin",
+    "kts": "kotlin",
+    "go": "go",
+    "rs": "rust",
+    "php": "php",
+    "rb": "ruby",
+    "swift": "swift",
+    "dart": "dart",
+    "sql": "sql",
+    "html": "html",
+    "htm": "html",
+    "css": "css",
+    "scss": "css",
+    "less": "css",
+    "json": "json",
+    "xml": "xml",
+    "xaml": "xml",
+    "csproj": "xml",
+    "yaml": "yaml",
+    "yml": "yaml",
+    "sh": "bash",
+    "bash": "bash",
+    "ps1": "powershell",
+    "bat": "bat",
+    "cmd": "bat",
+    "pas": "pascal",
+    "dpr": "pascal",
+    "m": "matlab",
+    "r": "r",
+}
+
+_EXT_ALTERNATION = "|".join(sorted(_EXT_TO_LANG.keys(), key=len, reverse=True))
+_CAPTION_FILE_EXT_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])[A-Za-z0-9_][A-Za-z0-9_.\-]*\.({_EXT_ALTERNATION})(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+# Порядок важен: C# / C++ / TypeScript / JavaScript проверяются до C / Java.
+_CAPTION_LANG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(?<![A-Za-zА-Яа-я0-9_])(?:c#|csharp|си[\s\-]*шарп)(?![A-Za-zА-Яа-я0-9_])"), "csharp"),
+    (re.compile(r"(?i)(?<![A-Za-zА-Яа-я0-9_])(?:c\+\+|cpp)(?![A-Za-zА-Яа-я0-9_])"), "cpp"),
+    (re.compile(r"(?i)\btypescript\b"), "typescript"),
+    (re.compile(r"(?i)\bjavascript\b"), "javascript"),
+    (re.compile(r"(?i)(?<![A-Za-zА-Яа-я0-9_])(?:python|питон\w*)(?![A-Za-zА-Яа-я0-9_])"), "python"),
+    (re.compile(r"(?i)\bpowershell\b"), "powershell"),
+    (re.compile(r"(?i)\bbash\b"), "bash"),
+    (re.compile(r"(?i)\bkotlin\b"), "kotlin"),
+    (re.compile(r"(?i)(?:\bgolang\b|(?:язык\w*|на|код|скрипт)\s+go\b)"), "go"),
+    (re.compile(r"(?i)\brust\b"), "rust"),
+    (re.compile(r"(?i)\bswift\b"), "swift"),
+    (re.compile(r"(?i)\bdart\b"), "dart"),
+    (re.compile(r"(?i)\bjava\b"), "java"),
+    (re.compile(r"(?i)\bphp\b"), "php"),
+    (re.compile(r"(?i)\bruby\b"), "ruby"),
+    (re.compile(r"(?i)(?<![A-Za-zА-Яа-я0-9_])sql(?![A-Za-zА-Яа-я0-9_])"), "sql"),
+    (re.compile(r"(?i)\bhtml\b"), "html"),
+    (re.compile(r"(?i)\b(?:css|scss|less)\b"), "css"),
+    (re.compile(r"(?i)\bjson\b"), "json"),
+    (re.compile(r"(?i)\b(?:xml|xaml)\b"), "xml"),
+    (re.compile(r"(?i)\byaml\b"), "yaml"),
+    (re.compile(r"(?i)(?<![A-Za-zА-Яа-я0-9_])(?:pascal|delphi|паскал\w*)(?![A-Za-zА-Яа-я0-9_])"), "pascal"),
+    (re.compile(r"(?i)\bmatlab\b"), "matlab"),
+    (re.compile(r"(?i)(?:язык\w*|на|код|программ\w*)\s+c(?![#\+A-Za-z0-9_])"), "c"),
+)
+
+
+def detect_code_language(caption: str = "", code: str = "") -> str:
+    """Определить идентификатор языка для Pygments (``core/code_highlighter.py``).
+
+    Приоритет:
+    1) расширение файла в подписи листинга (``ThrowBall.cs`` → ``csharp``);
+    2) явное упоминание языка в подписи (``на языке C#`` → ``csharp``);
+    3) лёгкая эвристика по самому коду.
+
+    Если уверенного совпадения нет — возвращает ``""``.
+    """
+    cap = caption or ""
+    if cap:
+        ext_match = _CAPTION_FILE_EXT_RE.search(cap)
+        if ext_match:
+            ext = ext_match.group(1).lower()
+            lang = _EXT_TO_LANG.get(ext, "")
+            if lang:
+                return lang
+        for pattern, lang in _CAPTION_LANG_PATTERNS:
+            if pattern.search(cap):
+                return lang
+
+    src = code or ""
+    if not src.strip():
+        return ""
+    stripped = src.lstrip()
+    low = stripped.lower()
+
+    if low.startswith("<!doctype html") or ("<html" in low and "</html>" in low):
+        return "html"
+    if low.startswith("<?xml"):
+        return "xml"
+    if low.startswith("<?php"):
+        return "php"
+    if re.match(r"^#!\s*/(?:usr/)?bin/(?:env\s+)?(?:ba)?sh\b", stripped):
+        return "bash"
+    if re.match(r"^#!\s*/(?:usr/)?bin/(?:env\s+)?python", stripped):
+        return "python"
+
+    # C# (Unity / .NET)
+    if (
+        re.search(r"(?m)^\s*using\s+(?:System|UnityEngine|Microsoft)\b[^;]*;", src)
+        and re.search(r"\b(?:class|struct|interface|namespace|public\s+void|private\s+void|MonoBehaviour)\b", src)
+    ):
+        return "csharp"
+    if re.search(r"\bMonoBehaviour\b", src) or (
+        re.search(r"(?m)^\s*namespace\s+[\w.]+\s*\{", src)
+        and re.search(r"\b(?:public|private|protected|internal)\s+(?:static\s+)?(?:class|void|string|int|bool)\b", src)
+    ):
+        return "csharp"
+
+    # C / C++
+    if re.search(r"(?m)^\s*#include\s*[<\"][^>\"]+[>\"]", src):
+        if re.search(r"\b(?:std::|cout\b|cin\b|vector\s*<|string\b|namespace\s+\w+|class\s+\w+|nullptr\b)", src):
+            return "cpp"
+        return "c"
+
+    # Python
+    if re.search(r"(?m)^\s*if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", src):
+        return "python"
+    if re.search(r"(?m)^\s*def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*(?:->\s*[^:]+)?:", src) and re.search(
+        r"(?m)(?:^\s*(?:import|from)\s+\w+|\bself\b|\breturn\b|\bprint\s*\(|\belif\b)", src
+    ):
+        return "python"
+
+    # Java
+    if re.search(r"\bpublic\s+static\s+void\s+main\s*\(\s*String", src) or "System.out.print" in src:
+        return "java"
+
+    # Go / Rust
+    if re.search(r"(?m)^\s*package\s+\w+", src) and re.search(r"(?m)^\s*func\s+\w+\s*\(", src):
+        return "go"
+    if re.search(r"(?m)^\s*(?:pub\s+)?fn\s+\w+\s*\(", src) and re.search(r"\b(?:let\s+mut|println!|impl\s+)\b", src):
+        return "rust"
+
+    # SQL
+    if re.search(r"(?is)\bselect\b.+\bfrom\b", src) or re.search(
+        r"(?i)\b(?:create\s+table|insert\s+into|alter\s+table|update\s+\w+\s+set)\b", src
+    ):
+        return "sql"
+
+    # JavaScript / TypeScript
+    if re.search(r"\b(?:console\.log\s*\(|document\.getElementById\s*\(|export\s+default\b)", src):
+        if re.search(r":\s*(?:string|number|boolean|any|void)\b|\binterface\s+\w+\s*\{", src):
+            return "typescript"
+        return "javascript"
+    if re.search(r"(?m)^\s*function\s+\w+\s*\(", src) and re.search(r"\b(?:const|let|var)\s+\w+\s*=", src):
+        return "javascript"
+
+    # PowerShell
+    if re.search(r"(?i)\b(?:Write-Host|Get-ChildItem|Set-Location|New-Object)\b", src):
+        return "powershell"
+
+    # Pascal
+    if re.search(r"(?i)(?m)^\s*program\s+\w+\s*;", src) and re.search(r"(?is)\bbegin\b.+\bend\.", src):
+        return "pascal"
+
+    # JSON (строгий парсинг только если объект/массив)
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        import json
+
+        try:
+            json.loads(stripped)
+            return "json"
+        except (ValueError, TypeError):
+            pass
+
+    return ""
+
 GOST_PAGE_WIDTH_CM = 21.0
 GOST_PAGE_HEIGHT_CM = 29.7
 GOST_MARGIN_TOP_CM = 2.0
@@ -1482,19 +1678,23 @@ def import_docx_for_gost(
 
                 _ensure_blank_line()
                 cap_line = _emit_line(f"Листинг {listing_counter} – {cap_title}")
-                _emit_line("```")
+                detected_lang = detect_code_language(cap_title, code_text)
+                _emit_line(f"```{detected_lang}")
                 for cline in code_text.split("\n"):
                     _emit_line(cline)
                 _emit_line("```")
                 _ensure_blank_line()
                 stats["code_blocks"] += 1
 
+                after_desc = "Оформлен как листинг кода (Courier New 10 пт, интервал 1.0, подпись слева)"
+                if detected_lang:
+                    after_desc += f", язык: {detected_lang}"
                 _add_audit(
                     "Таблицы",
                     f"Листинг №{listing_counter}",
                     cap_title,
                     "Таблица 1×1 с моноширинным шрифтом",
-                    "Оформлен как листинг кода (Courier New 10 пт, интервал 1.0, подпись слева)",
+                    after_desc,
                     severity="fixed",
                     markdown_line=cap_line,
                 )
