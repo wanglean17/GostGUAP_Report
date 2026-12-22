@@ -102,7 +102,9 @@ _NBSP_PREP_RE = re.compile(
     r" +(?=[А-ЯЁа-яёA-Za-z0-9«\"(])"
 )
 
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<=\S) +([,;:.!?])")
+_SPACE_BEFORE_PUNCT_RE = re.compile(
+    r"(?<=\S) +([,;:!?]|\.(?![A-Za-z][A-Za-z0-9_-]*|\.\.))",
+)
 _MULTI_SPACE_RE = re.compile(r"(?<=\S) {2,}(?=\S)")
 _STRAIGHT_QUOTES_RE = re.compile(
     r'(?:(?<=^)|(?<=[\s\u00A0(\[«—–\-]))"(?P<inner>[^"\n]+)"(?=$|[\s\u00A0),.;:!?\]»—–\-])'

@@ -515,89 +515,191 @@ def _has_toc_field(paragraph: Paragraph) -> bool:
     return False
 
 
-def _get_list_info(paragraph: Paragraph, doc: DocumentType) -> tuple[bool, bool, int]:
-    """Вернуть ``(is_list, is_ordered, level_0_based)`` по ``w:numPr`` и стилю."""
-    ppr = paragraph._p.find(qn("w:pPr"))
-    num_pr = ppr.find(qn("w:numPr")) if ppr is not None else None
+_ORDERED_NUM_FMTS = frozenset(
+    {
+        "decimal",
+        "decimalzero",
+        "lowerletter",
+        "upperletter",
+        "lowerroman",
+        "upperroman",
+        "russianlower",
+        "russianupper",
+    }
+)
 
-    if num_pr is None:
-        # Проверяем стиль на numPr
+
+def _effective_outline_level(paragraph: Paragraph) -> int | None:
+    """Вернуть эффективный ``w:outlineLvl`` (0..8) из абзаца или цепочки стилей."""
+    ppr = paragraph._p.find(qn("w:pPr"))
+    if ppr is not None:
+        ol = ppr.find(qn("w:outlineLvl"))
+        if ol is not None and ol.get(qn("w:val")) is not None:
+            try:
+                val = int(ol.get(qn("w:val")))
+                return val if 0 <= val <= 8 else None
+            except ValueError:
+                pass
+    for st in _resolve_style_chain(paragraph.style):
+        st_el = getattr(st, "element", None)
+        if st_el is None:
+            continue
+        st_ppr = st_el.find(qn("w:pPr"))
+        if st_ppr is None:
+            continue
+        ol = st_ppr.find(qn("w:outlineLvl"))
+        if ol is not None and ol.get(qn("w:val")) is not None:
+            try:
+                val = int(ol.get(qn("w:val")))
+                return val if 0 <= val <= 8 else None
+            except ValueError:
+                continue
+    return None
+
+
+def _resolve_effective_num_pr(paragraph: Paragraph) -> tuple[str | None, int]:
+    """Разрешить эффективные ``(num_id, ilvl)`` по цепочке OOXML ``pPr -> style/basedOn``.
+
+    Возвращает ``(None, 0)``, если ``numId`` отсутствует или явно сброшен в ``"0"``.
+    """
+    ppr = paragraph._p.find(qn("w:pPr"))
+    num_id: str | None = None
+    ilvl: int | None = None
+
+    if ppr is not None:
+        np_el = ppr.find(qn("w:numPr"))
+        if np_el is not None:
+            nid_el = np_el.find(qn("w:numId"))
+            if nid_el is not None and nid_el.get(qn("w:val")) is not None:
+                raw_nid = str(nid_el.get(qn("w:val"))).strip()
+                if raw_nid == "0":
+                    return None, 0
+                num_id = raw_nid
+            ilvl_el = np_el.find(qn("w:ilvl"))
+            if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
+                try:
+                    ilvl = max(0, int(ilvl_el.get(qn("w:val"))))
+                except ValueError:
+                    ilvl = 0
+
+    if num_id is None:
         for st in _resolve_style_chain(paragraph.style):
             st_el = getattr(st, "element", None)
-            if st_el is not None:
-                st_ppr = st_el.find(qn("w:pPr"))
-                if st_ppr is not None:
-                    cand = st_ppr.find(qn("w:numPr"))
-                    if cand is not None:
-                        num_pr = cand
-                        break
+            if st_el is None:
+                continue
+            st_ppr = st_el.find(qn("w:pPr"))
+            if st_ppr is None:
+                continue
+            np_el = st_ppr.find(qn("w:numPr"))
+            if np_el is None:
+                continue
+            nid_el = np_el.find(qn("w:numId"))
+            if nid_el is not None and nid_el.get(qn("w:val")) is not None:
+                raw_nid = str(nid_el.get(qn("w:val"))).strip()
+                if raw_nid == "0":
+                    return None, 0
+                num_id = raw_nid
+            if ilvl is None:
+                ilvl_el = np_el.find(qn("w:ilvl"))
+                if ilvl_el is not None and ilvl_el.get(qn("w:val")) is not None:
+                    try:
+                        ilvl = max(0, int(ilvl_el.get(qn("w:val"))))
+                    except ValueError:
+                        ilvl = 0
+            if num_id is not None:
+                break
 
-    st_low = _style_name_low(paragraph)
-    if num_pr is not None:
-        ilvl_el = num_pr.find(qn("w:ilvl"))
-        num_id_el = num_pr.find(qn("w:numId"))
-        level = 0
-        if ilvl_el is not None and ilvl_el.get(qn("w:val")):
-            try:
-                level = max(0, int(ilvl_el.get(qn("w:val"))))
-            except ValueError:
-                level = 0
-        num_id = num_id_el.get(qn("w:val")) if num_id_el is not None else None
-        if num_id == "0":
-            return False, False, 0
-
-        is_ordered = _detect_num_is_ordered(doc, num_id, level)
-        if is_ordered is None:
-            is_ordered = ("number" in st_low) or ("нумерован" in st_low)
-        return True, bool(is_ordered), level
-
-    if st_low in _LIST_STYLES or any(k in st_low for k in ("list bullet", "list number", "список марк", "список нумер")):
-        is_ordered = ("number" in st_low) or ("нумерован" in st_low)
-        level = 1 if " 2" in st_low else (2 if " 3" in st_low else 0)
-        return True, is_ordered, level
-
-    return False, False, 0
+    if not num_id or num_id == "0":
+        return None, 0
+    return num_id, (ilvl if ilvl is not None else 0)
 
 
-def _detect_num_is_ordered(doc: DocumentType, num_id: str | None, level: int) -> bool | None:
-    if not num_id:
-        return None
+def _lookup_numbering_level(
+    doc: DocumentType, num_id: str, level: int
+) -> tuple[str | None, int | None]:
+    """Прочитать ``(numFmt, start)`` из ``word/numbering.xml`` с учётом ``w:lvlOverride``."""
     try:
         numbering_part = doc.part.numbering_part
         if numbering_part is None:
-            return None
+            return None, None
         root = numbering_part.element
-        abstract_id: str | None = None
+        target_num = None
         for num in root.findall(f"{{{_NS_W}}}num"):
             if num.get(f"{{{_NS_W}}}numId") == str(num_id):
-                ab = num.find(f"{{{_NS_W}}}abstractNumId")
-                if ab is not None:
-                    abstract_id = ab.get(f"{{{_NS_W}}}val")
+                target_num = num
                 break
-        if abstract_id is None:
-            return None
-        for ab_el in root.findall(f"{{{_NS_W}}}abstractNum"):
-            if ab_el.get(f"{{{_NS_W}}}abstractNumId") == abstract_id:
-                target_lvl = None
-                for lvl in ab_el.findall(f"{{{_NS_W}}}lvl"):
-                    if lvl.get(f"{{{_NS_W}}}ilvl") == str(level):
-                        target_lvl = lvl
-                        break
-                if target_lvl is None:
-                    target_lvl = ab_el.find(f"{{{_NS_W}}}lvl")
-                if target_lvl is not None:
-                    fmt = target_lvl.find(f"{{{_NS_W}}}numFmt")
-                    if fmt is not None:
-                        val = (fmt.get(f"{{{_NS_W}}}val") or "").lower()
-                        if val == "bullet":
-                            return False
-                        if val in ("decimal", "lowerletter", "upperletter", "lowerroman", "upperroman", "russianlower", "russianupper"):
-                            return True
-                        if val == "none":
-                            return None
+        if target_num is None:
+            return None, None
+
+        start_override: int | None = None
+        lvl_override_lvl = None
+        for ov in target_num.findall(f"{{{_NS_W}}}lvlOverride"):
+            if ov.get(f"{{{_NS_W}}}ilvl") == str(level):
+                so = ov.find(f"{{{_NS_W}}}startOverride")
+                if so is not None and so.get(f"{{{_NS_W}}}val") is not None:
+                    try:
+                        start_override = int(so.get(f"{{{_NS_W}}}val"))
+                    except ValueError:
+                        pass
+                cand_lvl = ov.find(f"{{{_NS_W}}}lvl")
+                if cand_lvl is not None:
+                    lvl_override_lvl = cand_lvl
+                break
+
+        target_lvl = lvl_override_lvl
+        if target_lvl is None:
+            ab = target_num.find(f"{{{_NS_W}}}abstractNumId")
+            abstract_id = ab.get(f"{{{_NS_W}}}val") if ab is not None else None
+            if abstract_id is None:
+                return None, start_override
+            for ab_el in root.findall(f"{{{_NS_W}}}abstractNum"):
+                if ab_el.get(f"{{{_NS_W}}}abstractNumId") == abstract_id:
+                    for lvl in ab_el.findall(f"{{{_NS_W}}}lvl"):
+                        if lvl.get(f"{{{_NS_W}}}ilvl") == str(level):
+                            target_lvl = lvl
+                            break
+                    if target_lvl is None:
+                        target_lvl = ab_el.find(f"{{{_NS_W}}}lvl")
+                    break
+
+        if target_lvl is None:
+            return None, start_override
+
+        fmt_el = target_lvl.find(f"{{{_NS_W}}}numFmt")
+        num_fmt = (fmt_el.get(f"{{{_NS_W}}}val") or "").strip().lower() if fmt_el is not None else None
+        start_val = start_override
+        if start_val is None:
+            st_el = target_lvl.find(f"{{{_NS_W}}}start")
+            if st_el is not None and st_el.get(f"{{{_NS_W}}}val") is not None:
+                try:
+                    start_val = int(st_el.get(f"{{{_NS_W}}}val"))
+                except ValueError:
+                    start_val = None
+        return num_fmt, start_val
     except Exception:  # noqa: BLE001
-        return None
-    return None
+        return None, None
+
+
+def _get_list_info(
+    paragraph: Paragraph, doc: DocumentType
+) -> tuple[bool, bool, int, str | None, int | None]:
+    """Вернуть ``(is_list, is_ordered, level_0_based, num_id, start_val)`` строго по ``numbering.xml``.
+
+    Стиль ``List Paragraph`` (``Абзац списка``) и наличие ``<w:numPr>`` с ``numId="0"``
+    или ``numFmt="none"`` НЕ считаются списком.
+    """
+    num_id, level = _resolve_effective_num_pr(paragraph)
+    if num_id is None:
+        return False, False, 0, None, None
+
+    num_fmt, start_val = _lookup_numbering_level(doc, num_id, level)
+    if not num_fmt or num_fmt == "none":
+        return False, False, 0, None, None
+    if num_fmt == "bullet":
+        return True, False, level, num_id, start_val
+    if num_fmt in _ORDERED_NUM_FMTS:
+        return True, True, level, num_id, start_val
+    return False, False, 0, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +959,23 @@ def _is_monospace_font(font_name: str | None) -> bool:
     return low in MONOSPACE_FONTS or "mono" in low or "courier" in low
 
 
+def _read_xml_paragraph_text(p_el: etree._Element) -> str:
+    """Извлечь текст из ``<w:p>`` с конвертацией ``<w:br/>``/``<w:cr/>`` в ``\\n`` и ``<w:tab/>`` в пробелы."""
+    buf: list[str] = []
+    for child in p_el.iter():
+        ln = etree.QName(child).localname
+        ns = etree.QName(child).namespace
+        if ns != _NS_W:
+            continue
+        if ln == "t":
+            buf.append(child.text or "")
+        elif ln == "tab":
+            buf.append("    ")
+        elif ln in ("br", "cr"):
+            buf.append("\n")
+    return "".join(buf)
+
+
 def _extract_table_grid_info(tbl: Table) -> tuple[list[list[str]], bool, bool, bool]:
     """Вернуть ``(rows, has_merged_cells, has_nested_tables, is_1x1_code_box)``."""
     tbl_el = tbl._tbl
@@ -881,14 +1000,7 @@ def _extract_table_grid_info(tbl: Table) -> tuple[list[list[str]], bool, bool, b
                 if vm is not None:
                     has_merged = True
             # Собираем текст всех абзацев внутри ячейки
-            p_texts: list[str] = []
-            for p_el in tc.findall(f"{{{_NS_W}}}p"):
-                t = "".join(
-                    (el.text or "")
-                    for el in p_el.iter()
-                    if etree.QName(el).localname == "t" and etree.QName(el).namespace == _NS_W
-                )
-                p_texts.append(t)
+            p_texts: list[str] = [_read_xml_paragraph_text(p_el) for p_el in tc.findall(f"{{{_NS_W}}}p")]
             cell_text = " ".join(s.strip() for s in p_texts if s.strip())
             row_cells.append(cell_text)
         rows_data.append(row_cells)
@@ -937,23 +1049,8 @@ def _extract_code_box_text(tbl: Table) -> str:
     tc = tbl_el.find(f"{{{_NS_W}}}tr/{{{_NS_W}}}tc")
     if tc is None:
         return ""
-    lines: list[str] = []
-    for p_el in tc.findall(f"{{{_NS_W}}}p"):
-        buf: list[str] = []
-        for child in p_el.iter():
-            ln = etree.QName(child).localname
-            ns = etree.QName(child).namespace
-            if ns != _NS_W:
-                continue
-            if ln == "t":
-                buf.append(child.text or "")
-            elif ln == "tab":
-                buf.append("    ")
-            elif ln in ("br", "cr"):
-                buf.append("\n")
-        lines.append("".join(buf))
-    text = "\n".join(lines).rstrip("\n")
-    return text
+    lines = [_read_xml_paragraph_text(p_el) for p_el in tc.findall(f"{{{_NS_W}}}p")]
+    return "\n".join(lines).rstrip("\n")
 
 
 def _inspect_table_style_deviations(
@@ -1233,6 +1330,16 @@ def import_docx_for_gost(
     in_toc = False
     in_references = False
     pending_caption: tuple[str, str, str] | None = None  # (kind, number, text)
+    cur_h1 = 0
+    cur_h2 = 0
+    cur_h3 = 0
+    active_list_num_id: str | None = None
+    list_counters: dict[int, int] = {}
+
+    def _reset_list_state() -> None:
+        nonlocal active_list_num_id
+        active_list_num_id = None
+        list_counters.clear()
 
     idx = skip_until_idx
     while idx < len(items):
@@ -1251,6 +1358,7 @@ def import_docx_for_gost(
                 continue
 
             if is_code_box:
+                _reset_list_state()
                 listing_counter += 1
                 code_text = _extract_code_box_text(el)
                 cap_title = ""
@@ -1263,7 +1371,7 @@ def import_docx_for_gost(
                 _ensure_blank_line()
                 cap_line = _emit_line(f"Листинг {listing_counter} – {cap_title}")
                 _emit_line("```")
-                for cline in code_text.splitlines():
+                for cline in code_text.split("\n"):
                     _emit_line(cline)
                 _emit_line("```")
                 _ensure_blank_line()
@@ -1281,6 +1389,7 @@ def import_docx_for_gost(
                 continue
 
             # Обычная таблица
+            _reset_list_state()
             table_counter += 1
             cap_title = ""
             if pending_caption and pending_caption[0] == "Таблица":
@@ -1383,6 +1492,7 @@ def import_docx_for_gost(
 
         # Встроенные / плавающие изображения
         if images:
+            _reset_list_state()
             # Ищем подпись: сначала смотрим следующий абзац, если текущий не содержит подписи
             fig_caption_text = ""
             if idx < len(items) and isinstance(items[idx], Paragraph):
@@ -1459,6 +1569,7 @@ def import_docx_for_gost(
                 markdown_line=_cur_line(),
             )
             if first_is_block and not re.sub(r"\$[^$]*\$", "", text).strip():
+                _reset_list_state()
                 _ensure_blank_line()
                 _emit_line(f"$${formulas[0][0]}$$")
                 _ensure_blank_line()
@@ -1496,6 +1607,7 @@ def import_docx_for_gost(
                 in_toc = True
                 continue
             in_references = sp_kind == "references"
+            _reset_list_state()
             _ensure_blank_line()
             line_no = _emit_line(f"## {canonical_title}")
             _ensure_blank_line()
@@ -1520,14 +1632,22 @@ def import_docx_for_gost(
                 )
             continue
 
-        # --- Заголовки 1 / 2 / 3 ---
+        # --- Заголовки 1 / 2 / 3 (строго до списков, включая outlineLvl и автонумерацию) ---
         heading_level: int | None = None
+        is_structural_heading = False
+        outline_lvl = _effective_outline_level(p)
         if st_low in _HEADING1_STYLES or st_low in _SPECIAL_SECTION_STYLES:
             heading_level = 1
+            is_structural_heading = True
         elif st_low in _HEADING2_STYLES:
             heading_level = 2
+            is_structural_heading = True
         elif st_low in _HEADING3_STYLES:
             heading_level = 3
+            is_structural_heading = True
+        elif outline_lvl in (0, 1, 2):
+            heading_level = outline_lvl + 1
+            is_structural_heading = True
         elif finfo["all_bold"] or (finfo["size"] is not None and finfo["size"] >= target_fs + 1.5):
             if _NUMERIC_H3_RE.match(plain_text) and len(plain_text) < 120:
                 heading_level = 3
@@ -1538,6 +1658,7 @@ def import_docx_for_gost(
 
         if heading_level is not None:
             in_references = False
+            _reset_list_state()
             h_before_notes: list[str] = []
             cleaned = plain_text.strip()
             number = ""
@@ -1551,16 +1672,42 @@ def import_docx_for_gost(
                 if punct:
                     h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
                 heading_level = 3
+                parts_n = number.split(".")
+                if len(parts_n) >= 3:
+                    cur_h1, cur_h2, cur_h3 = int(parts_n[0]), int(parts_n[1]), int(parts_n[2])
             elif mh2:
                 number, punct, title_body = mh2.group(1), mh2.group(2), mh2.group(3)
                 if punct:
                     h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
                 heading_level = 2
+                parts_n = number.split(".")
+                cur_h1, cur_h2, cur_h3 = int(parts_n[0]), int(parts_n[1]), 0
             elif mh1:
                 number, punct, title_body = mh1.group(1), mh1.group(2), mh1.group(3)
                 if punct:
                     h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
                 heading_level = 1
+                cur_h1, cur_h2, cur_h3 = int(number), 0, 0
+            elif is_structural_heading:
+                # Восстанавливаем сквозную нумерацию для автонумерованных заголовков Word (w:numPr без цифр в тексте)
+                if heading_level == 1:
+                    cur_h1 += 1
+                    cur_h2 = 0
+                    cur_h3 = 0
+                    number = str(cur_h1)
+                elif heading_level == 2:
+                    if cur_h1 == 0:
+                        cur_h1 = 1
+                    cur_h2 += 1
+                    cur_h3 = 0
+                    number = f"{cur_h1}.{cur_h2}"
+                else:
+                    if cur_h1 == 0:
+                        cur_h1 = 1
+                    if cur_h2 == 0:
+                        cur_h2 = 1
+                    cur_h3 += 1
+                    number = f"{cur_h1}.{cur_h2}.{cur_h3}"
 
             if title_body.endswith("."):
                 h_before_notes.append("точка в конце названия заголовка")
@@ -1617,22 +1764,52 @@ def import_docx_for_gost(
             stats["references"] += 1
             continue
 
-        # --- Списки (XML numPr / стиль / текстовый маркер) ---
-        is_list, is_ordered, list_level = _get_list_info(p, doc)
+        # --- Списки (строго по numbering.xml или явному текстовому маркеру) ---
+        is_list, is_ordered, list_level, list_num_id, list_start_val = _get_list_info(p, doc)
         list_item_text = text
+        explicit_text_num: int | None = None
         if not is_list:
             bm_ord = _PLAIN_NUMBERED_RE.match(text)
             bm_bul = _PLAIN_BULLET_RE.match(text)
             if bm_ord and bm_ord.group(2) == ")":
                 is_list, is_ordered, list_level = True, True, 0
                 list_item_text = bm_ord.group(3)
+                explicit_text_num = int(bm_ord.group(1))
+                list_num_id = "__text_ordered__"
             elif bm_bul:
                 is_list, is_ordered, list_level = True, False, 0
                 list_item_text = bm_bul.group(2)
+                list_num_id = "__text_bullet__"
 
         if is_list:
-            indent_prefix = "  " if list_level >= 1 else ""
-            marker = "1." if is_ordered else "-"
+            eff_level = 1 if list_level >= 1 else 0
+            indent_prefix = "    " if eff_level >= 1 else ""
+            if is_ordered:
+                if eff_level == 0 and list_num_id != active_list_num_id:
+                    list_counters.clear()
+                    active_list_num_id = list_num_id
+                    if list_start_val is not None and list_start_val > 0:
+                        list_counters[0] = list_start_val - 1
+                elif eff_level >= 1 and list_counters.get(eff_level) is None and list_start_val is not None and list_start_val > 0:
+                    list_counters[eff_level] = list_start_val - 1
+
+                if explicit_text_num is not None:
+                    item_num = explicit_text_num
+                    list_counters[eff_level] = item_num
+                else:
+                    item_num = list_counters.get(eff_level, 0) + 1
+                    list_counters[eff_level] = item_num
+
+                if eff_level == 0:
+                    list_counters.pop(1, None)
+                marker = f"{item_num}."
+            else:
+                if eff_level == 0:
+                    if list_num_id != active_list_num_id:
+                        list_counters.clear()
+                        active_list_num_id = list_num_id
+                marker = "-"
+
             line_no = _emit_line(f"{indent_prefix}{marker} {list_item_text}")
             stats["lists"] += 1
 
@@ -1651,13 +1828,14 @@ def import_docx_for_gost(
                     list_item_text,
                     "; ".join(list_issues),
                     f"Times New Roman {target_fs} пт, интервал 1.5, "
-                    f"уровень {list_level + 1} (красная строка {'2.5' if list_level >= 1 else '1.25'} см)",
+                    f"уровень {eff_level + 1} (красная строка {'2.5' if eff_level >= 1 else '1.25'} см)",
                     severity="fixed",
                     markdown_line=line_no,
                 )
             continue
 
         # --- Обычный абзац ---
+        _reset_list_state()
         # Если до этого была «осиротевшая» подпись без таблицы/листинга — возвращаем её в текст
         if pending_caption is not None:
             pk, pn, pt = pending_caption

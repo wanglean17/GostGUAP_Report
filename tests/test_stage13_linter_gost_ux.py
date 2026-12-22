@@ -361,3 +361,23 @@ def test_main_window_dirty_autosave_and_undoable_autofix(qapp, tmp_path: Path):
     finally:
         win.set_dirty(False)
         win.close()
+
+
+def test_linter_preserves_space_before_file_extensions():
+    """Пробел перед расширением файла (.exe, .assets, .ress, .docx, .venv) не должен удаляться."""
+    src = (
+        "## 1 Файлы\n\n"
+        "Нужен файл с расширением .exe и контейнеры .assets и .ress , а также .docx и .venv .\n"
+    )
+    issues = lint_markdown_report(src)
+    fixed, _ = apply_safe_typography_fixes(src)
+    assert "расширением .exe" in fixed
+    assert "контейнеры .assets" in fixed
+    assert "и .ress," in fixed
+    assert "также .docx" in fixed
+    assert "и .venv." in fixed
+    assert "расширением.exe" not in fixed
+    assert "контейнеры.assets" not in fixed
+    assert ".ress ," not in fixed
+    assert ".venv ." not in fixed
+    assert any(i.rule_id == "typography" and "(2)" in i.message for i in issues)

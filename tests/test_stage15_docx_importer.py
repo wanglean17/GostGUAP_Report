@@ -51,6 +51,55 @@ def _add_custom_style(doc: DocxDocument, name: str, base: str = "Normal") -> Non
         st.base_style = doc.styles[base]
 
 
+def _set_paragraph_num_pr(paragraph, num_id: str, ilvl: int = 0) -> None:
+    ppr = paragraph._p.get_or_add_pPr()
+    existing = ppr.find(qn("w:numPr"))
+    if existing is not None:
+        ppr.remove(existing)
+    num_pr = parse_xml(
+        f'<w:numPr {nsdecls("w")}>'
+        f'  <w:ilvl w:val="{ilvl}"/>'
+        f'  <w:numId w:val="{num_id}"/>'
+        f"</w:numPr>"
+    )
+    ppr.append(num_pr)
+
+
+def _add_custom_numbering(
+    doc: DocxDocument,
+    abstract_id: int,
+    num_id: int,
+    levels: list[tuple[int, str, int]],
+) -> None:
+    """Добавить определение списка ``(ilvl, numFmt, start)`` в ``numbering.xml``."""
+    np_el = doc.part.numbering_part.element
+    lvl_xml = "".join(
+        f'<w:lvl w:ilvl="{ilvl}">'
+        f'  <w:start w:val="{start}"/>'
+        f'  <w:numFmt w:val="{num_fmt}"/>'
+        f'  <w:lvlText w:val="{"•" if num_fmt == "bullet" else f"%{ilvl + 1}."}"/>'
+        f"</w:lvl>"
+        for ilvl, num_fmt, start in levels
+    )
+    ab_el = parse_xml(
+        f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{abstract_id}">'
+        f"{lvl_xml}"
+        f"</w:abstractNum>"
+    )
+    num_el = parse_xml(
+        f'<w:num {nsdecls("w")} w:numId="{num_id}">'
+        f'  <w:abstractNumId w:val="{abstract_id}"/>'
+        f"</w:num>"
+    )
+    # В OOXML abstractNum должен идти перед num
+    first_num = np_el.find(qn("w:num"))
+    if first_num is not None:
+        first_num.addprevious(ab_el)
+    else:
+        np_el.append(ab_el)
+    np_el.append(num_el)
+
+
 def _append_omml_formula(paragraph) -> None:
     omml = parse_xml(
         f'<m:oMathPara {nsdecls("m", "w")}>'
@@ -177,6 +226,15 @@ def test_standard_and_guap_styles_recognition(tmp_path: Path) -> None:
     _add_custom_style(doc, "Основной текст")
     _add_custom_style(doc, "Список маркированный")
     _add_custom_style(doc, "Структурный элемент (содержание)")
+    _add_custom_numbering(doc, abstract_id=900, num_id=900, levels=[(0, "bullet", 1)])
+    guap_bullet_style = doc.styles["Список маркированный"].element
+    guap_ppr = guap_bullet_style.find(qn("w:pPr"))
+    if guap_ppr is None:
+        guap_ppr = parse_xml(f'<w:pPr {nsdecls("w")}/>')
+        guap_bullet_style.append(guap_ppr)
+    guap_ppr.append(
+        parse_xml(f'<w:numPr {nsdecls("w")}><w:ilvl w:val="0"/><w:numId w:val="900"/></w:numPr>')
+    )
 
     doc.add_paragraph("1 Постановка задачи", style="Заголовок раздела")
     doc.add_paragraph("1.1 Цель работы", style="Заголовок подраздела")
@@ -437,3 +495,147 @@ def test_dialog_and_main_window_integration_smoke(tmp_path: Path) -> None:
     assert jumped and jumped[0] >= 1
 
     win.close()
+
+
+def test_list_paragraph_with_numid_zero_or_none_fmt_is_plain_paragraph(tmp_path: Path) -> None:
+    """Стиль List Paragraph с numId='0' или numFmt='none' НЕ должен превращаться в список."""
+    doc = DocxDocument()
+    _add_custom_numbering(doc, abstract_id=910, num_id=910, levels=[(0, "none", 1)])
+
+    doc.add_heading("1 Теория", level=1)
+    p1 = doc.add_paragraph("Обычный абзац со стилем List Paragraph без numPr.", style="List Paragraph")
+    p2 = doc.add_paragraph("Обычный абзац со стилем List Paragraph и numId=0.", style="List Paragraph")
+    _set_paragraph_num_pr(p2, "0", 0)
+    p3 = doc.add_paragraph("Обычный абзац с numFmt=none.", style="List Paragraph")
+    _set_paragraph_num_pr(p3, "910", 0)
+    # А вот текстовый маркер со скобкой должен распознаться как список
+    doc.add_paragraph("•\tРеальный маркер в тексте")
+    doc.add_paragraph("1)\tПервый текстовый пункт")
+
+    docx_path = tmp_path / "false_list_paragraph.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    assert "- Обычный абзац со стилем List Paragraph без numPr." not in res.markdown
+    assert "- Обычный абзац со стилем List Paragraph и numId=0." not in res.markdown
+    assert "- Обычный абзац с numFmt=none." not in res.markdown
+    assert "Обычный абзац со стилем List Paragraph без numPr." in res.markdown
+    assert "Обычный абзац со стилем List Paragraph и numId=0." in res.markdown
+    assert "Обычный абзац с numFmt=none." in res.markdown
+    assert "- Реальный маркер в тексте" in res.markdown
+    assert "1. Первый текстовый пункт" in res.markdown
+    assert res.stats["lists"] == 2
+    assert res.stats["paragraphs"] == 3
+
+
+def test_autonumbered_headings_priority_over_lists(tmp_path: Path) -> None:
+    """Автонумерованные Heading 1/2 и outlineLvl с numPr должны стать ## 1, ## 2, ### 2.1."""
+    doc = DocxDocument()
+    _add_custom_numbering(
+        doc,
+        abstract_id=920,
+        num_id=920,
+        levels=[(0, "decimal", 1), (1, "decimal", 1)],
+    )
+
+    h1 = doc.add_paragraph("Введение в тему", style="Heading 1")
+    _set_paragraph_num_pr(h1, "920", 0)
+
+    h2 = doc.add_paragraph("Основная часть", style="Heading 1")
+    _set_paragraph_num_pr(h2, "920", 0)
+
+    h21 = doc.add_paragraph("Архитектура решения", style="Heading 2")
+    _set_paragraph_num_pr(h21, "920", 1)
+
+    h22 = doc.add_paragraph("Тестирование", style="Normal")
+    h22._p.get_or_add_pPr().append(parse_xml(f'<w:outlineLvl {nsdecls("w")} w:val="1"/>'))
+    _set_paragraph_num_pr(h22, "920", 1)
+
+    concl = doc.add_paragraph("Выводы", style="Heading 1")
+    _set_paragraph_num_pr(concl, "920", 0)
+
+    docx_path = tmp_path / "autonum_headings.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    assert "## 1 Введение в тему" in res.markdown
+    assert "## 2 Основная часть" in res.markdown
+    assert "### 2.1 Архитектура решения" in res.markdown
+    assert "### 2.2 Тестирование" in res.markdown
+    assert "## Выводы" in res.markdown
+    assert res.stats["lists"] == 0
+
+
+def test_sequential_ordered_list_with_nested_bullets_roundtrip(tmp_path: Path) -> None:
+    """Нумерованный список 1..4 с вложенными ilvl=1 подпунктами под пунктом 2."""
+    doc = DocxDocument()
+    _add_custom_numbering(
+        doc,
+        abstract_id=930,
+        num_id=930,
+        levels=[(0, "decimal", 1), (1, "bullet", 1)],
+    )
+
+    doc.add_heading("1 Ход работы", level=1)
+    for text, ilvl in (
+        ("Первый шаг", 0),
+        ("Второй шаг", 0),
+        ("Подпункт А", 1),
+        ("Подпункт Б", 1),
+        ("Третий шаг", 0),
+        ("Четвёртый шаг", 0),
+    ):
+        p = doc.add_paragraph(text, style="List Paragraph")
+        _set_paragraph_num_pr(p, "930", ilvl)
+
+    docx_path = tmp_path / "nested_list.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    expected_block = "\n".join(
+        [
+            "1. Первый шаг",
+            "2. Второй шаг",
+            "    - Подпункт А",
+            "    - Подпункт Б",
+            "3. Третий шаг",
+            "4. Четвёртый шаг",
+        ]
+    )
+    assert expected_block in res.markdown
+
+    # Round-trip через parse_markdown -> build_report
+    parsed = parse_markdown(res.markdown, work_num="3")
+    parsed.document.options = ReportOptions(include_title_page=False)
+    out_docx = tmp_path / "nested_list_out.docx"
+    build_report(parsed.document, out_docx)
+
+    rebuilt = DocxDocument(str(out_docx))
+    texts = [p.text for p in rebuilt.paragraphs if p.text.strip()]
+    assert "1)\tПервый шаг" in texts
+    assert "2)\tВторой шаг" in texts
+    assert "-\tПодпункт А" in texts
+    assert "-\tПодпункт Б" in texts
+    assert "3)\tТретий шаг" in texts
+    assert "4)\tЧетвёртый шаг" in texts
+
+
+def test_code_box_preserves_w_br_line_breaks(tmp_path: Path) -> None:
+    """Листинг 1×1 с мягкими переносами <w:br/> не должен склеиваться в одну строку."""
+    doc = DocxDocument()
+    doc.add_paragraph("Листинг 1 – Пример кода")
+    tbl = doc.add_table(rows=1, cols=1)
+    p = tbl.cell(0, 0).paragraphs[0]
+    for idx, line in enumerate(("def hello():", "    x = 1", "    return x + 1")):
+        if idx > 0:
+            p._p.append(parse_xml(f'<w:r {nsdecls("w")}><w:br/></w:r>'))
+        r = p.add_run(line)
+        r.font.name = "Courier New"
+        r.font.size = Pt(10)
+
+    docx_path = tmp_path / "code_br.docx"
+    doc.save(docx_path)
+
+    res = import_docx_for_gost(docx_path, output_images_dir=tmp_path / "imgs")
+    assert "```\ndef hello():\n    x = 1\n    return x + 1\n```" in res.markdown
+    assert res.stats["code_blocks"] == 1
