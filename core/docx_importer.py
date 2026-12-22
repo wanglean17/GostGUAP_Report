@@ -1,0 +1,1881 @@
+"""Автономный импортер и ГОСТ-аудитор произвольных файлов .docx (без PySide6)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterator
+
+from docx import Document as DocxDocument
+from docx.document import Document as DocumentType
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml.ns import qn
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+from lxml import etree
+from PIL import Image
+
+from core.models import ReportOptions
+from core.paths import get_data_path
+
+# ---------------------------------------------------------------------------
+# Константы и правила ГОСТ ГУАП
+# ---------------------------------------------------------------------------
+
+DEFAULT_IMPORTED_IMAGES_DIR: Path = get_data_path("imported_images")
+
+GOST_PAGE_WIDTH_CM = 21.0
+GOST_PAGE_HEIGHT_CM = 29.7
+GOST_MARGIN_TOP_CM = 2.0
+GOST_MARGIN_BOTTOM_CM = 2.0
+GOST_MARGIN_LEFT_CM = 3.0
+GOST_MARGIN_RIGHT_CM = 1.5
+GOST_MARGIN_TOLERANCE_CM = 0.1
+GOST_PAGE_SIZE_TOLERANCE_CM = 0.3
+
+GOST_FONT_NAME = "Times New Roman"
+GOST_LINE_SPACING = 1.5
+GOST_LINE_SPACING_TOLERANCE = 0.08
+GOST_FIRST_LINE_INDENT_CM = 1.25
+GOST_INDENT_TOLERANCE_CM = 0.12
+GOST_TEXT_WIDTH_CM = 16.5
+
+MONOSPACE_FONTS = frozenset(
+    {
+        "courier new",
+        "courier",
+        "consolas",
+        "dejavu sans mono",
+        "fira code",
+        "jetbrains mono",
+        "source code pro",
+        "lucida console",
+        "menlo",
+        "monaco",
+        "cascadia code",
+        "cascadia mono",
+    }
+)
+
+AUDIT_CATEGORIES: tuple[str, ...] = (
+    "Поля и колонтитулы",
+    "Шрифты и абзацы",
+    "Заголовки",
+    "Таблицы",
+    "Рисунки",
+    "Формулы",
+    "Списки",
+    "Ссылки",
+    "Структура",
+)
+
+# --- Карты стилей (стандартные Word + официальные стили ГУАП) ---
+
+_BODY_STYLES = frozenset(
+    {
+        "normal",
+        "обычный",
+        "body text",
+        "основной текст",
+        "примечание",
+        "normal (web)",
+        "default",
+    }
+)
+_HEADING1_STYLES = frozenset(
+    {
+        "heading 1",
+        "заголовок 1",
+        "заголовок раздела",
+    }
+)
+_HEADING2_STYLES = frozenset(
+    {
+        "heading 2",
+        "заголовок 2",
+        "заголовок подраздела",
+    }
+)
+_HEADING3_STYLES = frozenset(
+    {
+        "heading 3",
+        "заголовок 3",
+        "заголовок пункта",
+    }
+)
+_SPECIAL_SECTION_STYLES = frozenset(
+    {
+        "структурный элемент (содержание)",
+        "структурный элемент (без содержания)",
+        "заголовок приложения",
+    }
+)
+_LIST_STYLES = frozenset(
+    {
+        "list paragraph",
+        "абзац списка",
+        "list bullet",
+        "list bullet 2",
+        "list bullet 3",
+        "list number",
+        "list number 2",
+        "list number 3",
+        "список нумерованный",
+        "список маркированный",
+        "список нумерованный со скобкой",
+    }
+)
+_CAPTION_STYLES = frozenset(
+    {
+        "название объекта, таблицы",
+        "рисунок",
+        "подрисуночный текст",
+        "caption",
+        "название объекта",
+    }
+)
+_TOC_STYLE_PREFIXES = ("toc", "оглавление", "содержание")
+
+# --- Регулярные выражения ---
+
+_TITLE_MARKERS_RE = re.compile(
+    r"(министерство\s+науки|минобрнауки|санкт-петербургский\s+государственный\s+университет\s+аэрокосмического|"
+    r"\bгуап\b|отч[её]т\s+о\s+выполнении|отчет\s+по\s+(?:лабораторной|практической)|"
+    r"кафедра\s+№?\s*\d+|санкт-петербург\s+20\d{2}|защищена\s+с\s+оценкой|работу\s+выполнил)",
+    re.IGNORECASE,
+)
+_TOC_TITLE_RE = re.compile(r"^\s*(?:содержание|оглавление)\s*$", re.IGNORECASE)
+_SPECIAL_TITLES_MAP: dict[str, tuple[str, str]] = {
+    "содержание": ("toc", "СОДЕРЖАНИЕ"),
+    "оглавление": ("toc", "ОГЛАВЛЕНИЕ"),
+    "введение": ("intro", "ВВЕДЕНИЕ"),
+    "заключение": ("conclusions", "ЗАКЛЮЧЕНИЕ"),
+    "выводы": ("conclusions", "Выводы"),
+    "вывод": ("conclusions", "Выводы"),
+    "список использованных источников": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+    "список литературы": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+    "список использованной литературы": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+    "библиографический список": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+    "использованные источники": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+    "литература": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
+}
+_CAPTION_LINE_RE = re.compile(
+    r"^\s*(Таблица|Рисунок|Листинг)\s+(\d+(?:\.\d+)*)?\s*(?:[–—\-:.]\s*(.*?))?\s*$",
+    re.IGNORECASE,
+)
+_NUMERIC_H1_RE = re.compile(r"^\s*(\d+)([.)]?)\s+(.+?)\s*$")
+_NUMERIC_H2_RE = re.compile(r"^\s*(\d+\.\d+)([.)]?)\s+(.+?)\s*$")
+_NUMERIC_H3_RE = re.compile(r"^\s*(\d+\.\d+\.\d+(?:\.\d+)*)([.)]?)\s+(.+?)\s*$")
+_BIB_ITEM_RE = re.compile(r"^\s*(\d+)\s*([.)])\s+(.+?)\s*$")
+_PLAIN_BULLET_RE = re.compile(r"^\s*([•\-–—*])\s+(.+?)\s*$")
+_PLAIN_NUMBERED_RE = re.compile(r"^\s*(\d+)([.)])\s+(.+?)\s*$")
+_PAGE_NUMBER_TAIL_RE = re.compile(r"^(.+?)\s*\.{2,}\s*\d+\s*$")
+_TAB_PAGE_TAIL_RE = re.compile(r"^(.+?)\t+\d+\s*$")
+_TOC_FIELD_RE = re.compile(r"\bTOC\b", re.IGNORECASE)
+_PAGE_FIELD_RE = re.compile(r"\bPAGE\b", re.IGNORECASE)
+
+_EMU_PER_CM = 360000.0
+_TWIPS_PER_CM = 566.929133858
+_NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_NS_M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_NS_WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+_NS_WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+_NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+_NS_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+_NS_V = "urn:schemas-microsoft-com:vml"
+
+_EXT_BY_CONTENT_TYPE = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/webp": ".webp",
+    "image/tiff": ".png",
+    "image/x-emf": ".png",
+    "image/x-wmf": ".png",
+}
+
+_ALIGN_LABELS = {
+    WD_ALIGN_PARAGRAPH.LEFT: "по левому краю",
+    WD_ALIGN_PARAGRAPH.CENTER: "по центру",
+    WD_ALIGN_PARAGRAPH.RIGHT: "по правому краю",
+    WD_ALIGN_PARAGRAPH.JUSTIFY: "по ширине",
+    WD_ALIGN_PARAGRAPH.DISTRIBUTE: "распределённое",
+}
+
+
+# ---------------------------------------------------------------------------
+# Структуры данных
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AuditEntry:
+    """Одна запись журнала ГОСТ-аудита («что было → к чему приводится»)."""
+
+    category: str
+    location: str
+    snippet: str
+    before: str
+    after: str
+    severity: str = "fixed"  # "fixed" | "manual"
+    markdown_line: int | None = None
+
+
+@dataclass
+class DocxImportOptions:
+    """Параметры импорта и перевёрстки готового .docx."""
+
+    skip_title_page: bool = True
+    skip_toc: bool = True
+    extract_images: bool = True
+    target_options: ReportOptions = field(default_factory=ReportOptions)
+
+
+@dataclass
+class DocxImportResult:
+    """Результат разбора .docx в Markdown, слоты рисунков и отчёт аудита."""
+
+    source_path: str
+    markdown: str
+    image_attachments: dict[str, list[str]] = field(default_factory=dict)
+    stats: dict[str, int] = field(default_factory=dict)
+    audit_entries: list[AuditEntry] = field(default_factory=list)
+    manual_review_items: list[AuditEntry] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Утилиты для OpenXML и форматирования
+# ---------------------------------------------------------------------------
+
+
+def _snippet(text: str, limit: int = 60) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _emu_to_cm(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        return float(val) / _EMU_PER_CM
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_cm(val: float | None) -> str:
+    if val is None:
+        return "не задано"
+    return f"{val:.2f}".rstrip("0").rstrip(".") + " см"
+
+
+def _iter_body_items(doc: DocumentType) -> Iterator[Paragraph | Table]:
+    """Обход дочерних ``<w:p>`` и ``<w:tbl>`` тела документа в исходном порядке."""
+    body = doc.element.body
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    for child in body:
+        if child.tag == p_tag:
+            yield Paragraph(child, doc)
+        elif child.tag == tbl_tag:
+            yield Table(child, doc)
+
+
+def _style_name(paragraph: Paragraph) -> str:
+    try:
+        name = paragraph.style.name if paragraph.style is not None else ""
+    except Exception:  # noqa: BLE001
+        name = ""
+    return (name or "").strip()
+
+
+def _style_name_low(paragraph: Paragraph) -> str:
+    return _style_name(paragraph).lower()
+
+
+def _resolve_style_chain(style: Any) -> list[Any]:
+    """Цепочка стилей от текущего до базового (без циклов)."""
+    chain: list[Any] = []
+    seen: set[int] = set()
+    cur = style
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        try:
+            cur = getattr(cur, "base_style", None)
+        except Exception:  # noqa: BLE001
+            break
+    return chain
+
+
+def _get_doc_defaults_font(doc: DocumentType) -> tuple[str | None, float | None]:
+    """Извлечь шрифт и размер из ``w:docDefaults`` (styles.xml), если заданы."""
+    font_name: str | None = None
+    font_size_pt: float | None = None
+    try:
+        styles_el = doc.styles.element
+        rpr_default = styles_el.find(f".//{{{_NS_W}}}docDefaults/{{{_NS_W}}}rPrDefault/{{{_NS_W}}}rPr")
+        if rpr_default is not None:
+            rfonts = rpr_default.find(f"{{{_NS_W}}}rFonts")
+            if rfonts is not None:
+                font_name = (
+                    rfonts.get(f"{{{_NS_W}}}ascii")
+                    or rfonts.get(f"{{{_NS_W}}}hAnsi")
+                    or rfonts.get(f"{{{_NS_W}}}cs")
+                )
+            sz = rpr_default.find(f"{{{_NS_W}}}sz")
+            if sz is not None and sz.get(f"{{{_NS_W}}}val"):
+                font_size_pt = int(sz.get(f"{{{_NS_W}}}val")) / 2.0
+    except Exception:  # noqa: BLE001
+        pass
+    return font_name, font_size_pt
+
+
+def _effective_run_font_name(
+    run: Any, paragraph: Paragraph, default_font: str | None
+) -> str | None:
+    if run.font.name:
+        return str(run.font.name)
+    rpr = run._r.find(f"{{{_NS_W}}}rPr")
+    if rpr is not None:
+        rfonts = rpr.find(f"{{{_NS_W}}}rFonts")
+        if rfonts is not None:
+            fn = (
+                rfonts.get(f"{{{_NS_W}}}ascii")
+                or rfonts.get(f"{{{_NS_W}}}hAnsi")
+                or rfonts.get(f"{{{_NS_W}}}cs")
+            )
+            if fn:
+                return str(fn)
+    for st in _resolve_style_chain(paragraph.style):
+        try:
+            if st.font is not None and st.font.name:
+                return str(st.font.name)
+        except Exception:  # noqa: BLE001
+            continue
+    return default_font
+
+
+def _effective_run_font_size(
+    run: Any, paragraph: Paragraph, default_size: float | None
+) -> float | None:
+    if run.font.size is not None:
+        try:
+            return float(run.font.size.pt)
+        except Exception:  # noqa: BLE001
+            pass
+    for st in _resolve_style_chain(paragraph.style):
+        try:
+            if st.font is not None and st.font.size is not None:
+                return float(st.font.size.pt)
+        except Exception:  # noqa: BLE001
+            continue
+    return default_size
+
+
+def _effective_paragraph_format(paragraph: Paragraph) -> dict[str, Any]:
+    """Собрать эффективные параметры форматирования абзаца с учётом наследования стилей."""
+    alignment = paragraph.alignment
+    line_spacing = paragraph.paragraph_format.line_spacing
+    first_line_indent = paragraph.paragraph_format.first_line_indent
+    left_indent = paragraph.paragraph_format.left_indent
+    space_before = paragraph.paragraph_format.space_before
+    space_after = paragraph.paragraph_format.space_after
+
+    for st in _resolve_style_chain(paragraph.style):
+        pf = getattr(st, "paragraph_format", None)
+        if pf is None:
+            continue
+        if alignment is None and pf.alignment is not None:
+            alignment = pf.alignment
+        if line_spacing is None and pf.line_spacing is not None:
+            line_spacing = pf.line_spacing
+        if first_line_indent is None and pf.first_line_indent is not None:
+            first_line_indent = pf.first_line_indent
+        if left_indent is None and pf.left_indent is not None:
+            left_indent = pf.left_indent
+        if space_before is None and pf.space_before is not None:
+            space_before = pf.space_before
+        if space_after is None and pf.space_after is not None:
+            space_after = pf.space_after
+
+    # Если w:line задано в pt (Length), переведём условно для сравнения; если float — это множитель.
+    line_spacing_mult: float | None = None
+    line_spacing_pt: float | None = None
+    if isinstance(line_spacing, (int, float)):
+        # python-docx возвращает float как множитель (1.0, 1.15, 1.5), Length — как int EMU
+        if isinstance(line_spacing, float):
+            line_spacing_mult = float(line_spacing)
+        else:
+            # Length (EMU)
+            line_spacing_pt = float(line_spacing) / 12700.0
+    elif line_spacing is not None and hasattr(line_spacing, "pt"):
+        line_spacing_pt = float(line_spacing.pt)
+
+    return {
+        "alignment": alignment,
+        "line_spacing_mult": line_spacing_mult,
+        "line_spacing_pt": line_spacing_pt,
+        "first_line_indent_cm": _emu_to_cm(first_line_indent),
+        "left_indent_cm": _emu_to_cm(left_indent),
+        "space_before_pt": float(space_before.pt) if space_before is not None and hasattr(space_before, "pt") else None,
+        "space_after_pt": float(space_after.pt) if space_after is not None and hasattr(space_after, "pt") else None,
+    }
+
+
+def _effective_paragraph_fonts(
+    paragraph: Paragraph,
+    default_font: str | None,
+    default_size: float | None,
+) -> dict[str, Any]:
+    """Собрать доминирующий шрифт, размер, признаки жирного и цветного текста."""
+    fonts: list[str] = []
+    sizes: list[float] = []
+    has_bold = False
+    has_color = False
+    non_empty_runs = 0
+
+    for run in paragraph.runs:
+        txt = run.text or ""
+        if not txt.strip():
+            continue
+        non_empty_runs += 1
+        fn = _effective_run_font_name(run, paragraph, default_font)
+        if fn:
+            fonts.append(fn)
+        fs = _effective_run_font_size(run, paragraph, default_size)
+        if fs is not None:
+            sizes.append(fs)
+        if run.bold is True:
+            has_bold = True
+        try:
+            rgb = run.font.color.rgb if run.font.color is not None else None
+            if rgb is not None and str(rgb).upper() not in ("000000", "AUTO"):
+                has_color = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    if non_empty_runs == 0:
+        # Берём значения из стиля абзаца
+        for st in _resolve_style_chain(paragraph.style):
+            try:
+                if st.font.name and not fonts:
+                    fonts.append(str(st.font.name))
+                if st.font.size is not None and not sizes:
+                    sizes.append(float(st.font.size.pt))
+            except Exception:  # noqa: BLE001
+                continue
+
+    dominant_font = max(set(fonts), key=fonts.count) if fonts else (default_font or "")
+    dominant_size = max(set(sizes), key=sizes.count) if sizes else default_size
+    all_bold = non_empty_runs > 0 and all(
+        (r.bold is True) for r in paragraph.runs if (r.text or "").strip()
+    )
+    return {
+        "font": dominant_font,
+        "fonts": sorted(set(fonts)),
+        "size": dominant_size,
+        "sizes": sorted(set(sizes)),
+        "has_bold": has_bold,
+        "all_bold": all_bold,
+        "has_color": has_color,
+    }
+
+
+def _has_page_break(paragraph: Paragraph) -> bool:
+    p_el = paragraph._p
+    for br in p_el.iter(qn("w:br")):
+        if br.get(qn("w:type")) == "page":
+            return True
+    ppr = p_el.find(qn("w:pPr"))
+    if ppr is not None and ppr.find(qn("w:pageBreakBefore")) is not None:
+        el = ppr.find(qn("w:pageBreakBefore"))
+        val = el.get(qn("w:val"))
+        if val is None or val.lower() not in ("0", "false", "off"):
+            return True
+    return False
+
+
+def _has_toc_field(paragraph: Paragraph) -> bool:
+    for instr in paragraph._p.iter(qn("w:instrText")):
+        if instr.text and _TOC_FIELD_RE.search(instr.text):
+            return True
+    for fld in paragraph._p.iter(qn("w:fldSimple")):
+        instr = fld.get(qn("w:instr")) or ""
+        if _TOC_FIELD_RE.search(instr):
+            return True
+    return False
+
+
+def _get_list_info(paragraph: Paragraph, doc: DocumentType) -> tuple[bool, bool, int]:
+    """Вернуть ``(is_list, is_ordered, level_0_based)`` по ``w:numPr`` и стилю."""
+    ppr = paragraph._p.find(qn("w:pPr"))
+    num_pr = ppr.find(qn("w:numPr")) if ppr is not None else None
+
+    if num_pr is None:
+        # Проверяем стиль на numPr
+        for st in _resolve_style_chain(paragraph.style):
+            st_el = getattr(st, "element", None)
+            if st_el is not None:
+                st_ppr = st_el.find(qn("w:pPr"))
+                if st_ppr is not None:
+                    cand = st_ppr.find(qn("w:numPr"))
+                    if cand is not None:
+                        num_pr = cand
+                        break
+
+    st_low = _style_name_low(paragraph)
+    if num_pr is not None:
+        ilvl_el = num_pr.find(qn("w:ilvl"))
+        num_id_el = num_pr.find(qn("w:numId"))
+        level = 0
+        if ilvl_el is not None and ilvl_el.get(qn("w:val")):
+            try:
+                level = max(0, int(ilvl_el.get(qn("w:val"))))
+            except ValueError:
+                level = 0
+        num_id = num_id_el.get(qn("w:val")) if num_id_el is not None else None
+        if num_id == "0":
+            return False, False, 0
+
+        is_ordered = _detect_num_is_ordered(doc, num_id, level)
+        if is_ordered is None:
+            is_ordered = ("number" in st_low) or ("нумерован" in st_low)
+        return True, bool(is_ordered), level
+
+    if st_low in _LIST_STYLES or any(k in st_low for k in ("list bullet", "list number", "список марк", "список нумер")):
+        is_ordered = ("number" in st_low) or ("нумерован" in st_low)
+        level = 1 if " 2" in st_low else (2 if " 3" in st_low else 0)
+        return True, is_ordered, level
+
+    return False, False, 0
+
+
+def _detect_num_is_ordered(doc: DocumentType, num_id: str | None, level: int) -> bool | None:
+    if not num_id:
+        return None
+    try:
+        numbering_part = doc.part.numbering_part
+        if numbering_part is None:
+            return None
+        root = numbering_part.element
+        abstract_id: str | None = None
+        for num in root.findall(f"{{{_NS_W}}}num"):
+            if num.get(f"{{{_NS_W}}}numId") == str(num_id):
+                ab = num.find(f"{{{_NS_W}}}abstractNumId")
+                if ab is not None:
+                    abstract_id = ab.get(f"{{{_NS_W}}}val")
+                break
+        if abstract_id is None:
+            return None
+        for ab_el in root.findall(f"{{{_NS_W}}}abstractNum"):
+            if ab_el.get(f"{{{_NS_W}}}abstractNumId") == abstract_id:
+                target_lvl = None
+                for lvl in ab_el.findall(f"{{{_NS_W}}}lvl"):
+                    if lvl.get(f"{{{_NS_W}}}ilvl") == str(level):
+                        target_lvl = lvl
+                        break
+                if target_lvl is None:
+                    target_lvl = ab_el.find(f"{{{_NS_W}}}lvl")
+                if target_lvl is not None:
+                    fmt = target_lvl.find(f"{{{_NS_W}}}numFmt")
+                    if fmt is not None:
+                        val = (fmt.get(f"{{{_NS_W}}}val") or "").lower()
+                        if val == "bullet":
+                            return False
+                        if val in ("decimal", "lowerletter", "upperletter", "lowerroman", "upperroman", "russianlower", "russianupper"):
+                            return True
+                        if val == "none":
+                            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Преобразование OMML -> приближённый LaTeX
+# ---------------------------------------------------------------------------
+
+
+def _omml_to_latex(element: etree._Element) -> str:
+    """Рекурсивно извлечь приближённый LaTeX/текст из узла ``m:oMath`` / ``m:oMathPara``."""
+    tag = etree.QName(element).localname
+
+    if tag in ("t",):
+        return element.text or ""
+    if tag == "f":  # дробь
+        num_el = element.find(f"{{{_NS_M}}}num")
+        den_el = element.find(f"{{{_NS_M}}}den")
+        num = _omml_to_latex(num_el) if num_el is not None else ""
+        den = _omml_to_latex(den_el) if den_el is not None else ""
+        return f"\\frac{{{num.strip()}}}{{{den.strip()}}}"
+    if tag == "sSup":  # верхний индекс
+        e_el = element.find(f"{{{_NS_M}}}e")
+        sup_el = element.find(f"{{{_NS_M}}}sup")
+        base = _omml_to_latex(e_el) if e_el is not None else ""
+        sup = _omml_to_latex(sup_el) if sup_el is not None else ""
+        return f"{base.strip()}^{{{sup.strip()}}}"
+    if tag == "sSub":  # нижний индекс
+        e_el = element.find(f"{{{_NS_M}}}e")
+        sub_el = element.find(f"{{{_NS_M}}}sub")
+        base = _omml_to_latex(e_el) if e_el is not None else ""
+        sub = _omml_to_latex(sub_el) if sub_el is not None else ""
+        return f"{base.strip()}_{{{sub.strip()}}}"
+    if tag == "sSubSup":
+        e_el = element.find(f"{{{_NS_M}}}e")
+        sub_el = element.find(f"{{{_NS_M}}}sub")
+        sup_el = element.find(f"{{{_NS_M}}}sup")
+        base = _omml_to_latex(e_el) if e_el is not None else ""
+        sub = _omml_to_latex(sub_el) if sub_el is not None else ""
+        sup = _omml_to_latex(sup_el) if sup_el is not None else ""
+        return f"{base.strip()}_{{{sub.strip()}}}^{{{sup.strip()}}}"
+    if tag == "rad":  # корень
+        deg_el = element.find(f"{{{_NS_M}}}deg")
+        e_el = element.find(f"{{{_NS_M}}}e")
+        deg = _omml_to_latex(deg_el).strip() if deg_el is not None else ""
+        body = _omml_to_latex(e_el).strip() if e_el is not None else ""
+        if deg:
+            return f"\\sqrt[{deg}]{{{body}}}"
+        return f"\\sqrt{{{body}}}"
+    if tag == "nary":  # сумма / интеграл
+        chr_el = element.find(f"{{{_NS_M}}}naryPr/{{{_NS_M}}}chr")
+        sym = chr_el.get(f"{{{_NS_M}}}val") if chr_el is not None else "∑"
+        sym_map = {"∑": "\\sum", "∫": "\\int", "∏": "\\prod"}
+        cmd = sym_map.get(sym, sym)
+        sub_el = element.find(f"{{{_NS_M}}}sub")
+        sup_el = element.find(f"{{{_NS_M}}}sup")
+        e_el = element.find(f"{{{_NS_M}}}e")
+        sub = _omml_to_latex(sub_el).strip() if sub_el is not None else ""
+        sup = _omml_to_latex(sup_el).strip() if sup_el is not None else ""
+        body = _omml_to_latex(e_el).strip() if e_el is not None else ""
+        res = cmd
+        if sub:
+            res += f"_{{{sub}}}"
+        if sup:
+            res += f"^{{{sup}}}"
+        return f"{res} {body}".strip()
+    if tag == "d":  # скобки
+        beg_el = element.find(f"{{{_NS_M}}}dPr/{{{_NS_M}}}begChr")
+        end_el = element.find(f"{{{_NS_M}}}dPr/{{{_NS_M}}}endChr")
+        beg = beg_el.get(f"{{{_NS_M}}}val") if beg_el is not None else "("
+        end = end_el.get(f"{{{_NS_M}}}val") if end_el is not None else ")"
+        inner = "".join(_omml_to_latex(c) for c in element if etree.QName(c).localname == "e")
+        return f"{beg}{inner}{end}"
+    if tag in ("rPr", "ctrlPr", "fPr", "radPr", "sSupPr", "sSubPr", "sSubSupPr", "naryPr", "dPr", "oMathParaPr"):
+        return ""
+
+    return "".join(_omml_to_latex(child) for child in element)
+
+
+# ---------------------------------------------------------------------------
+# Извлечение текста абзаца с гиперссылками, формулами и картинками
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ExtractedImage:
+    embed_id: str
+    is_floating: bool  # True для wp:anchor, False для wp:inline
+
+
+def _extract_paragraph_contents(
+    paragraph: Paragraph,
+) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], list[_ExtractedImage], list[str]]:
+    """Разобрать содержимое ``<w:p>``:
+
+    Возвращает:
+    - ``text``: собранный текст с ``[текст](url)`` и инлайн ``$...$`` формулами;
+    - ``formulas``: список ``(latex, is_block)``;
+    - ``hyperlinks``: список ``(display_text, url)``;
+    - ``images``: список ``_ExtractedImage``;
+    - ``risky_objects``: список описаний непереносимых объектов (надпись, диаграмма, SmartArt, сноска).
+    """
+    p_el = paragraph._p
+    part = paragraph.part
+    parts: list[str] = []
+    formulas: list[tuple[str, bool]] = []
+    hyperlinks: list[tuple[str, str]] = []
+    images: list[_ExtractedImage] = []
+    risky_objects: list[str] = []
+    seen_risky: set[str] = set()
+
+    def _add_risky(label: str) -> None:
+        if label not in seen_risky:
+            seen_risky.add(label)
+            risky_objects.append(label)
+
+    def _read_run_text(r_el: etree._Element) -> str:
+        buf: list[str] = []
+        for child in r_el:
+            ln = etree.QName(child).localname
+            if ln == "t":
+                buf.append(child.text or "")
+            elif ln == "tab":
+                buf.append("\t")
+            elif ln == "br":
+                if child.get(qn("w:type")) != "page":
+                    buf.append("\n")
+            elif ln == "cr":
+                buf.append("\n")
+            elif ln == "drawing":
+                _inspect_drawing(child)
+            elif ln == "pict":
+                _inspect_pict(child)
+            elif ln in ("footnoteReference", "endnoteReference"):
+                _add_risky("сноска")
+        return "".join(buf)
+
+    def _inspect_drawing(drawing_el: etree._Element) -> None:
+        is_floating = drawing_el.find(f"{{{_NS_WP}}}anchor") is not None
+        # Надпись / текстовое поле внутри фигуры
+        if (
+            drawing_el.find(f".//{{{_NS_WPS}}}txbx") is not None
+            or drawing_el.find(f".//{{{_NS_W}}}txbxContent") is not None
+        ):
+            _add_risky("надпись/текстовое поле (TextBox)")
+        if drawing_el.find(f".//{{{_NS_C}}}chart") is not None:
+            _add_risky("диаграмма Word (Chart)")
+        if drawing_el.find(f".//{{{_NS_DGM}}}relIds") is not None:
+            _add_risky("объект SmartArt")
+        for blip in drawing_el.iter(f"{{{_NS_A}}}blip"):
+            embed = blip.get(f"{{{_NS_R}}}embed")
+            if embed:
+                images.append(_ExtractedImage(embed_id=embed, is_floating=is_floating))
+
+    def _inspect_pict(pict_el: etree._Element) -> None:
+        if pict_el.find(f".//{{{_NS_W}}}txbxContent") is not None:
+            _add_risky("надпись/текстовое поле (VML TextBox)")
+        for imgdata in pict_el.iter(f"{{{_NS_V}}}imagedata"):
+            embed = imgdata.get(f"{{{_NS_R}}}id")
+            if embed:
+                images.append(_ExtractedImage(embed_id=embed, is_floating=False))
+
+    for child in p_el:
+        tag = etree.QName(child).localname
+        ns = etree.QName(child).namespace
+
+        if tag == "r" and ns == _NS_W:
+            parts.append(_read_run_text(child))
+        elif tag == "hyperlink" and ns == _NS_W:
+            r_id = child.get(f"{{{_NS_R}}}id")
+            anchor = child.get(f"{{{_NS_W}}}anchor")
+            link_text = "".join(_read_run_text(r) for r in child.findall(f"{{{_NS_W}}}r")).strip()
+            url = ""
+            if r_id and r_id in part.rels:
+                rel = part.rels[r_id]
+                url = str(getattr(rel, "target_ref", "") or "")
+            elif anchor:
+                url = f"#{anchor}"
+            if url:
+                hyperlinks.append((link_text, url))
+                if not link_text or link_text == url:
+                    parts.append(url)
+                else:
+                    parts.append(f"[{link_text}]({url})")
+            elif link_text:
+                parts.append(link_text)
+        elif tag == "oMathPara" and ns == _NS_M:
+            latex = _omml_to_latex(child).strip()
+            if latex:
+                formulas.append((latex, True))
+                parts.append(f"$${latex}$$")
+        elif tag == "oMath" and ns == _NS_M:
+            latex = _omml_to_latex(child).strip()
+            if latex:
+                formulas.append((latex, False))
+                parts.append(f"${latex}$")
+        elif tag in ("ins", "smartTag", "sdtContent") and ns == _NS_W:
+            for r in child.iter(f"{{{_NS_W}}}r"):
+                parts.append(_read_run_text(r))
+
+    text = "".join(parts)
+    # Дополнительно ловим текстовые поля, оказавшиеся на уровне sdt/alternateContent
+    if p_el.find(f".//{{{_NS_W}}}txbxContent") is not None or p_el.find(f".//{{{_NS_WPS}}}txbx") is not None:
+        _add_risky("надпись/текстовое поле (TextBox)")
+    if p_el.find(f".//{{{_NS_C}}}chart") is not None:
+        _add_risky("диаграмма Word (Chart)")
+    if p_el.find(f".//{{{_NS_DGM}}}relIds") is not None:
+        _add_risky("объект SmartArt")
+
+    return text, formulas, hyperlinks, images, risky_objects
+
+
+# ---------------------------------------------------------------------------
+# Извлечение изображений
+# ---------------------------------------------------------------------------
+
+
+def _save_image_blob(
+    blob: bytes,
+    content_type: str,
+    target_dir: Path,
+    stem_prefix: str,
+    fig_index: int,
+) -> Path | None:
+    """Сохранить бинарные данные изображения в ``target_dir`` с уникальным именем."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha1(blob).hexdigest()[:8]
+    ext = _EXT_BY_CONTENT_TYPE.get((content_type or "").lower(), ".png")
+
+    # Проверяем и при необходимости конвертируем редкие форматы в PNG
+    data_to_write = blob
+    if content_type.lower() in ("image/tiff", "image/x-emf", "image/x-wmf", "image/bmp"):
+        try:
+            with Image.open(io.BytesIO(blob)) as im:
+                buf = io.BytesIO()
+                im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(buf, format="PNG")
+                data_to_write = buf.getvalue()
+                ext = ".png"
+        except Exception:  # noqa: BLE001
+            pass
+
+    safe_prefix = re.sub(r"[^A-Za-zА-Яа-я0-9_-]+", "_", stem_prefix).strip("_") or "docx"
+    filename = f"{safe_prefix}_fig{fig_index:02d}_{digest}{ext}"
+    out_path = target_dir / filename
+    if not out_path.exists():
+        out_path.write_bytes(data_to_write)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Анализ таблиц и листингов
+# ---------------------------------------------------------------------------
+
+
+def _is_monospace_font(font_name: str | None) -> bool:
+    if not font_name:
+        return False
+    low = font_name.strip().lower()
+    return low in MONOSPACE_FONTS or "mono" in low or "courier" in low
+
+
+def _extract_table_grid_info(tbl: Table) -> tuple[list[list[str]], bool, bool, bool]:
+    """Вернуть ``(rows, has_merged_cells, has_nested_tables, is_1x1_code_box)``."""
+    tbl_el = tbl._tbl
+    has_nested = tbl_el.find(f".//{{{_NS_W}}}tr/{{{_NS_W}}}tc/{{{_NS_W}}}tbl") is not None
+    has_merged = False
+
+    rows_data: list[list[str]] = []
+    tr_els = tbl_el.findall(f"{{{_NS_W}}}tr")
+    for tr in tr_els:
+        row_cells: list[str] = []
+        for tc in tr.findall(f"{{{_NS_W}}}tc"):
+            tc_pr = tc.find(f"{{{_NS_W}}}tcPr")
+            if tc_pr is not None:
+                gs = tc_pr.find(f"{{{_NS_W}}}gridSpan")
+                if gs is not None:
+                    try:
+                        if int(gs.get(f"{{{_NS_W}}}val") or "1") > 1:
+                            has_merged = True
+                    except ValueError:
+                        pass
+                vm = tc_pr.find(f"{{{_NS_W}}}vMerge")
+                if vm is not None:
+                    has_merged = True
+            # Собираем текст всех абзацев внутри ячейки
+            p_texts: list[str] = []
+            for p_el in tc.findall(f"{{{_NS_W}}}p"):
+                t = "".join(
+                    (el.text or "")
+                    for el in p_el.iter()
+                    if etree.QName(el).localname == "t" and etree.QName(el).namespace == _NS_W
+                )
+                p_texts.append(t)
+            cell_text = " ".join(s.strip() for s in p_texts if s.strip())
+            row_cells.append(cell_text)
+        rows_data.append(row_cells)
+
+    # Проверяем, является ли таблица 1×1 листингом кода
+    is_code_box = False
+    if len(tr_els) == 1 and len(rows_data) == 1 and len(rows_data[0]) == 1 and not has_nested:
+        tc = tr_els[0].find(f"{{{_NS_W}}}tc")
+        if tc is not None:
+            checked_fonts: list[str] = []
+            for p_el in tc.findall(f"{{{_NS_W}}}p"):
+                p = Paragraph(p_el, tbl._parent)
+                for r in p.runs:
+                    if not (r.text or "").strip():
+                        continue
+                    fn = r.font.name
+                    if not fn:
+                        rpr = r._r.find(f"{{{_NS_W}}}rPr")
+                        if rpr is not None:
+                            rf = rpr.find(f"{{{_NS_W}}}rFonts")
+                            if rf is not None:
+                                fn = (
+                                    rf.get(f"{{{_NS_W}}}ascii")
+                                    or rf.get(f"{{{_NS_W}}}hAnsi")
+                                    or rf.get(f"{{{_NS_W}}}cs")
+                                )
+                    if not fn:
+                        for st in _resolve_style_chain(p.style):
+                            try:
+                                if st.font and st.font.name:
+                                    fn = str(st.font.name)
+                                    break
+                            except Exception:  # noqa: BLE001
+                                continue
+                    if fn:
+                        checked_fonts.append(str(fn))
+            if checked_fonts and sum(1 for f in checked_fonts if _is_monospace_font(f)) / len(checked_fonts) >= 0.7:
+                is_code_box = True
+
+    return rows_data, has_merged, has_nested, is_code_box
+
+
+def _extract_code_box_text(tbl: Table) -> str:
+    """Извлечь текст из таблицы 1×1 с сохранением переносов строк (включая ``<w:br/>``)."""
+    tbl_el = tbl._tbl
+    tc = tbl_el.find(f"{{{_NS_W}}}tr/{{{_NS_W}}}tc")
+    if tc is None:
+        return ""
+    lines: list[str] = []
+    for p_el in tc.findall(f"{{{_NS_W}}}p"):
+        buf: list[str] = []
+        for child in p_el.iter():
+            ln = etree.QName(child).localname
+            ns = etree.QName(child).namespace
+            if ns != _NS_W:
+                continue
+            if ln == "t":
+                buf.append(child.text or "")
+            elif ln == "tab":
+                buf.append("    ")
+            elif ln in ("br", "cr"):
+                buf.append("\n")
+        lines.append("".join(buf))
+    text = "\n".join(lines).rstrip("\n")
+    return text
+
+
+def _inspect_table_style_deviations(
+    tbl: Table,
+    default_font: str | None,
+    default_size: float | None,
+    target_font_size: int,
+) -> list[str]:
+    """Собрать список обнаруженных отклонений оформления таблицы от ГОСТ."""
+    issues: list[str] = []
+    tbl_el = tbl._tbl
+    tbl_pr = tbl_el.find(f"{{{_NS_W}}}tblPr")
+
+    # 1. Ширина таблицы
+    if tbl_pr is not None:
+        tbl_w = tbl_pr.find(f"{{{_NS_W}}}tblW")
+        if tbl_w is not None:
+            w_type = (tbl_w.get(f"{{{_NS_W}}}type") or "").lower()
+            w_val = tbl_w.get(f"{{{_NS_W}}}w")
+            if w_type == "dxa" and w_val:
+                try:
+                    w_cm = int(w_val) / _TWIPS_PER_CM
+                    if abs(w_cm - GOST_TEXT_WIDTH_CM) > 0.6:
+                        issues.append(f"ширина {_fmt_cm(w_cm)} (вместо 16.5 см)")
+                except ValueError:
+                    pass
+
+        # 2. Границы таблицы
+        borders = tbl_pr.find(f"{{{_NS_W}}}tblBorders")
+        if borders is None:
+            issues.append("не заданы явные границы таблицы")
+        else:
+            missing = []
+            for side in ("top", "bottom", "left", "right", "insideH", "insideV"):
+                el = borders.find(f"{{{_NS_W}}}{side}")
+                if el is None or (el.get(f"{{{_NS_W}}}val") or "").lower() in ("none", "nil"):
+                    missing.append(side)
+            if missing:
+                issues.append("отсутствуют часть границ")
+
+    # 3. Жирная шапка / заливка ячеек / шрифт в ячейках
+    header_bold = False
+    has_shading = False
+    wrong_fonts: set[str] = set()
+    wrong_sizes: set[float] = set()
+    tr_els = tbl_el.findall(f"{{{_NS_W}}}tr")
+    for r_idx, tr in enumerate(tr_els):
+        for tc in tr.findall(f"{{{_NS_W}}}tc"):
+            tc_pr = tc.find(f"{{{_NS_W}}}tcPr")
+            if tc_pr is not None:
+                shd = tc_pr.find(f"{{{_NS_W}}}shd")
+                if shd is not None:
+                    fill = (shd.get(f"{{{_NS_W}}}fill") or "").upper()
+                    if fill and fill not in ("AUTO", "FFFFFF", "NONE"):
+                        has_shading = True
+            for p_el in tc.findall(f"{{{_NS_W}}}p"):
+                p = Paragraph(p_el, tbl._parent)
+                if not p.text.strip():
+                    continue
+                finfo = _effective_paragraph_fonts(p, default_font, default_size)
+                if r_idx == 0 and finfo["has_bold"]:
+                    header_bold = True
+                if finfo["font"] and finfo["font"].lower() != GOST_FONT_NAME.lower():
+                    wrong_fonts.add(finfo["font"])
+                if finfo["size"] is not None and abs(finfo["size"] - target_font_size) > 0.2:
+                    wrong_sizes.add(finfo["size"])
+
+    if header_bold:
+        issues.append("жирная шапка таблицы")
+    if has_shading:
+        issues.append("цветная заливка ячеек")
+    if wrong_fonts:
+        issues.append(f"шрифт в ячейках {', '.join(sorted(wrong_fonts))}")
+    if wrong_sizes:
+        sz_str = ", ".join(f"{s:g} пт" for s in sorted(wrong_sizes))
+        issues.append(f"кегль в ячейках {sz_str}")
+
+    return issues
+
+
+def _escape_md_cell(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().replace("|", "\\|")
+
+
+# ---------------------------------------------------------------------------
+# Основная функция импорта и аудита
+# ---------------------------------------------------------------------------
+
+
+def import_docx_for_gost(
+    docx_path: str | Path,
+    options: DocxImportOptions | None = None,
+    output_images_dir: str | Path | None = None,
+) -> DocxImportResult:
+    """Разобрать произвольный ``.docx``, выполнить ГОСТ-аудит и вернуть ``DocxImportResult``."""
+    src_path = Path(docx_path)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Файл .docx не найден: {src_path}")
+
+    opts = options or DocxImportOptions()
+    target = opts.target_options or ReportOptions()
+    target_fs = int(target.body_font_size) if int(target.body_font_size) in (12, 14) else 12
+    images_dir = Path(output_images_dir) if output_images_dir is not None else DEFAULT_IMPORTED_IMAGES_DIR
+    table_cap_align_label = (
+        "по левому краю" if target.table_caption_align == "left" else "по правому краю"
+    )
+
+    doc = DocxDocument(str(src_path))
+    default_font, default_size = _get_doc_defaults_font(doc)
+
+    audit_entries: list[AuditEntry] = []
+    manual_items: list[AuditEntry] = []
+    image_attachments: dict[str, list[str]] = {}
+    md_lines: list[str] = []
+
+    stats: dict[str, int] = {
+        "headings": 0,
+        "paragraphs": 0,
+        "lists": 0,
+        "tables": 0,
+        "images": 0,
+        "code_blocks": 0,
+        "formulas": 0,
+        "references": 0,
+        "fixed_issues": 0,
+        "manual_checks": 0,
+    }
+
+    def _cur_line() -> int:
+        return len(md_lines) + 1
+
+    def _emit_line(line: str = "") -> int:
+        md_lines.append(line)
+        return len(md_lines)
+
+    def _ensure_blank_line() -> None:
+        if md_lines and md_lines[-1] != "":
+            md_lines.append("")
+
+    def _add_audit(
+        category: str,
+        location: str,
+        snippet_text: str,
+        before: str,
+        after: str,
+        *,
+        severity: str = "fixed",
+        markdown_line: int | None = None,
+    ) -> None:
+        entry = AuditEntry(
+            category=category,
+            location=location,
+            snippet=_snippet(snippet_text),
+            before=before,
+            after=after,
+            severity=severity,
+            markdown_line=markdown_line,
+        )
+        if severity == "manual":
+            manual_items.append(entry)
+        else:
+            audit_entries.append(entry)
+
+    # 1. Аудит геометрии страниц и колонтитулов
+    for s_idx, section in enumerate(doc.sections, start=1):
+        w_cm = _emu_to_cm(section.page_width)
+        h_cm = _emu_to_cm(section.page_height)
+        top_cm = _emu_to_cm(section.top_margin)
+        bot_cm = _emu_to_cm(section.bottom_margin)
+        left_cm = _emu_to_cm(section.left_margin)
+        right_cm = _emu_to_cm(section.right_margin)
+
+        diffs: list[str] = []
+        if w_cm is not None and h_cm is not None:
+            if w_cm > h_cm:
+                diffs.append(f"ориентация альбомная ({_fmt_cm(w_cm)}×{_fmt_cm(h_cm)})")
+            elif abs(w_cm - GOST_PAGE_WIDTH_CM) > GOST_PAGE_SIZE_TOLERANCE_CM or abs(
+                h_cm - GOST_PAGE_HEIGHT_CM
+            ) > GOST_PAGE_SIZE_TOLERANCE_CM:
+                diffs.append(f"формат {_fmt_cm(w_cm)}×{_fmt_cm(h_cm)}")
+        margin_diffs: list[str] = []
+        if top_cm is None or abs(top_cm - GOST_MARGIN_TOP_CM) > GOST_MARGIN_TOLERANCE_CM:
+            margin_diffs.append(f"верх {_fmt_cm(top_cm)}")
+        if bot_cm is None or abs(bot_cm - GOST_MARGIN_BOTTOM_CM) > GOST_MARGIN_TOLERANCE_CM:
+            margin_diffs.append(f"низ {_fmt_cm(bot_cm)}")
+        if left_cm is None or abs(left_cm - GOST_MARGIN_LEFT_CM) > GOST_MARGIN_TOLERANCE_CM:
+            margin_diffs.append(f"лево {_fmt_cm(left_cm)}")
+        if right_cm is None or abs(right_cm - GOST_MARGIN_RIGHT_CM) > GOST_MARGIN_TOLERANCE_CM:
+            margin_diffs.append(f"право {_fmt_cm(right_cm)}")
+        if margin_diffs:
+            diffs.append("Поля: " + ", ".join(margin_diffs))
+
+        if diffs:
+            _add_audit(
+                "Поля и колонтитулы",
+                f"Страница / секция {s_idx}",
+                f"Секция {s_idx}",
+                "; ".join(diffs),
+                "A4 книжная; поля: верх 2 см, низ 2 см, лево 3 см, право 1.5 см",
+                severity="fixed",
+                markdown_line=1,
+            )
+
+        # Проверяем нумерацию страниц в нижнем колонтитуле
+        footer_xml = etree.tostring(section.footer._element, encoding="unicode") if section.footer is not None else ""
+        if not section.different_first_page_header_footer:
+            _add_audit(
+                "Поля и колонтитулы",
+                f"Страница / секция {s_idx}",
+                "Нижний колонтитул",
+                "Не включён особый колонтитул первой страницы",
+                "Титульный лист без номера, со 2-й страницы номер по центру снизу",
+                severity="fixed",
+                markdown_line=1,
+            )
+        if not _PAGE_FIELD_RE.search(footer_xml):
+            _add_audit(
+                "Поля и колонтитулы",
+                f"Страница / секция {s_idx}",
+                "Нижний колонтитул",
+                "Отсутствует поле нумерации страниц PAGE",
+                f"Поле PAGE в нижнем колонтитуле по центру (Times New Roman {target_fs} пт)",
+                severity="fixed",
+                markdown_line=1,
+            )
+
+    # 2. Обход элементов body
+    items = list(_iter_body_items(doc))
+
+    # Предварительное определение титульного листа (если включён пропуск)
+    skip_until_idx = 0
+    if opts.skip_title_page and items:
+        title_hits = 0
+        scan_limit = min(len(items), 45)
+        cut_idx: int | None = None
+        for idx in range(scan_limit):
+            el = items[idx]
+            if isinstance(el, Table):
+                tbl_text = " ".join(c for r in _extract_table_grid_info(el)[0] for c in r)
+                if _TITLE_MARKERS_RE.search(tbl_text):
+                    title_hits += 1
+                continue
+            txt = el.text.strip()
+            st_low = _style_name_low(el)
+            if _TITLE_MARKERS_RE.search(txt):
+                title_hits += 1
+            if _has_page_break(el):
+                # Если в начале страницы были маркеры титульника — пропускаем до разрыва включительно
+                cut_idx = idx + 1
+                break
+            if idx > 0 and (
+                st_low in _HEADING1_STYLES
+                or st_low in _SPECIAL_SECTION_STYLES
+                or _TOC_TITLE_RE.match(txt)
+                or txt.lower() in _SPECIAL_TITLES_MAP
+            ):
+                cut_idx = idx
+                break
+        if title_hits >= 2 and cut_idx is not None:
+            skip_until_idx = cut_idx
+            _add_audit(
+                "Структура",
+                "Начало документа (титульный лист)",
+                f"Пропущено элементов: {cut_idx}",
+                "Обнаружен встроенный титульный лист",
+                "Пропущен при импорте (титульный лист формируется из вкладки 1)",
+                severity="fixed",
+                markdown_line=1,
+            )
+
+    # Состояние парсера тела документа
+    para_counter = 0
+    table_counter = 0
+    listing_counter = 0
+    fig_counter = 0
+    bib_counter = 0
+    in_toc = False
+    in_references = False
+    pending_caption: tuple[str, str, str] | None = None  # (kind, number, text)
+
+    idx = skip_until_idx
+    while idx < len(items):
+        el = items[idx]
+        idx += 1
+
+        # ------------------------------------------------------------------
+        # ТАБЛИЦА / ЛИСТИНГ 1×1
+        # ------------------------------------------------------------------
+        if isinstance(el, Table):
+            if in_toc:
+                continue
+            rows_data, has_merged, has_nested, is_code_box = _extract_table_grid_info(el)
+            # Если в ячейках пусто — пропускаем декоративные пустые таблицы
+            if not any(cell.strip() for row in rows_data for cell in row):
+                continue
+
+            if is_code_box:
+                listing_counter += 1
+                code_text = _extract_code_box_text(el)
+                cap_title = ""
+                if pending_caption and pending_caption[0] == "Листинг":
+                    cap_title = pending_caption[2]
+                    pending_caption = None
+                else:
+                    cap_title = f"Листинг кода {listing_counter}"
+
+                _ensure_blank_line()
+                cap_line = _emit_line(f"Листинг {listing_counter} – {cap_title}")
+                _emit_line("```")
+                for cline in code_text.splitlines():
+                    _emit_line(cline)
+                _emit_line("```")
+                _ensure_blank_line()
+                stats["code_blocks"] += 1
+
+                _add_audit(
+                    "Таблицы",
+                    f"Листинг №{listing_counter}",
+                    cap_title,
+                    "Таблица 1×1 с моноширинным шрифтом",
+                    "Оформлен как листинг кода (Courier New 10 пт, интервал 1.0, подпись слева)",
+                    severity="fixed",
+                    markdown_line=cap_line,
+                )
+                continue
+
+            # Обычная таблица
+            table_counter += 1
+            cap_title = ""
+            if pending_caption and pending_caption[0] == "Таблица":
+                cap_title = pending_caption[2]
+                pending_caption = None
+            else:
+                cap_title = f"Таблица {table_counter}"
+
+            _ensure_blank_line()
+            cap_line = _emit_line(f"Таблица {table_counter} – {cap_title}")
+            # Нормализуем ширину строк
+            max_cols = max((len(r) for r in rows_data), default=0)
+            norm_rows = [r + [""] * (max_cols - len(r)) for r in rows_data]
+            if norm_rows:
+                _emit_line("| " + " | ".join(_escape_md_cell(c) for c in norm_rows[0]) + " |")
+                _emit_line("| " + " | ".join("---" for _ in range(max_cols)) + " |")
+                for row in norm_rows[1:]:
+                    _emit_line("| " + " | ".join(_escape_md_cell(c) for c in row) + " |")
+            _ensure_blank_line()
+            stats["tables"] += 1
+
+            tbl_issues = _inspect_table_style_deviations(el, default_font, default_size, target_fs)
+            if tbl_issues:
+                _add_audit(
+                    "Таблицы",
+                    f"Таблица №{table_counter}",
+                    f"{cap_title} ({len(norm_rows)}×{max_cols})",
+                    "; ".join(tbl_issues),
+                    f"Ширина 16.5 см, тонкие чёрные границы, обычная шапка, без заливки, "
+                    f"Times New Roman {target_fs} пт, подпись {table_cap_align_label}",
+                    severity="fixed",
+                    markdown_line=cap_line,
+                )
+            if has_merged or has_nested:
+                reasons = []
+                if has_merged:
+                    reasons.append("объединённые ячейки")
+                if has_nested:
+                    reasons.append("вложенные таблицы")
+                _add_audit(
+                    "Таблицы",
+                    f"Таблица №{table_counter}",
+                    f"{cap_title} ({len(norm_rows)}×{max_cols})",
+                    f"Таблица №{table_counter} содержит {', '.join(reasons)}",
+                    "Проверьте структуру таблицы вручную после импорта",
+                    severity="manual",
+                    markdown_line=cap_line,
+                )
+            continue
+
+        # ------------------------------------------------------------------
+        # АБЗАЦ
+        # ------------------------------------------------------------------
+        p = el
+        para_counter += 1
+        st_name = _style_name(p)
+        st_low = st_name.lower()
+        raw_text, formulas, hyperlinks, images, risky_objects = _extract_paragraph_contents(p)
+        text = raw_text.strip()
+        plain_text = p.text.strip()
+
+        # Проверка пропуска автооглавления (TOC)
+        if opts.skip_toc:
+            if _TOC_TITLE_RE.match(plain_text) or _has_toc_field(p):
+                if not in_toc:
+                    _add_audit(
+                        "Структура",
+                        f"Абзац №{para_counter}",
+                        plain_text or "Поле TOC",
+                        "Обнаружено автооглавление (СОДЕРЖАНИЕ / поле TOC)",
+                        "Пропущено при импорте (при необходимости пересобирается автоматически)",
+                        severity="fixed",
+                        markdown_line=_cur_line(),
+                    )
+                in_toc = True
+                continue
+            if in_toc:
+                is_toc_line = (
+                    st_low.startswith(_TOC_STYLE_PREFIXES)
+                    or _has_toc_field(p)
+                    or bool(_PAGE_NUMBER_TAIL_RE.match(plain_text))
+                    or bool(_TAB_PAGE_TAIL_RE.match(plain_text))
+                    or not plain_text
+                )
+                if is_toc_line:
+                    continue
+                in_toc = False
+
+        # Рискованные объекты (TextBox, Chart, SmartArt, сноски)
+        for ro in risky_objects:
+            _add_audit(
+                "Структура",
+                f"Абзац №{para_counter}",
+                plain_text or ro,
+                f"Обнаружен непереносимый/рискованный объект: {ro}",
+                "Проверьте содержимое вручную и при необходимости вставьте как рисунок или текст",
+                severity="manual",
+                markdown_line=_cur_line(),
+            )
+
+        # Встроенные / плавающие изображения
+        if images:
+            # Ищем подпись: сначала смотрим следующий абзац, если текущий не содержит подписи
+            fig_caption_text = ""
+            if idx < len(items) and isinstance(items[idx], Paragraph):
+                nxt_plain = items[idx].text.strip()
+                cm_next = _CAPTION_LINE_RE.match(nxt_plain)
+                if cm_next and cm_next.group(1).lower() == "рисунок":
+                    fig_caption_text = (cm_next.group(3) or "").strip().rstrip(".")
+                    idx += 1  # поглощаем подпись
+            if not fig_caption_text and pending_caption and pending_caption[0] == "Рисунок":
+                fig_caption_text = pending_caption[2]
+                pending_caption = None
+
+            for img_info in images:
+                fig_counter += 1
+                slot_id = f"figure_{fig_counter}"
+                saved_path: Path | None = None
+                if opts.extract_images and img_info.embed_id in p.part.related_parts:
+                    img_part = p.part.related_parts[img_info.embed_id]
+                    blob = getattr(img_part, "blob", b"")
+                    ctype = getattr(img_part, "content_type", "image/png")
+                    if blob:
+                        saved_path = _save_image_blob(
+                            blob, ctype, images_dir, src_path.stem, fig_counter
+                        )
+                        if saved_path is not None:
+                            image_attachments[slot_id] = [str(saved_path)]
+
+                cap_label = fig_caption_text or f"Рисунок {fig_counter}"
+                _ensure_blank_line()
+                slot_line = _emit_line(f"[ВСТАВИТЬ СКРИНШОТ — Рисунок {fig_counter}]")
+                _emit_line(f"Рисунок {fig_counter} – {cap_label}")
+                _ensure_blank_line()
+                stats["images"] += 1
+
+                if img_info.is_floating:
+                    _add_audit(
+                        "Рисунки",
+                        f"Рисунок №{fig_counter}",
+                        cap_label,
+                        f"Рисунок №{fig_counter} был оформлен как плавающий объект (обтекание текстом)",
+                        "Переведён в обтекание «В тексте» по ГОСТ — проверьте положение рисунка",
+                        severity="manual",
+                        markdown_line=slot_line,
+                    )
+                else:
+                    _add_audit(
+                        "Рисунки",
+                        f"Рисунок №{fig_counter}",
+                        cap_label,
+                        "Встроенное изображение перенесено в слот рисунка",
+                        f"По центру, до 16.5×13.5 см, подпись Times New Roman {target_fs} пт по центру",
+                        severity="fixed",
+                        markdown_line=slot_line,
+                    )
+            # Если в том же абзаце нет текста кроме картинки — идём дальше
+            if not plain_text:
+                continue
+
+        # Пропуск пустых абзацев
+        if not text:
+            continue
+
+        # Формулы OMML -> пометка в ручную проверку
+        if formulas:
+            stats["formulas"] += len(formulas)
+            first_is_block = any(b for _, b in formulas)
+            _add_audit(
+                "Формулы",
+                f"Абзац №{para_counter}",
+                formulas[0][0],
+                f"Формула OMML в абзаце №{para_counter} преобразована приближённо",
+                "Проверьте запись LaTeX вручную после импорта",
+                severity="manual",
+                markdown_line=_cur_line(),
+            )
+            if first_is_block and not re.sub(r"\$[^$]*\$", "", text).strip():
+                _ensure_blank_line()
+                _emit_line(f"$${formulas[0][0]}$$")
+                _ensure_blank_line()
+                continue
+
+        # Проверяем подпись таблицы / листинга / рисунка
+        cm = _CAPTION_LINE_RE.match(plain_text)
+        if cm and (st_low in _CAPTION_STYLES or cm.group(1).lower() in ("таблица", "листинг", "рисунок")):
+            cap_kind = cm.group(1).capitalize()
+            cap_num = cm.group(2) or ""
+            cap_txt = (cm.group(3) or "").strip().rstrip(".")
+            # Привязываем к следующему объекту, если это таблица или листинг
+            if cap_kind in ("Таблица", "Листинг"):
+                pending_caption = (cap_kind, cap_num, cap_txt)
+                continue
+            if cap_kind == "Рисунок" and idx < len(items) and isinstance(items[idx], Paragraph):
+                # Подпись перед рисунком — запоминаем
+                pending_caption = (cap_kind, cap_num, cap_txt)
+                continue
+
+        pfmt = _effective_paragraph_format(p)
+        finfo = _effective_paragraph_fonts(p, default_font, default_size)
+
+        # --- Проверка спецразделов ---
+        norm_title_low = re.sub(r"[.:]+$", "", plain_text).strip().lower()
+        if norm_title_low in _SPECIAL_TITLES_MAP and (
+            st_low in _SPECIAL_SECTION_STYLES
+            or st_low in _HEADING1_STYLES
+            or finfo["all_bold"]
+            or plain_text.isupper()
+            or len(plain_text) <= 45
+        ):
+            sp_kind, canonical_title = _SPECIAL_TITLES_MAP[norm_title_low]
+            if sp_kind == "toc" and opts.skip_toc:
+                in_toc = True
+                continue
+            in_references = sp_kind == "references"
+            _ensure_blank_line()
+            line_no = _emit_line(f"## {canonical_title}")
+            _ensure_blank_line()
+            stats["headings"] += 1
+
+            changes: list[str] = []
+            if plain_text != canonical_title:
+                changes.append(f"текст «{plain_text}» → «{canonical_title}»")
+            if finfo["font"] and finfo["font"].lower() != GOST_FONT_NAME.lower():
+                changes.append(f"шрифт {finfo['font']}")
+            if finfo["size"] is not None and abs(finfo["size"] - target_fs) > 0.2:
+                changes.append(f"кегль {finfo['size']:g} пт")
+            if changes:
+                _add_audit(
+                    "Заголовки",
+                    f"Заголовок «{_snippet(plain_text, 40)}»",
+                    plain_text,
+                    "; ".join(changes),
+                    f"Спецраздел «{canonical_title}», Times New Roman {target_fs} пт, полужирный",
+                    severity="fixed",
+                    markdown_line=line_no,
+                )
+            continue
+
+        # --- Заголовки 1 / 2 / 3 ---
+        heading_level: int | None = None
+        if st_low in _HEADING1_STYLES or st_low in _SPECIAL_SECTION_STYLES:
+            heading_level = 1
+        elif st_low in _HEADING2_STYLES:
+            heading_level = 2
+        elif st_low in _HEADING3_STYLES:
+            heading_level = 3
+        elif finfo["all_bold"] or (finfo["size"] is not None and finfo["size"] >= target_fs + 1.5):
+            if _NUMERIC_H3_RE.match(plain_text) and len(plain_text) < 120:
+                heading_level = 3
+            elif _NUMERIC_H2_RE.match(plain_text) and len(plain_text) < 120:
+                heading_level = 2
+            elif _NUMERIC_H1_RE.match(plain_text) and len(plain_text) < 120:
+                heading_level = 1
+
+        if heading_level is not None:
+            in_references = False
+            h_before_notes: list[str] = []
+            cleaned = plain_text.strip()
+            number = ""
+            title_body = cleaned
+
+            mh3 = _NUMERIC_H3_RE.match(cleaned)
+            mh2 = _NUMERIC_H2_RE.match(cleaned)
+            mh1 = _NUMERIC_H1_RE.match(cleaned)
+            if mh3:
+                number, punct, title_body = mh3.group(1), mh3.group(2), mh3.group(3)
+                if punct:
+                    h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
+                heading_level = 3
+            elif mh2:
+                number, punct, title_body = mh2.group(1), mh2.group(2), mh2.group(3)
+                if punct:
+                    h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
+                heading_level = 2
+            elif mh1:
+                number, punct, title_body = mh1.group(1), mh1.group(2), mh1.group(3)
+                if punct:
+                    h_before_notes.append(f"точка/скобка после номера ({number}{punct})")
+                heading_level = 1
+
+            if title_body.endswith("."):
+                h_before_notes.append("точка в конце названия заголовка")
+                title_body = title_body.rstrip(".").strip()
+
+            prefix = "##" if heading_level == 1 else "###"
+            md_heading = f"{prefix} {number} {title_body}".strip() if number else f"{prefix} {title_body}"
+            _ensure_blank_line()
+            line_no = _emit_line(md_heading)
+            _ensure_blank_line()
+            stats["headings"] += 1
+
+            if finfo["font"] and finfo["font"].lower() != GOST_FONT_NAME.lower():
+                h_before_notes.append(f"шрифт {finfo['font']}")
+            if finfo["size"] is not None and abs(finfo["size"] - target_fs) > 0.2:
+                h_before_notes.append(f"кегль {finfo['size']:g} пт")
+            if pfmt["alignment"] == WD_ALIGN_PARAGRAPH.CENTER and heading_level in (1, 2):
+                h_before_notes.append("выравнивание по центру")
+            if heading_level == 3:
+                h_before_notes.append("заголовок 3-го уровня")
+
+            if h_before_notes:
+                _add_audit(
+                    "Заголовки",
+                    f"Заголовок «{_snippet(plain_text, 40)}»",
+                    plain_text,
+                    "; ".join(h_before_notes),
+                    f"Times New Roman {target_fs} пт, полужирный, отступ 1.25 см, "
+                    f"интервал 1.5, без точки в конце",
+                    severity="fixed",
+                    markdown_line=line_no,
+                )
+            continue
+
+        # --- Элементы списка использованных источников ---
+        if in_references:
+            bib_counter += 1
+            bm = _BIB_ITEM_RE.match(text)
+            if bm:
+                num_str, punct, body = bm.group(1), bm.group(2), bm.group(3)
+                line_no = _emit_line(f"{num_str}. {body}")
+                if punct == ")":
+                    _add_audit(
+                        "Ссылки",
+                        f"Источник №{bib_counter}",
+                        body,
+                        f"Нумерация со скобкой «{num_str})»",
+                        f"Нумерация с точкой «{num_str}.» по ГОСТ Р 7.0.100-2018",
+                        severity="fixed",
+                        markdown_line=line_no,
+                    )
+            else:
+                _emit_line(f"{bib_counter}. {text}")
+            stats["references"] += 1
+            continue
+
+        # --- Списки (XML numPr / стиль / текстовый маркер) ---
+        is_list, is_ordered, list_level = _get_list_info(p, doc)
+        list_item_text = text
+        if not is_list:
+            bm_ord = _PLAIN_NUMBERED_RE.match(text)
+            bm_bul = _PLAIN_BULLET_RE.match(text)
+            if bm_ord and bm_ord.group(2) == ")":
+                is_list, is_ordered, list_level = True, True, 0
+                list_item_text = bm_ord.group(3)
+            elif bm_bul:
+                is_list, is_ordered, list_level = True, False, 0
+                list_item_text = bm_bul.group(2)
+
+        if is_list:
+            indent_prefix = "  " if list_level >= 1 else ""
+            marker = "1." if is_ordered else "-"
+            line_no = _emit_line(f"{indent_prefix}{marker} {list_item_text}")
+            stats["lists"] += 1
+
+            list_issues: list[str] = []
+            if finfo["font"] and finfo["font"].lower() != GOST_FONT_NAME.lower():
+                list_issues.append(f"шрифт {finfo['font']}")
+            if finfo["size"] is not None and abs(finfo["size"] - target_fs) > 0.2:
+                list_issues.append(f"кегль {finfo['size']:g} пт")
+            if pfmt["line_spacing_mult"] is not None and abs(pfmt["line_spacing_mult"] - GOST_LINE_SPACING) > GOST_LINE_SPACING_TOLERANCE:
+                ls_str = f"{pfmt['line_spacing_mult']:.2f}".rstrip("0").rstrip(".")
+                list_issues.append(f"интервал {ls_str}")
+            if list_issues:
+                _add_audit(
+                    "Списки",
+                    f"Абзац №{para_counter} (пункт списка)",
+                    list_item_text,
+                    "; ".join(list_issues),
+                    f"Times New Roman {target_fs} пт, интервал 1.5, "
+                    f"уровень {list_level + 1} (красная строка {'2.5' if list_level >= 1 else '1.25'} см)",
+                    severity="fixed",
+                    markdown_line=line_no,
+                )
+            continue
+
+        # --- Обычный абзац ---
+        # Если до этого была «осиротевшая» подпись без таблицы/листинга — возвращаем её в текст
+        if pending_caption is not None:
+            pk, pn, pt = pending_caption
+            _ensure_blank_line()
+            _emit_line(f"{pk} {pn} – {pt}".strip())
+            pending_caption = None
+
+        _ensure_blank_line()
+        line_no = _emit_line(text)
+        _ensure_blank_line()
+        stats["paragraphs"] += 1
+
+        # Аудит гиперссылок
+        for disp, url in hyperlinks:
+            if not (url.startswith("http://") or url.startswith("https://") or url.startswith("mailto:") or url.startswith("#")):
+                _add_audit(
+                    "Ссылки",
+                    f"Абзац №{para_counter}",
+                    disp or url,
+                    f"Относительная или нестандартная ссылка: {url}",
+                    "Проверьте корректность URL вручную",
+                    severity="manual",
+                    markdown_line=line_no,
+                )
+
+        # Аудит шрифтов и параметров абзаца
+        para_issues: list[str] = []
+        if finfo["font"] and finfo["font"].lower() != GOST_FONT_NAME.lower():
+            para_issues.append(f"шрифт {finfo['font']}")
+        if finfo["size"] is not None and abs(finfo["size"] - target_fs) > 0.2:
+            para_issues.append(f"кегль {finfo['size']:g} пт")
+        if pfmt["line_spacing_mult"] is not None and abs(pfmt["line_spacing_mult"] - GOST_LINE_SPACING) > GOST_LINE_SPACING_TOLERANCE:
+            ls_str = f"{pfmt['line_spacing_mult']:.2f}".rstrip("0").rstrip(".")
+            para_issues.append(f"интервал {ls_str}")
+        elif pfmt["line_spacing_pt"] is not None:
+            expected_pt = target_fs * GOST_LINE_SPACING
+            if abs(pfmt["line_spacing_pt"] - expected_pt) > 2.5:
+                para_issues.append(f"интервал {pfmt['line_spacing_pt']:.1f} пт")
+        if pfmt["alignment"] is not None and pfmt["alignment"] != WD_ALIGN_PARAGRAPH.JUSTIFY:
+            para_issues.append(f"выравнивание {_ALIGN_LABELS.get(pfmt['alignment'], str(pfmt['alignment']))}")
+        if pfmt["first_line_indent_cm"] is None or abs(pfmt["first_line_indent_cm"] - GOST_FIRST_LINE_INDENT_CM) > GOST_INDENT_TOLERANCE_CM:
+            if pfmt["first_line_indent_cm"] is None or pfmt["first_line_indent_cm"] < 0.1:
+                para_issues.append("без красной строки")
+            else:
+                para_issues.append(f"красная строка {_fmt_cm(pfmt['first_line_indent_cm'])}")
+        if finfo["has_bold"]:
+            para_issues.append("жирное выделение в тексте")
+        if finfo["has_color"]:
+            para_issues.append("цветной текст")
+
+        if para_issues:
+            _add_audit(
+                "Шрифты и абзацы",
+                f"Абзац №{para_counter}",
+                plain_text,
+                ", ".join(para_issues),
+                f"Times New Roman {target_fs} пт, чёрный, интервал 1.5, по ширине, красная строка 1.25 см",
+                severity="fixed",
+                markdown_line=line_no,
+            )
+
+    # Убираем завершающие пустые строки
+    while md_lines and md_lines[-1] == "":
+        md_lines.pop()
+
+    # Убираем ведущие пустые строки и синхронизируем номера строк в аудите
+    leading_blanks = 0
+    while leading_blanks < len(md_lines) and md_lines[leading_blanks] == "":
+        leading_blanks += 1
+    if leading_blanks:
+        md_lines = md_lines[leading_blanks:]
+        for entry in (*audit_entries, *manual_items):
+            if entry.markdown_line is not None and entry.markdown_line > 1:
+                entry.markdown_line = max(1, entry.markdown_line - leading_blanks)
+
+    # Схлопываем возможные двойные пустые строки и корректируем индексы
+    compact_lines: list[str] = []
+    line_map: dict[int, int] = {}
+    for orig_idx, ln in enumerate(md_lines, start=1):
+        if ln == "" and (not compact_lines or compact_lines[-1] == ""):
+            line_map[orig_idx] = max(1, len(compact_lines))
+            continue
+        compact_lines.append(ln)
+        line_map[orig_idx] = len(compact_lines)
+    if compact_lines:
+        max_line = len(compact_lines)
+        for entry in (*audit_entries, *manual_items):
+            if entry.markdown_line is not None:
+                entry.markdown_line = line_map.get(
+                    entry.markdown_line, min(entry.markdown_line, max_line)
+                )
+
+    markdown = "\n".join(compact_lines)
+    stats["fixed_issues"] = len(audit_entries)
+    stats["manual_checks"] = len(manual_items)
+
+    return DocxImportResult(
+        source_path=str(src_path),
+        markdown=markdown,
+        image_attachments=image_attachments,
+        stats=stats,
+        audit_entries=audit_entries,
+        manual_review_items=manual_items,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Форматирование отчёта аудита
+# ---------------------------------------------------------------------------
+
+
+def _group_by_category(entries: list[AuditEntry]) -> list[tuple[str, list[AuditEntry]]]:
+    buckets: dict[str, list[AuditEntry]] = {}
+    for entry in entries:
+        buckets.setdefault(entry.category, []).append(entry)
+    ordered: list[tuple[str, list[AuditEntry]]] = []
+    for cat in AUDIT_CATEGORIES:
+        if cat in buckets:
+            ordered.append((cat, buckets.pop(cat)))
+    for cat, items in buckets.items():
+        ordered.append((cat, items))
+    return ordered
+
+
+def format_audit_report_markdown(result: DocxImportResult) -> str:
+    """Сформировать подробный отчёт ГОСТ-аудита в формате Markdown."""
+    src_name = Path(result.source_path).name if result.source_path else "document.docx"
+    s = result.stats
+    lines: list[str] = [
+        f"# Отчёт ГОСТ-аудита: {src_name}",
+        "",
+        "## Сводка",
+        "",
+        f"- Разделов/заголовков: **{s.get('headings', 0)}**",
+        f"- Абзацев: **{s.get('paragraphs', 0)}**",
+        f"- Пунктов списков: **{s.get('lists', 0)}**",
+        f"- Таблиц: **{s.get('tables', 0)}**",
+        f"- Рисунков: **{s.get('images', 0)}**",
+        f"- Листингов кода: **{s.get('code_blocks', 0)}**",
+        f"- Формул (OMML): **{s.get('formulas', 0)}**",
+        f"- Источников: **{s.get('references', 0)}**",
+        f"- Автоматически исправлено по ГОСТ: **{s.get('fixed_issues', len(result.audit_entries))}**",
+        f"- Требует ручной проверки: **{s.get('manual_checks', len(result.manual_review_items))}**",
+        "",
+        "## Что было изменено по ГОСТ",
+        "",
+    ]
+
+    if not result.audit_entries:
+        lines.append("Отклонений от ГОСТ не обнаружено.")
+        lines.append("")
+    else:
+        for cat, items in _group_by_category(result.audit_entries):
+            lines.append(f"### {cat} ({len(items)})")
+            lines.append("")
+            lines.append("| Место | Фрагмент | Было | Стало |")
+            lines.append("| --- | --- | --- | --- |")
+            for e in items:
+                lines.append(
+                    f"| {_escape_md_cell(e.location)} | {_escape_md_cell(e.snippet)} "
+                    f"| {_escape_md_cell(e.before)} | {_escape_md_cell(e.after)} |"
+                )
+            lines.append("")
+
+    lines.append("## Требует ручной проверки")
+    lines.append("")
+    if not result.manual_review_items:
+        lines.append("Замечаний для ручной проверки нет.")
+    else:
+        for e in result.manual_review_items:
+            line_hint = f" (строка MD: {e.markdown_line})" if e.markdown_line else ""
+            lines.append(
+                f"- **{e.category} — {e.location}**{line_hint}: {e.before} → {e.after}"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def format_audit_report_text(result: DocxImportResult) -> str:
+    """Сформировать подробный отчёт ГОСТ-аудита в формате обычного текста (TXT)."""
+    src_name = Path(result.source_path).name if result.source_path else "document.docx"
+    s = result.stats
+    lines: list[str] = [
+        f"ОТЧЁТ ГОСТ-АУДИТА: {src_name}",
+        "=" * 60,
+        (
+            f"Разделов: {s.get('headings', 0)} | Абзацев: {s.get('paragraphs', 0)} | "
+            f"Списков: {s.get('lists', 0)} | Таблиц: {s.get('tables', 0)} | "
+            f"Рисунков: {s.get('images', 0)} | Листингов: {s.get('code_blocks', 0)} | "
+            f"Формул: {s.get('formulas', 0)} | Источников: {s.get('references', 0)}"
+        ),
+        (
+            f"Исправлено по ГОСТ: {s.get('fixed_issues', len(result.audit_entries))} | "
+            f"Требует ручной проверки: {s.get('manual_checks', len(result.manual_review_items))}"
+        ),
+        "",
+        "ЧТО БЫЛО ИЗМЕНЕНО ПО ГОСТ:",
+        "-" * 60,
+    ]
+
+    if not result.audit_entries:
+        lines.append("  Отклонений от ГОСТ не обнаружено.")
+    else:
+        for cat, items in _group_by_category(result.audit_entries):
+            lines.append(f"\n[{cat}] ({len(items)})")
+            for e in items:
+                lines.append(f"  * {e.location} | {e.snippet}")
+                lines.append(f"    Было:  {e.before}")
+                lines.append(f"    Стало: {e.after}")
+
+    lines.append("")
+    lines.append("ТРЕБУЕТ РУЧНОЙ ПРОВЕРКИ:")
+    lines.append("-" * 60)
+    if not result.manual_review_items:
+        lines.append("  Замечаний для ручной проверки нет.")
+    else:
+        for e in result.manual_review_items:
+            line_hint = f" [MD строка {e.markdown_line}]" if e.markdown_line else ""
+            lines.append(f"  ! [{e.category}] {e.location}{line_hint}: {e.before} -> {e.after}")
+    lines.append("")
+    return "\n".join(lines)

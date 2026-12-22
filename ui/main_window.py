@@ -92,8 +92,10 @@ from core.project_io import (
 )
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
+from core.docx_importer import DocxImportResult
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.bibliography_dialog import BibliographyDialog
+from ui.docx_import_dialog import DocxImportDialog
 from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.prompt_tab import PromptTab
@@ -109,7 +111,7 @@ _DROP_CODE_EXTS = frozenset(
     {".py", ".cpp", ".c", ".h", ".hpp", ".cs", ".js", ".ts", ".java", ".txt", ".json"}
 )
 _DROP_SUPPORTED_EXTS = (
-    frozenset({PROJECT_EXTENSION, ".pdf"})
+    frozenset({PROJECT_EXTENSION, ".pdf", ".docx"})
     | _DROP_IMAGE_EXTS
     | _DROP_TABLE_EXTS
     | _DROP_CODE_EXTS
@@ -308,6 +310,7 @@ class MainWindow(QMainWindow):
         self._title_window: TitleStandaloneWindow | None = None
         self._pdf_extractor_dialog: PdfExtractorDialog | None = None
         self._bibliography_dialog: BibliographyDialog | None = None
+        self._docx_import_dialog: DocxImportDialog | None = None
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
@@ -364,6 +367,10 @@ class MainWindow(QMainWindow):
         self.action_pdf_extractor = QAction("PDF-методичка...", self)
         self.action_pdf_extractor.triggered.connect(self.open_pdf_extractor_dialog)
         self.tools_menu.addAction(self.action_pdf_extractor)
+
+        self.action_docx_import = QAction("Переверстать .docx по ГОСТ...", self)
+        self.action_docx_import.triggered.connect(self.open_docx_import_dialog)
+        self.tools_menu.addAction(self.action_docx_import)
 
         self.tools_menu.addSeparator()
 
@@ -864,6 +871,93 @@ class MainWindow(QMainWindow):
             options=options,
         )
         self.statusBar().showMessage("Параметры промта обновлены из титульного листа", 3000)
+
+    def open_docx_import_dialog(self) -> DocxImportDialog:
+        """Открыть немодальный диалог «Переверстать .docx по ГОСТ»."""
+        if self._docx_import_dialog is None:
+            self._docx_import_dialog = DocxImportDialog(
+                options_provider=self.get_report_options,
+                on_load=self._on_docx_import_load_requested,
+                on_jump_to_line=self._on_docx_audit_jump_to_line,
+                parent=self,
+            )
+        self._docx_import_dialog.show()
+        self._docx_import_dialog.raise_()
+        self._docx_import_dialog.activateWindow()
+        return self._docx_import_dialog
+
+    def _on_docx_import_load_requested(self, result: DocxImportResult) -> None:
+        self.apply_docx_import(result, confirm_replace=True)
+
+    def _on_docx_audit_jump_to_line(self, line_number: int) -> None:
+        self.tabs.setCurrentIndex(1)
+        self.jump_to_markdown_line(line_number)
+
+    def apply_docx_import(
+        self,
+        result: DocxImportResult,
+        *,
+        confirm_replace: bool = False,
+    ) -> bool:
+        """Загрузить результат импорта ``.docx`` в проект (сохраняя титульник и ReportOptions)."""
+        existing_md = self.markdown_edit.toPlainText().strip()
+        if confirm_replace and existing_md:
+            reply = QMessageBox.question(
+                self,
+                "Заменить текст отчёта?",
+                "Во вкладке «2. Текст отчёта» уже есть текст. "
+                "Заменить его результатом импорта .docx и привязать извлечённые рисунки?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+
+        title_data = self.title_form.get_title_data()
+        if result.stats.get("references", 0) > 0 and not self.include_references_check.isChecked():
+            self.include_references_check.setChecked(True)
+        options = self.get_report_options()
+
+        prev_suppress = self._suppress_dirty
+        self._suppress_dirty = True
+        try:
+            self.markdown_edit.setPlainText(result.markdown)
+            parse_res = parse_markdown(
+                result.markdown,
+                work_num=title_data.work_number or "1",
+            )
+            parse_res.document.title = title_data
+            parse_res.document.options = options
+            self._parse_result = parse_res
+            self._last_parsed_markdown = result.markdown
+
+            self.title_form.set_title_hints(parse_res.title_hints)
+            self._populate_structure_tree(parse_res)
+            self.assets_panel.set_document(
+                parse_res.document,
+                {k: list(v) for k, v in result.image_attachments.items()},
+                {},
+            )
+            blocks_count = len(parse_res.document.blocks)
+            slots_count = len(parse_res.document.slots)
+            set_badge_style(
+                self.parse_status_badge,
+                "ok" if blocks_count else "warning",
+                f"Блоков: {blocks_count} | Слотов: {slots_count}",
+            )
+            self._refresh_validation()
+        finally:
+            self._suppress_dirty = prev_suppress
+
+        self.set_dirty(True)
+        self.tabs.setCurrentIndex(1)
+        src_name = Path(result.source_path).name if result.source_path else "документ"
+        self.statusBar().showMessage(
+            f"Импортирован {src_name}: рисунков {len(result.image_attachments)}, "
+            f"правок ГОСТ {result.stats.get('fixed_issues', len(result.audit_entries))}",
+            5000,
+        )
+        return True
 
     def open_pdf_extractor_dialog(self) -> PdfExtractorDialog:
         """Открыть (или активировать) диалог «PDF-методичка»."""
@@ -2172,6 +2266,11 @@ class MainWindow(QMainWindow):
                 dlg = self.open_pdf_extractor_dialog()
                 if dlg.set_pdf_path(p):
                     self.statusBar().showMessage(f"Открыта PDF-методичка: {p.name}", 4000)
+                    handled += 1
+            elif ext == ".docx":
+                dlg = self.open_docx_import_dialog()
+                if dlg.set_docx_path(p, auto_analyze=True):
+                    self.statusBar().showMessage(f"Открыт .docx для ГОСТ-аудита: {p.name}", 4000)
                     handled += 1
             elif ext in _DROP_IMAGE_EXTS:
                 cards = [

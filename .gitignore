@@ -16,6 +16,7 @@ build/
 # Local user data & presets
 data/*.json
 data/imported_tables/
+data/imported_images/
 data/pasted_images/
 data/mermaid_cache/
 data/autosave_recovery.gostrep
