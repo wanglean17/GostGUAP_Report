@@ -348,7 +348,7 @@ def test_no_pyside6_imports_in_core() -> None:
 
 
 def test_app_version_is_1_3_0_and_presets_complete() -> None:
-    assert APP_VERSION == "1.3.0"
+    assert APP_VERSION == "2.0.0"
     keys = {p.key for p in AI_PROVIDER_PRESETS}
     assert {"gemini", "openai", "deepseek", "qwen", "kimi", "grok", "openrouter", "local", "custom"} <= keys
 
@@ -397,7 +397,7 @@ def test_ui_ai_settings_dialog_and_prompt_tab(tmp_path: Path, monkeypatch: pytes
         ai_config_store=store,
     )
     try:
-        assert "v1.3.0" in win.windowTitle()
+        assert f"v{APP_VERSION}" in win.windowTitle()
         assert "DeepSeek" in win.prompt_tab.ai_provider_badge.text()
 
         # Прикрепляем исходник во вкладке 5

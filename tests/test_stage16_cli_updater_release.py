@@ -53,7 +53,7 @@ def _assert_no_pyside6_import(file_path: Path) -> None:
 
 
 def test_version_is_1_3_0_and_headless_modules_have_no_pyside6() -> None:
-    assert APP_VERSION == "1.3.0"
+    assert APP_VERSION == "2.0.0"
     for rel in ("core/cli_runner.py", "core/updater.py", "cli.py"):
         _assert_no_pyside6_import(Path(rel))
 

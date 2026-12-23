@@ -14,7 +14,18 @@ from core.bibliography import (
     reorder_bibliography_by_citations,
 )
 from core.blank_generator import export_companion_blanks
-from core.docx_builder import ReportBuildError, build_report
+from core.doc_types import (
+    DOC_TYPES,
+    get_doc_type_spec,
+    list_doc_types,
+    suggest_output_filename,
+)
+from core.docx_builder import (
+    ReportBuildError,
+    _describe_companion_path,
+    build_report,
+    export_vkr_bundle,
+)
 from core.docx_importer import (
     DEFAULT_IMPORTED_IMAGES_DIR,
     DocxImportOptions,
@@ -25,6 +36,7 @@ from core.docx_importer import (
 from core.linter import apply_safe_typography_fixes, lint_markdown_report
 from core.models import ReportOptions, TitleData
 from core.parser import parse_markdown
+from core.profiles import ProfileError, ProfileManager, StyleProfile
 from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
 from core.validator import IssueLevel, validate_report
 from core.version import APP_NAME, APP_VERSION
@@ -63,6 +75,66 @@ def _write_utf8(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _resolve_profile(profile_arg: str, manager: ProfileManager | None = None) -> StyleProfile:
+    """Разрешить --profile <id|path> в StyleProfile или выбросить ProfileError."""
+    raw = (profile_arg or "").strip()
+    if not raw:
+        raise ProfileError("Укажите ID профиля или путь к JSON-файлу после --profile.")
+
+    mgr = manager if manager is not None else ProfileManager()
+    found = mgr.get(raw)
+    if found is not None:
+        return found
+
+    candidate = Path(raw)
+    looks_like_path = (
+        candidate.suffix.lower() == ".json"
+        or "/" in raw
+        or "\\" in raw
+        or candidate.is_file()
+    )
+    if looks_like_path:
+        if not candidate.is_file():
+            raise ProfileError(f"Файл профиля не найден: {candidate}")
+        return ProfileManager._load_file(candidate, force_builtin=False)
+
+    available = ", ".join(p.id for p in mgr.list_profiles())
+    raise ProfileError(
+        f"Неизвестный профиль «{raw}». Доступные профили: {available} "
+        "(или укажите путь к .json файлу профиля)."
+    )
+
+
+def _validate_doc_type(doc_type_arg: str) -> str:
+    """Проверить --doc-type по реестру DOC_TYPES."""
+    key = (doc_type_arg or "").strip()
+    if key not in DOC_TYPES:
+        allowed = ", ".join(DOC_TYPES.keys())
+        raise ValueError(
+            f"Неизвестный тип работы «{doc_type_arg}». Допустимые значения: {allowed}."
+        )
+    return key
+
+
+def _print_profiles_list() -> None:
+    mgr = ProfileManager()
+    profiles = mgr.list_profiles()
+    print(f"Доступные профили оформления ({len(profiles)}):")
+    for prof in profiles:
+        kind = "встроенный" if prof.builtin else "пользовательский"
+        print(f"  {prof.id:<22} [{kind}] {prof.name} ({prof.body_font_size} пт)")
+
+
+def _print_doc_types_list() -> None:
+    specs = list_doc_types()
+    print(f"Доступные типы работ ({len(specs)}):")
+    for spec in specs:
+        print(
+            f"  {spec.id:<18} [{spec.category}] {spec.name} "
+            f"(профиль по умолчанию: {spec.default_profile_id})"
+        )
+
+
 def _apply_common_build_flags(options: ReportOptions, args: argparse.Namespace) -> None:
     if args.font_size is not None:
         options.body_font_size = int(args.font_size)
@@ -75,6 +147,7 @@ def _apply_common_build_flags(options: ReportOptions, args: argparse.Namespace) 
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    doc_type_ids = ", ".join(DOC_TYPES.keys())
     parser = argparse.ArgumentParser(
         prog="cli.py",
         description=f"{APP_NAME} v{APP_VERSION} — headless CLI (без GUI)",
@@ -84,17 +157,50 @@ def _build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"{APP_NAME} v{APP_VERSION}",
     )
+    parser.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help="Вывести доступные профили оформления (ID и названия) и завершиться",
+    )
+    parser.add_argument(
+        "--list-doc-types",
+        action="store_true",
+        help="Вывести доступные типы работ (10 видов) и завершиться",
+    )
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=False)
 
     # --- build ---
     p_build = subparsers.add_parser(
         "build",
-        help="Собрать итоговый .docx из проекта .gostrep или Markdown-файла (.md/.txt)",
+        help="Собрать итоговый .docx или комплект документов из .gostrep / Markdown (.md/.txt)",
     )
     p_build.add_argument("input", help="Путь к .gostrep или .md/.txt")
-    p_build.add_argument("-o", "--output", help="Путь к выходному .docx")
+    p_build.add_argument("-o", "--output", help="Путь к выходному .docx (если не задан --export-bundle)")
     p_build.add_argument("--title-json", help="Путь к JSON с полями TitleData (для .md/.txt)")
+    p_build.add_argument(
+        "--profile",
+        default=None,
+        help="ID встроенного/пользовательского профиля (напр., guap_gost_14) или путь к .json файлу профиля",
+    )
+    p_build.add_argument(
+        "--doc-type",
+        dest="doc_type",
+        default=None,
+        help=f"Тип работы (10 видов: {doc_type_ids})",
+    )
+    p_build.add_argument(
+        "--export-bundle",
+        dest="export_bundle",
+        default=None,
+        help="Папка для пакетного экспорта комплекта (основной .docx + сопутствующие бланки)",
+    )
+    p_build.add_argument(
+        "--update-fields",
+        dest="update_fields",
+        action="store_true",
+        help="При --export-bundle для ВКР обновить поля и содержание через MS Word (если установлен)",
+    )
     p_build.add_argument("--font-size", type=int, choices=(12, 14), default=None)
     p_build.add_argument("--table-caption-align", choices=("left", "right"), default=None)
     p_build.add_argument(
@@ -152,6 +258,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--rebuild-docx", help="Сразу пересобрать чистый .docx по ГОСТ в указанный путь")
     p_imp.add_argument("--keep-title-page", action="store_true", help="Не пропускать титульный лист исходника")
     p_imp.add_argument("--keep-toc", action="store_true", help="Не пропускать старое оглавление исходника")
+    p_imp.add_argument(
+        "--profile",
+        default=None,
+        help="ID встроенного/пользовательского профиля или путь к .json файлу профиля",
+    )
     p_imp.add_argument("--font-size", type=int, choices=(12, 14), default=None)
     p_imp.add_argument("--table-caption-align", choices=("left", "right"), default=None)
     p_imp.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-сводку в stdout")
@@ -169,6 +280,23 @@ def _cmd_build(args: argparse.Namespace) -> int:
     if suffix not in {".gostrep", ".md", ".txt"}:
         _print_err(f"Неподдерживаемый формат входа '{suffix}'. Ожидается .gostrep, .md или .txt.")
         return EXIT_USAGE_OR_IO_ERROR
+
+    resolved_doc_type: str | None = None
+    if args.doc_type is not None:
+        try:
+            resolved_doc_type = _validate_doc_type(args.doc_type)
+        except ValueError as exc:
+            _print_err(str(exc))
+            return EXIT_USAGE_OR_IO_ERROR
+
+    profile_manager = ProfileManager()
+    resolved_profile: StyleProfile | None = None
+    if args.profile is not None:
+        try:
+            resolved_profile = _resolve_profile(args.profile, manager=profile_manager)
+        except ProfileError as exc:
+            _print_err(str(exc))
+            return EXIT_USAGE_OR_IO_ERROR
 
     out_path = Path(args.output) if args.output else in_path.with_suffix(".docx")
 
@@ -215,6 +343,16 @@ def _cmd_build(args: argparse.Namespace) -> int:
                     return EXIT_USAGE_OR_IO_ERROR
                 title = TitleData.from_dict(title_data_raw)
 
+        if resolved_doc_type is not None:
+            doc_type = resolved_doc_type
+
+        if resolved_profile is not None:
+            options = resolved_profile.apply_to_options(base_options=options)
+        elif suffix != ".gostrep" and resolved_doc_type is not None:
+            spec = get_doc_type_spec(doc_type)
+            default_prof = profile_manager.get_or_default(spec.default_profile_id)
+            options = default_prof.apply_to_options(base_options=options)
+
         _apply_common_build_flags(options, args)
 
         parsed = parse_markdown(raw_markdown, work_num=title.work_number or "1")
@@ -247,6 +385,45 @@ def _cmd_build(args: argparse.Namespace) -> int:
             )
             return EXIT_STRICT_FAIL
 
+        if args.export_bundle:
+            bundle_dir = Path(args.export_bundle)
+            spec = get_doc_type_spec(doc_type)
+            if spec.is_vkr:
+                vkr_result = export_vkr_bundle(
+                    report,
+                    bundle_dir,
+                    assets=assets,
+                    base_dir=base_dir,
+                    extra_mermaid_cache_dirs=extra_mermaid_dirs,
+                    update_fields=bool(args.update_fields),
+                )
+                for w in vkr_result.warnings:
+                    print(f"[WARNING] {w}", file=sys.stderr)
+                created_files = vkr_result.created_files
+            else:
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+                main_filename = suggest_output_filename(doc_type, title, extra_meta)
+                main_path = bundle_dir / main_filename
+                saved = build_report(
+                    report,
+                    main_path,
+                    assets=assets,
+                    base_dir=base_dir,
+                    extra_mermaid_cache_dirs=extra_mermaid_dirs,
+                )
+                companions = export_companion_blanks(doc_type, title, extra_meta, saved)
+                created_files = [(saved, f"Основной документ ({spec.short_name})")]
+                for cp in companions:
+                    created_files.append((cp, _describe_companion_path(cp)))
+
+            print(
+                f"Комплект собран в {bundle_dir} (файлов: {len(created_files)}, "
+                f"ошибок валидации: {len(errors)}, предупреждений: {len(warnings)}):"
+            )
+            for fpath, desc in created_files:
+                print(f"  - {fpath} ({desc})")
+            return EXIT_OK
+
         saved = build_report(
             report,
             out_path,
@@ -260,7 +437,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             f"Готово: {saved} (ошибок валидации: {len(errors)}, предупреждений: {len(warnings)}{extra_msg})"
         )
         return EXIT_OK
-    except (ProjectIOError, ReportBuildError, OSError, ValueError) as exc:
+    except (ProjectIOError, ReportBuildError, ProfileError, OSError, ValueError) as exc:
         _print_err(str(exc))
         return EXIT_USAGE_OR_IO_ERROR
     finally:
@@ -449,6 +626,13 @@ def _cmd_import_docx(args: argparse.Namespace) -> int:
         return EXIT_USAGE_OR_IO_ERROR
 
     target_opts = ReportOptions()
+    if getattr(args, "profile", None) is not None:
+        try:
+            resolved_prof = _resolve_profile(args.profile)
+        except ProfileError as exc:
+            _print_err(str(exc))
+            return EXIT_USAGE_OR_IO_ERROR
+        target_opts = resolved_prof.apply_to_options(base_options=target_opts)
     if args.font_size is not None:
         target_opts.body_font_size = int(args.font_size)
     if args.table_caption_align is not None:
@@ -541,6 +725,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
         if isinstance(code, int):
             return code
+        return EXIT_USAGE_OR_IO_ERROR
+
+    if args.list_profiles or args.list_doc_types:
+        if args.list_profiles:
+            _print_profiles_list()
+        if args.list_doc_types:
+            if args.list_profiles:
+                print()
+            _print_doc_types_list()
+        return EXIT_OK
+
+    if not args.command:
+        parser.print_usage(sys.stderr)
+        _print_err("Укажите подкоманду (build, lint, bib-check, import-docx) или информационный флаг.")
         return EXIT_USAGE_OR_IO_ERROR
 
     if args.command == "build":

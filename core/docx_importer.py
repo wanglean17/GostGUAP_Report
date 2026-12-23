@@ -284,6 +284,7 @@ _BODY_STYLES = frozenset(
 _HEADING1_STYLES = frozenset(
     {
         "heading 1",
+        "heading1",
         "заголовок 1",
         "заголовок раздела",
     }
@@ -291,6 +292,7 @@ _HEADING1_STYLES = frozenset(
 _HEADING2_STYLES = frozenset(
     {
         "heading 2",
+        "heading2",
         "заголовок 2",
         "заголовок подраздела",
     }
@@ -298,6 +300,7 @@ _HEADING2_STYLES = frozenset(
 _HEADING3_STYLES = frozenset(
     {
         "heading 3",
+        "heading3",
         "заголовок 3",
         "заголовок пункта",
     }
@@ -306,7 +309,21 @@ _SPECIAL_SECTION_STYLES = frozenset(
     {
         "структурный элемент (содержание)",
         "структурный элемент (без содержания)",
+    }
+)
+_APPENDIX_STYLES = frozenset(
+    {
         "заголовок приложения",
+    }
+)
+_NOTE_STYLES = frozenset(
+    {
+        "примечание",
+    }
+)
+_FIGURE_CAPTION_STYLES = frozenset(
+    {
+        "подрисуночный текст",
     }
 )
 _LIST_STYLES = frozenset(
@@ -347,6 +364,11 @@ _TOC_TITLE_RE = re.compile(r"^\s*(?:содержание|оглавление)\s
 _SPECIAL_TITLES_MAP: dict[str, tuple[str, str]] = {
     "содержание": ("toc", "СОДЕРЖАНИЕ"),
     "оглавление": ("toc", "ОГЛАВЛЕНИЕ"),
+    "реферат": ("abstract", "РЕФЕРАТ"),
+    "термины и определения": ("terms", "ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ"),
+    "перечень сокращений и обозначений": ("abbreviations", "ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ"),
+    "обозначения и сокращения": ("abbreviations", "ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ"),
+    "сокращения и обозначения": ("abbreviations", "ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ"),
     "введение": ("intro", "ВВЕДЕНИЕ"),
     "заключение": ("conclusions", "ЗАКЛЮЧЕНИЕ"),
     "выводы": ("conclusions", "Выводы"),
@@ -359,9 +381,30 @@ _SPECIAL_TITLES_MAP: dict[str, tuple[str, str]] = {
     "литература": ("references", "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"),
 }
 _CAPTION_LINE_RE = re.compile(
-    r"^\s*(Таблица|Рисунок|Листинг)\s+(\d+(?:\.\d+)*)?\s*(?:[–—\-:.]\s*(.*?))?\s*$",
+    r"^\s*(Таблица|Рисунок|Листинг)\s+((?:(?-i:[А-ЯЁA-Z])\.\d+|\d+(?:\.\d+)*))?\s*(?:[–—\-:.]\s*(.*?))?\s*$",
     re.IGNORECASE,
 )
+_APPENDIX_LABEL_ONLY_RE = re.compile(
+    r"^\s*ПРИЛОЖЕНИЕ(?:\s+([А-ЯЁA-Z]|\d+))?\s*$",
+    re.IGNORECASE,
+)
+_APPENDIX_SINGLE_LINE_RE = re.compile(
+    r"^\s*ПРИЛОЖЕНИЕ\s+([А-ЯЁA-Z]|\d+)\s*[.:–—-]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_NOTE_SINGLE_LINE_RE = re.compile(
+    r"^\s*Примечание\s*(?:[–—:-]+)\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_NOTES_GROUP_HEADER_RE = re.compile(r"^\s*Примечания\s*:?\s*$", re.IGNORECASE)
+_NOTES_GROUP_ITEM_RE = re.compile(r"^\s*(\d+)[.)]?\s+(.+?)\s*$")
+_TABLE_SOURCE_LINE_RE = re.compile(r"^\s*Источник(?:и)?\s*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+_ABSTRACT_STATS_RE = re.compile(r"^\s*Отч[её]т\s+\d*\s*с\.", re.IGNORECASE)
+_NUMPAGES_FIELD_RE = re.compile(r"\bNUMPAGES\b", re.IGNORECASE)
+_TERM_HEADER_COL1 = frozenset(
+    {"термин", "обозначение", "сокращение", "сокращения", "термины", "обозначение / сокращение"}
+)
+_TERM_HEADER_COL2 = frozenset({"определение", "расшифровка", "значение", "описание", "пояснение"})
 _NUMERIC_H1_RE = re.compile(r"^\s*(\d+)([.)]?)\s+(.+?)\s*$")
 _NUMERIC_H2_RE = re.compile(r"^\s*(\d+\.\d+)([.)]?)\s+(.+?)\s*$")
 _NUMERIC_H3_RE = re.compile(r"^\s*(\d+\.\d+\.\d+(?:\.\d+)*)([.)]?)\s+(.+?)\s*$")
@@ -495,6 +538,20 @@ def _style_name(paragraph: Paragraph) -> str:
 
 def _style_name_low(paragraph: Paragraph) -> str:
     return _style_name(paragraph).lower()
+
+
+def _style_id_low(paragraph: Paragraph) -> str:
+    try:
+        sid = paragraph.style.style_id if paragraph.style is not None else ""
+    except Exception:  # noqa: BLE001
+        sid = ""
+    if not sid:
+        ppr = paragraph._p.find(qn("w:pPr"))
+        if ppr is not None:
+            pst = ppr.find(qn("w:pStyle"))
+            if pst is not None:
+                sid = pst.get(qn("w:val")) or ""
+    return (sid or "").strip().lower()
 
 
 def _resolve_style_chain(style: Any) -> list[Any]:
@@ -697,18 +754,82 @@ def _effective_paragraph_fonts(
     }
 
 
-def _has_page_break(paragraph: Paragraph) -> bool:
-    p_el = paragraph._p
-    for br in p_el.iter(qn("w:br")):
+def _has_explicit_page_break_after(paragraph: Paragraph) -> bool:
+    for br in paragraph._p.iter(qn("w:br")):
         if br.get(qn("w:type")) == "page":
             return True
-    ppr = p_el.find(qn("w:pPr"))
-    if ppr is not None and ppr.find(qn("w:pageBreakBefore")) is not None:
+    return False
+
+
+def _has_page_break_before(paragraph: Paragraph) -> bool:
+    ppr = paragraph._p.find(qn("w:pPr"))
+    if ppr is not None:
         el = ppr.find(qn("w:pageBreakBefore"))
-        val = el.get(qn("w:val"))
-        if val is None or val.lower() not in ("0", "false", "off"):
+        if el is not None:
+            val = el.get(qn("w:val"))
+            if val is None or val.lower() not in ("0", "false", "off"):
+                return True
+    return False
+
+
+def _has_page_break(paragraph: Paragraph) -> bool:
+    return _has_explicit_page_break_after(paragraph) or _has_page_break_before(paragraph)
+
+
+def _has_numpages_field(paragraph: Paragraph) -> bool:
+    for instr in paragraph._p.iter(qn("w:instrText")):
+        if instr.text and _NUMPAGES_FIELD_RE.search(instr.text):
+            return True
+    for fld in paragraph._p.iter(qn("w:fldSimple")):
+        instr = fld.get(qn("w:instr")) or ""
+        if _NUMPAGES_FIELD_RE.search(instr):
             return True
     return False
+
+
+def _is_borderless_table(table: Table) -> bool:
+    """Проверить, оформлена ли таблица без видимых границ (как TERM_TABLE в ГУАП)."""
+    tbl_pr = table._tbl.find(qn("w:tblPr"))
+    if tbl_pr is not None:
+        borders = tbl_pr.find(qn("w:tblBorders"))
+        if borders is not None:
+            vals = [
+                (borders.find(qn(f"w:{side}")).get(qn("w:val")) or "").lower()
+                for side in ("top", "left", "bottom", "right", "insideH", "insideV")
+                if borders.find(qn(f"w:{side}")) is not None
+            ]
+            if vals and all(v in ("none", "nil") for v in vals):
+                return True
+    return False
+
+
+def _is_term_header_row(row: list[str]) -> bool:
+    if len(row) < 2:
+        return False
+    c1 = row[0].strip().lower()
+    c2 = row[1].strip().lower()
+    return c1 in _TERM_HEADER_COL1 and c2 in _TERM_HEADER_COL2
+
+
+def _row_is_tbl_header(table: Table, row_idx: int) -> bool:
+    try:
+        tr = table.rows[row_idx]._tr
+    except IndexError:
+        return False
+    tr_pr = tr.find(qn("w:trPr"))
+    return tr_pr is not None and tr_pr.find(qn("w:tblHeader")) is not None
+
+
+def _looks_like_caps_keywords_line(text: str) -> bool:
+    s = text.strip()
+    if not s or "," not in s:
+        return False
+    if re.search(r"[a-zа-яё]", s):
+        return False
+    if not re.search(r"[A-ZА-ЯЁ]{2,}", s):
+        return False
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    return len(parts) >= 2
 
 
 def _has_toc_field(paragraph: Paragraph) -> bool:
@@ -1584,19 +1705,23 @@ def import_docx_for_gost(
                 continue
             txt = el.text.strip()
             st_low = _style_name_low(el)
-            if _TITLE_MARKERS_RE.search(txt):
-                title_hits += 1
-            if _has_page_break(el):
-                # Если в начале страницы были маркеры титульника — пропускаем до разрыва включительно
-                cut_idx = idx + 1
-                break
+            st_id_low = _style_id_low(el)
             if idx > 0 and (
                 st_low in _HEADING1_STYLES
+                or st_id_low in _HEADING1_STYLES
                 or st_low in _SPECIAL_SECTION_STYLES
+                or st_low in _APPENDIX_STYLES
                 or _TOC_TITLE_RE.match(txt)
-                or txt.lower() in _SPECIAL_TITLES_MAP
+                or re.sub(r"[.:]+$", "", txt).strip().lower() in _SPECIAL_TITLES_MAP
+                or _has_page_break_before(el)
             ):
                 cut_idx = idx
+                break
+            if _TITLE_MARKERS_RE.search(txt):
+                title_hits += 1
+            if _has_explicit_page_break_after(el):
+                # Разрыв после абзаца титульника — пропускаем до разрыва включительно
+                cut_idx = idx + 1
                 break
         if title_hits >= 2 and cut_idx is not None:
             skip_until_idx = cut_idx
@@ -1618,6 +1743,7 @@ def import_docx_for_gost(
     bib_counter = 0
     in_toc = False
     in_references = False
+    current_special_section: str | None = None
     pending_caption: tuple[str, str, str] | None = None  # (kind, number, text)
     cur_h1 = 0
     cur_h2 = 0
@@ -1670,14 +1796,17 @@ def import_docx_for_gost(
                 listing_counter += 1
                 code_text = _extract_code_box_text(el)
                 cap_title = ""
+                cap_num_out = str(listing_counter)
                 if pending_caption and pending_caption[0] == "Листинг":
+                    if pending_caption[1] and re.match(r"^[А-ЯЁA-Z]\.\d+$", pending_caption[1]):
+                        cap_num_out = pending_caption[1]
                     cap_title = pending_caption[2]
                     pending_caption = None
                 else:
                     cap_title = f"Листинг кода {listing_counter}"
 
                 _ensure_blank_line()
-                cap_line = _emit_line(f"Листинг {listing_counter} – {cap_title}")
+                cap_line = _emit_line(f"Листинг {cap_num_out} – {cap_title}")
                 detected_lang = detect_code_language(cap_title, code_text)
                 _emit_line(f"```{detected_lang}")
                 for cline in code_text.split("\n"):
@@ -1700,26 +1829,79 @@ def import_docx_for_gost(
                 )
                 continue
 
+            # 2-колоночная безрамочная таблица внутри ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ / ПЕРЕЧЕНЬ СОКРАЩЕНИЙ
+            max_cols = max((len(r) for r in rows_data), default=0)
+            if (
+                current_special_section in ("terms", "abbreviations")
+                and max_cols == 2
+                and (pending_caption is None or _is_borderless_table(el))
+            ):
+                _reset_list_state()
+                _ensure_blank_line()
+                for r_idx, row in enumerate(rows_data):
+                    padded = row + [""] * (2 - len(row))
+                    if r_idx == 0 and _is_term_header_row(padded):
+                        continue
+                    term = padded[0].strip()
+                    defn = padded[1].strip()
+                    if term and defn:
+                        _emit_line(f"{term} — {defn}")
+                    elif term:
+                        _emit_line(term)
+                _ensure_blank_line()
+                continue
+
             # Обычная таблица
             _reset_list_state()
             table_counter += 1
             cap_title = ""
+            cap_num_out = str(table_counter)
             if pending_caption and pending_caption[0] == "Таблица":
+                if pending_caption[1] and re.match(r"^[А-ЯЁA-Z]\.\d+$", pending_caption[1]):
+                    cap_num_out = pending_caption[1]
                 cap_title = pending_caption[2]
                 pending_caption = None
             else:
                 cap_title = f"Таблица {table_counter}"
 
             _ensure_blank_line()
-            cap_line = _emit_line(f"Таблица {table_counter} – {cap_title}")
+            cap_line = _emit_line(f"Таблица {cap_num_out} – {cap_title}")
             # Нормализуем ширину строк
-            max_cols = max((len(r) for r in rows_data), default=0)
             norm_rows = [r + [""] * (max_cols - len(r)) for r in rows_data]
+            # Убираем автогенерированную строку нумерации столбцов (1 | 2 | 3 ...) под шапкой
+            if (
+                len(norm_rows) >= 3
+                and max_cols >= 2
+                and _row_is_tbl_header(el, 1)
+                and [c.strip() for c in norm_rows[1]] == [str(k) for k in range(1, max_cols + 1)]
+            ):
+                norm_rows = [norm_rows[0], *norm_rows[2:]]
             if norm_rows:
                 _emit_line("| " + " | ".join(_escape_md_cell(c) for c in norm_rows[0]) + " |")
                 _emit_line("| " + " | ".join("---" for _ in range(max_cols)) + " |")
                 for row in norm_rows[1:]:
                     _emit_line("| " + " | ".join(_escape_md_cell(c) for c in row) + " |")
+
+            # Поглощаем привязанные к таблице строки `Источник: ...` / `Примечание — ...` (без пустой строки)
+            while idx < len(items) and isinstance(items[idx], Paragraph):
+                nxt_p = items[idx]
+                nxt_raw, _, _, nxt_imgs, _ = _extract_paragraph_contents(nxt_p)
+                nxt_txt = nxt_raw.strip()
+                if not nxt_txt or nxt_imgs:
+                    break
+                nxt_st_low = _style_name_low(nxt_p)
+                sm_src = _TABLE_SOURCE_LINE_RE.match(nxt_txt)
+                if sm_src:
+                    _emit_line(f"Источник: {sm_src.group(1).strip()}")
+                    idx += 1
+                    continue
+                sm_note = _NOTE_SINGLE_LINE_RE.match(nxt_txt)
+                if sm_note and (nxt_st_low in _NOTE_STYLES or not _has_page_break_before(nxt_p)):
+                    _emit_line(f"Примечание — {sm_note.group(1).strip()}")
+                    idx += 1
+                    continue
+                break
+
             _ensure_blank_line()
             stats["tables"] += 1
 
@@ -1759,6 +1941,7 @@ def import_docx_for_gost(
         para_counter += 1
         st_name = _style_name(p)
         st_low = st_name.lower()
+        st_id_low = _style_id_low(p)
         raw_text, formulas, hyperlinks, images, risky_objects = _extract_paragraph_contents(p)
         text = raw_text.strip()
         plain_text = p.text.strip()
@@ -1781,6 +1964,7 @@ def import_docx_for_gost(
             if in_toc:
                 is_toc_line = (
                     st_low.startswith(_TOC_STYLE_PREFIXES)
+                    or st_id_low.startswith(_TOC_STYLE_PREFIXES)
                     or _has_toc_field(p)
                     or bool(_PAGE_NUMBER_TAIL_RE.match(plain_text))
                     or bool(_TAB_PAGE_TAIL_RE.match(plain_text))
@@ -1805,15 +1989,39 @@ def import_docx_for_gost(
         # Встроенные / плавающие изображения
         if images:
             _reset_list_state()
-            # Ищем подпись: сначала смотрим следующий абзац, если текущий не содержит подписи
+            # Ищем подрисуночный текст и подпись сразу после картинки
             fig_caption_text = ""
+            fig_caption_num = ""
+            fig_note_text = ""
             if idx < len(items) and isinstance(items[idx], Paragraph):
-                nxt_plain = items[idx].text.strip()
+                nxt_p = items[idx]
+                nxt_plain = nxt_p.text.strip()
                 cm_next = _CAPTION_LINE_RE.match(nxt_plain)
                 if cm_next and cm_next.group(1).lower() == "рисунок":
+                    fig_caption_num = (cm_next.group(2) or "").strip()
                     fig_caption_text = (cm_next.group(3) or "").strip().rstrip(".")
                     idx += 1  # поглощаем подпись
+                elif (
+                    nxt_plain
+                    and idx + 1 < len(items)
+                    and isinstance(items[idx + 1], Paragraph)
+                ):
+                    nxt2_plain = items[idx + 1].text.strip()
+                    cm_next2 = _CAPTION_LINE_RE.match(nxt2_plain)
+                    nxt_st_low = _style_name_low(nxt_p)
+                    nxt_raw, _, _, nxt_imgs, _ = _extract_paragraph_contents(nxt_p)
+                    if (
+                        not nxt_imgs
+                        and cm_next2
+                        and cm_next2.group(1).lower() == "рисунок"
+                        and (nxt_st_low in _FIGURE_CAPTION_STYLES or len(nxt_plain) <= 300)
+                    ):
+                        fig_note_text = nxt_raw.strip()
+                        fig_caption_num = (cm_next2.group(2) or "").strip()
+                        fig_caption_text = (cm_next2.group(3) or "").strip().rstrip(".")
+                        idx += 2  # поглощаем подрисуночный текст и подпись
             if not fig_caption_text and pending_caption and pending_caption[0] == "Рисунок":
+                fig_caption_num = pending_caption[1]
                 fig_caption_text = pending_caption[2]
                 pending_caption = None
 
@@ -1832,10 +2040,17 @@ def import_docx_for_gost(
                         if saved_path is not None:
                             image_attachments[slot_id] = [str(saved_path)]
 
-                cap_label = fig_caption_text or f"Рисунок {fig_counter}"
+                fig_num_out = (
+                    fig_caption_num
+                    if fig_caption_num and re.match(r"^[А-ЯЁA-Z]\.\d+$", fig_caption_num)
+                    else str(fig_counter)
+                )
+                cap_label = fig_caption_text or f"Рисунок {fig_num_out}"
                 _ensure_blank_line()
-                slot_line = _emit_line(f"[ВСТАВИТЬ СКРИНШОТ — Рисунок {fig_counter}]")
-                _emit_line(f"Рисунок {fig_counter} – {cap_label}")
+                slot_line = _emit_line(f"[ВСТАВИТЬ СКРИНШОТ — Рисунок {fig_num_out}]")
+                if fig_note_text:
+                    _emit_line(f"Подрисуночный текст: {fig_note_text}")
+                _emit_line(f"Рисунок {fig_num_out} – {cap_label}")
                 _ensure_blank_line()
                 stats["images"] += 1
 
@@ -1905,11 +2120,78 @@ def import_docx_for_gost(
         pfmt = _effective_paragraph_format(p)
         finfo = _effective_paragraph_fonts(p, default_font, default_size)
 
+        # --- Заголовок приложения (ПРИЛОЖЕНИЕ А + Заголовок приложения) ---
+        m_app_only = _APPENDIX_LABEL_ONLY_RE.match(plain_text)
+        m_app_one = _APPENDIX_SINGLE_LINE_RE.match(plain_text)
+        is_appendix_para = False
+        app_label = ""
+        app_title = ""
+        if m_app_only and (
+            st_low in _APPENDIX_STYLES
+            or finfo["all_bold"]
+            or pfmt["alignment"] == WD_ALIGN_PARAGRAPH.CENTER
+            or plain_text.isupper()
+        ):
+            is_appendix_para = True
+            app_label = (m_app_only.group(1) or "").strip().upper()
+            # Поглощаем следующую строку-заголовок приложения, если она есть
+            if idx < len(items) and isinstance(items[idx], Paragraph):
+                nxt_p = items[idx]
+                nxt_plain = nxt_p.text.strip()
+                nxt_st_low = _style_name_low(nxt_p)
+                if (
+                    nxt_plain
+                    and not _CAPTION_LINE_RE.match(nxt_plain)
+                    and not _APPENDIX_LABEL_ONLY_RE.match(nxt_plain)
+                    and not _APPENDIX_SINGLE_LINE_RE.match(nxt_plain)
+                    and (
+                        nxt_st_low in _APPENDIX_STYLES
+                        or (
+                            len(nxt_plain) <= 180
+                            and (
+                                _effective_paragraph_fonts(nxt_p, default_font, default_size)["all_bold"]
+                                or _effective_paragraph_format(nxt_p)["alignment"] == WD_ALIGN_PARAGRAPH.CENTER
+                            )
+                        )
+                    )
+                ):
+                    app_title = nxt_plain.rstrip(".").strip()
+                    idx += 1
+        elif m_app_one and (
+            st_low in _APPENDIX_STYLES
+            or finfo["all_bold"]
+            or pfmt["alignment"] == WD_ALIGN_PARAGRAPH.CENTER
+            or plain_text.split()[0].isupper()
+        ):
+            is_appendix_para = True
+            app_label = (m_app_one.group(1) or "").strip().upper()
+            app_title = (m_app_one.group(2) or "").strip().rstrip(".")
+        elif st_low in _APPENDIX_STYLES and plain_text:
+            is_appendix_para = True
+            app_title = plain_text.rstrip(".").strip()
+
+        if is_appendix_para:
+            in_references = False
+            current_special_section = "appendix"
+            pending_caption = None
+            _reset_list_state()
+            _ensure_blank_line()
+            if app_title:
+                _emit_line(f"# ПРИЛОЖЕНИЕ: {app_title}")
+            elif app_label:
+                _emit_line(f"# ПРИЛОЖЕНИЕ {app_label}")
+            else:
+                _emit_line("# ПРИЛОЖЕНИЕ")
+            _ensure_blank_line()
+            stats["headings"] += 1
+            continue
+
         # --- Проверка спецразделов ---
         norm_title_low = re.sub(r"[.:]+$", "", plain_text).strip().lower()
         if norm_title_low in _SPECIAL_TITLES_MAP and (
             st_low in _SPECIAL_SECTION_STYLES
             or st_low in _HEADING1_STYLES
+            or st_id_low in _HEADING1_STYLES
             or finfo["all_bold"]
             or plain_text.isupper()
             or len(plain_text) <= 45
@@ -1919,9 +2201,11 @@ def import_docx_for_gost(
                 in_toc = True
                 continue
             in_references = sp_kind == "references"
+            current_special_section = sp_kind
             _reset_list_state()
             _ensure_blank_line()
-            line_no = _emit_line(f"## {canonical_title}")
+            heading_prefix = "##" if canonical_title == "Выводы" else "#"
+            line_no = _emit_line(f"{heading_prefix} {canonical_title}")
             _ensure_blank_line()
             stats["headings"] += 1
 
@@ -1942,6 +2226,67 @@ def import_docx_for_gost(
                     severity="fixed",
                     markdown_line=line_no,
                 )
+            continue
+
+        # --- Спецстроки внутри РЕФЕРАТ (автостатистика и ключевые слова) ---
+        if current_special_section == "abstract":
+            if _has_numpages_field(p) or _ABSTRACT_STATS_RE.match(plain_text):
+                _reset_list_state()
+                _ensure_blank_line()
+                _emit_line("[АВТОСТАТИСТИКА РЕФЕРАТА]")
+                _ensure_blank_line()
+                stats["paragraphs"] += 1
+                continue
+            if _looks_like_caps_keywords_line(plain_text):
+                _reset_list_state()
+                _ensure_blank_line()
+                _emit_line(plain_text.rstrip("."))
+                _ensure_blank_line()
+                stats["paragraphs"] += 1
+                continue
+
+        # --- Группа примечаний «Примечания» + «1 Текст.» ---
+        if _NOTES_GROUP_HEADER_RE.match(plain_text):
+            note_items: list[tuple[str, str]] = []
+            scan_idx = idx
+            while scan_idx < len(items) and isinstance(items[scan_idx], Paragraph):
+                np = items[scan_idx]
+                np_raw, _, _, np_imgs, _ = _extract_paragraph_contents(np)
+                np_txt = np_raw.strip()
+                if not np_txt or np_imgs:
+                    break
+                nm_item = _NOTES_GROUP_ITEM_RE.match(np_txt)
+                if not nm_item:
+                    break
+                np_st_low = _style_name_low(np)
+                np_xml_list = _get_list_info(np, doc)[0]
+                if np_st_low in _NOTE_STYLES or not np_xml_list:
+                    note_items.append((nm_item.group(1), nm_item.group(2).strip()))
+                    scan_idx += 1
+                else:
+                    break
+            if note_items:
+                _reset_list_state()
+                _ensure_blank_line()
+                _emit_line("Примечания")
+                for n_num, n_body in note_items:
+                    _emit_line(f"{n_num} {n_body}")
+                _ensure_blank_line()
+                idx = scan_idx
+                stats["paragraphs"] += 1
+                continue
+
+        # --- Одиночное примечание «Примечание — ...» ---
+        m_single_note = _NOTE_SINGLE_LINE_RE.match(text)
+        if m_single_note or (st_low in _NOTE_STYLES and plain_text.lower().startswith("примечание")):
+            _reset_list_state()
+            _ensure_blank_line()
+            if m_single_note:
+                _emit_line(f"Примечание — {m_single_note.group(1).strip()}")
+            else:
+                _emit_line(text)
+            _ensure_blank_line()
+            stats["paragraphs"] += 1
             continue
 
         # --- Предварительное чтение сведений списка/автонумерации из numbering.xml ---
@@ -1976,13 +2321,13 @@ def import_docx_for_gost(
             else None
         )
 
-        if st_low in _HEADING1_STYLES or st_low in _SPECIAL_SECTION_STYLES:
+        if st_low in _HEADING1_STYLES or st_id_low in _HEADING1_STYLES or st_low in _SPECIAL_SECTION_STYLES:
             heading_level = 1
             is_structural_heading = True
-        elif st_low in _HEADING2_STYLES:
+        elif st_low in _HEADING2_STYLES or st_id_low in _HEADING2_STYLES:
             heading_level = 2
             is_structural_heading = True
-        elif st_low in _HEADING3_STYLES:
+        elif st_low in _HEADING3_STYLES or st_id_low in _HEADING3_STYLES:
             heading_level = 3
             is_structural_heading = True
         elif auto_lvl_from_xml is not None and (
@@ -2030,6 +2375,7 @@ def import_docx_for_gost(
 
         if heading_level is not None:
             in_references = False
+            current_special_section = None
             _reset_list_state()
             h_before_notes: list[str] = []
             cleaned = plain_text.strip()
@@ -2092,7 +2438,7 @@ def import_docx_for_gost(
                 h_before_notes.append("точка в конце названия заголовка")
                 title_body = title_body.rstrip(".").strip()
 
-            prefix = "##" if heading_level == 1 else "###"
+            prefix = {1: "##", 2: "###", 3: "####"}.get(heading_level, "###")
             md_heading = f"{prefix} {number} {title_body}".strip() if number else f"{prefix} {title_body}"
             _ensure_blank_line()
             line_no = _emit_line(md_heading)
@@ -2105,8 +2451,6 @@ def import_docx_for_gost(
                 h_before_notes.append(f"кегль {finfo['size']:g} пт")
             if pfmt["alignment"] == WD_ALIGN_PARAGRAPH.CENTER and heading_level in (1, 2):
                 h_before_notes.append("выравнивание по центру")
-            if heading_level == 3:
-                h_before_notes.append("заголовок 3-го уровня")
 
             if h_before_notes:
                 _add_audit(
@@ -2215,11 +2559,14 @@ def import_docx_for_gost(
             if (
                 eff_level == 0
                 and active_list_num_id is not None
-                and list_num_id != active_list_num_id
                 and active_list_left_cm is not None
                 and eff_left_cm >= active_list_left_cm + 0.6
+                and (
+                    list_num_id != active_list_num_id
+                    or list_num_id in ("__text_bullet__", "__text_ordered__")
+                )
             ):
-                # Вложенный список с отдельным numId, но смещённым левым отступом (например 1.25 см)
+                # Вложенный список с отдельным numId или текстовым маркером и смещённым левым отступом (1.25 см)
                 eff_level = 1
 
             indent_prefix = "    " if eff_level >= 1 else ""
