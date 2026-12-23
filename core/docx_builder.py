@@ -531,10 +531,24 @@ def _configure_para_style(
         )
 
 
-def _ensure_builtin_toc_style(doc: DocxDocument, style_name: str, style_id: str):
-    """Создать/найти встроенный стиль оглавления Word (toc 1/2/3 -> TOC1/TOC2/TOC3)."""
+def _ensure_builtin_style(doc: DocxDocument, style_name: str, style_id: str):
+    """Создать/найти встроенный стиль Word по styleId или name (без customStyle=1)."""
+    name_low = style_name.strip().lower()
     for st in doc.styles:
-        if st.style_id == style_id or (st.name or "").strip().lower() == style_name.strip().lower():
+        if st.style_id == style_id or (st.name or "").strip().lower() == name_low:
+            old_id = st.style_id
+            if st.element.get(qn("w:customStyle")) is not None:
+                del st.element.attrib[qn("w:customStyle")]
+            if old_id != style_id:
+                st.element.set(qn("w:styleId"), style_id)
+                styles_root = doc.styles.element
+                for tag in ("w:basedOn", "w:next", "w:link"):
+                    for ref in styles_root.iter(qn(tag)):
+                        if ref.get(qn("w:val")) == old_id:
+                            ref.set(qn("w:val"), style_id)
+                for p_st in doc.element.body.iter(qn("w:pStyle")):
+                    if p_st.get(qn("w:val")) == old_id:
+                        p_st.set(qn("w:val"), style_id)
             return st
     style = doc.styles.add_style(style_name, WD_STYLE_TYPE.PARAGRAPH)
     el = style.element
@@ -544,6 +558,11 @@ def _ensure_builtin_toc_style(doc: DocxDocument, style_name: str, style_id: str)
     return style
 
 
+def _ensure_builtin_toc_style(doc: DocxDocument, style_name: str, style_id: str):
+    """Создать/найти встроенный стиль оглавления Word (toc 1/2/3 -> TOC1/TOC2/TOC3)."""
+    return _ensure_builtin_style(doc, style_name, style_id)
+
+
 def _setup_styles(
     doc: DocxDocument,
     body_font_size: int = FONT_SIZE_PT,
@@ -551,7 +570,7 @@ def _setup_styles(
     options: ReportOptions | None = None,
     text_width_twips: int = TEXT_WIDTH_TWIPS,
 ) -> dict[str, Any]:
-    """Настроить Heading 1/2 и (при use_guap_styles=True) официальную карту стилей ГУАП.
+    """Настроить Heading 1/2/3 и (при use_guap_styles=True) официальную карту стилей ГУАП.
 
     Normal не трогаем, чтобы не сломать форматирование титульного листа.
     """
@@ -562,7 +581,7 @@ def _setup_styles(
     suppress_hyphens = bool(opts.suppress_heading_hyphens)
     normal = doc.styles["Normal"]
 
-    for level in (1, 2):
+    for level in (1, 2, 3):
         style = _ensure_style(doc, f"Heading {level}")
         _configure_para_style(
             style,
@@ -591,7 +610,13 @@ def _setup_styles(
     if opts.style_names:
         names.update(opts.style_names)
 
-    body_style = _ensure_style(doc, names["body"])
+    # В русском MS Word встроенный стиль "Body Text" отображается как «Основной текст».
+    # Используем встроенный styleId="BodyText", чтобы не возникала коллизия «Основной текст1».
+    raw_body_name = names["body"]
+    if raw_body_name.strip().lower() in ("основной текст", "body text"):
+        body_style = _ensure_builtin_style(doc, "Body Text", "BodyText")
+    else:
+        body_style = _ensure_style(doc, raw_body_name)
     _configure_para_style(
         body_style,
         base_style=normal,
@@ -1005,6 +1030,52 @@ def _style_table(table, widths: list[int]) -> None:
             cell.width = Twips(width)
 
 
+def _style_borderless_table(table, widths: list[int]) -> None:
+    """2-колоночная таблица без видимых рамок (термины/сокращения, по shablon_1.dotx)."""
+    tbl = table._tbl
+    tbl_pr = tbl.tblPr
+    for child in list(tbl_pr):
+        tbl_pr.remove(child)
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(sum(widths)))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+    borders = OxmlElement("w:tblBorders")
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), "none")
+        el.set(qn("w:sz"), "0")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "auto")
+        borders.append(el)
+    tbl_pr.append(borders)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tbl_pr.append(layout)
+
+    grid = tbl.tblGrid
+    for col, width in zip(grid.findall(qn("w:gridCol")), widths):
+        col.set(qn("w:w"), str(width))
+    for row in table.rows:
+        for cell, width in zip(row.cells, widths):
+            cell.width = Twips(width)
+
+
+def _term_column_widths(
+    rows: list[list[str]],
+    *,
+    text_width_twips: int = TEXT_WIDTH_TWIPS,
+) -> list[int]:
+    """Автоширина 1-й колонки (20%–38% от текстовой области) для терминов и сокращений."""
+    max_len = max((len(r[0]) if r else 0 for r in rows), default=6)
+    # Примерно ~120 twips на символ при TNR 12/14 пт + запас
+    raw_w = max_len * 135 + 320
+    lo = int(round(text_width_twips * 0.20))
+    hi = int(round(text_width_twips * 0.38))
+    col1 = max(lo, min(hi, raw_w))
+    return [col1, text_width_twips - col1]
+
+
 def _column_widths(
     rows: list[list[str]],
     ncols: int,
@@ -1076,6 +1147,7 @@ class _Builder:
         self._has_content = False
         self._pending_page_break = start_on_new_page
         self.current_section: str | None = None
+        self._suppress_next_table_blank = False
         self.figure_counter = 0
         self.table_counter = 0
         self.listing_counter = 0
@@ -1139,7 +1211,14 @@ class _Builder:
                 sec_t = sec_l = sec_f = sec_fig = 0
                 continue
             if bt == BlockType.PAGE_BREAK_SECTION:
-                if block.meta.get("kind") in ("introduction", "conclusions", "references"):
+                if block.meta.get("kind") in (
+                    "abstract",
+                    "terms",
+                    "abbreviations",
+                    "introduction",
+                    "conclusions",
+                    "references",
+                ):
                     cur_sec = None
                 continue
 
@@ -1496,10 +1575,17 @@ class _Builder:
 
     def special_section(self, block: DocBlock) -> None:
         kind = block.meta.get("kind")
-        if kind in ("introduction", "conclusions", "references"):
+        if kind in (
+            "abstract",
+            "terms",
+            "abbreviations",
+            "introduction",
+            "conclusions",
+            "references",
+        ):
             self.current_section = None
+        need_break = self._has_content
         if kind == "conclusions":
-            need_break = self._has_content
             if self.options.conclusion_title == CONCLUSIONS_STRICT_TITLE:
                 self._heading_paragraph(
                     CONCLUSIONS_STRICT_TITLE,
@@ -1517,7 +1603,6 @@ class _Builder:
                     style_role="structural_toc",
                 )
         elif kind == "introduction":
-            need_break = self.options.section_page_breaks and self._has_content
             strict = (
                 self.options.section_page_breaks
                 or self.options.conclusion_title == CONCLUSIONS_STRICT_TITLE
@@ -1533,17 +1618,174 @@ class _Builder:
                     style_role="structural_toc",
                 )
             else:
-                if not need_break and not self.last_blank and self.last_kind in _TEXTISH:
-                    self.blank()
                 self._heading_paragraph(
                     block.text,
                     1,
                     page_break_before=need_break,
                     style_role="structural_toc",
                 )
+        elif kind == "abstract":
+            self._heading_paragraph(
+                block.meta.get("canonical_title") or "РЕФЕРАТ",
+                1,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                first_cm=0.0,
+                page_break_before=need_break,
+                style_role="structural_no_toc",
+            )
+        elif kind == "terms":
+            self._heading_paragraph(
+                block.meta.get("canonical_title") or "ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ",
+                1,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                first_cm=0.0,
+                page_break_before=need_break,
+                style_role="structural_no_toc",
+            )
+        elif kind == "abbreviations":
+            self._heading_paragraph(
+                block.meta.get("canonical_title") or "ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ",
+                1,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                first_cm=0.0,
+                page_break_before=need_break,
+                style_role="structural_no_toc",
+            )
         else:
-            self.references_heading(page_break_before=self._has_content)
+            self.references_heading(page_break_before=need_break)
         self._mark("section")
+
+    def _abstract_counts(self) -> tuple[int, int, int, int]:
+        n_fig = sum(
+            1
+            for b in self.report.blocks
+            if b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM)
+        )
+        n_tbl = sum(
+            1
+            for b in self.report.blocks
+            if b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE)
+        )
+        n_ref = len(self.report.references) if self.options.include_references else 0
+        n_app = sum(
+            1
+            for b in self.report.blocks
+            if b.block_type == BlockType.PAGE_BREAK_SECTION
+            and b.meta.get("kind") == "appendix"
+        )
+        return n_fig, n_tbl, n_ref, n_app
+
+    def abstract_stats(self) -> None:
+        """Строка количественных показателей отчёта в РЕФЕРАТЕ с полем { NUMPAGES }."""
+        n_fig, n_tbl, n_ref, n_app = self._abstract_counts()
+        p = self._new_paragraph()
+        st = self._style("body")
+        if st is not None:
+            p.style = st
+        self._fmt(p, align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_cm=self.first_line_cm)
+        self._run(p, "Отчёт ")
+        _add_field(p, "NUMPAGES", "1", dirty=True, size=self.body_font_size)
+        parts = ["с."]
+        if n_fig > 0:
+            parts.append(f"{n_fig}\u00A0рис.")
+        if n_tbl > 0:
+            parts.append(f"{n_tbl}\u00A0табл.")
+        if n_ref > 0:
+            parts.append(f"{n_ref}\u00A0источн.")
+        if n_app > 0:
+            parts.append(f"{n_app}\u00A0прил.")
+        self._run(p, "\u00A0" + ", ".join(parts))
+        _enable_update_fields(self.doc)
+        self._mark("paragraph")
+
+    def abstract_keywords(self, block: DocBlock) -> None:
+        """Строка ключевых слов в РЕФЕРАТЕ (ГОСТ 7.32: прописными, без точки, отдельно)."""
+        if not self.last_blank and self.last_kind in _TEXTISH:
+            self.blank()
+        kw_text = (block.text or "").strip().rstrip(".").upper()
+        p = self._new_paragraph()
+        st = self._style("body")
+        if st is not None:
+            p.style = st
+        self._fmt(p, align=WD_ALIGN_PARAGRAPH.LEFT, first_cm=0.0)
+        self._run(p, kw_text)
+        self._mark("paragraph")
+
+    def note(self, block: DocBlock) -> None:
+        """Одиночное примечание или нумерованная группа «Примечания» (по shablon_1.dotx)."""
+        note_style = self._style("note")
+        mode = str(block.meta.get("mode") or "single")
+        if mode == "group":
+            hdr = self._new_paragraph()
+            if note_style is not None:
+                hdr.style = note_style
+            self._fmt(hdr, align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_cm=self.first_line_cm, keep_next=True)
+            hdr.paragraph_format.space_before = Pt(6)
+            self._run(hdr, "Примечания")
+            for idx, item in enumerate(block.items):
+                p = self._new_paragraph()
+                if note_style is not None:
+                    p.style = note_style
+                self._fmt(
+                    p,
+                    align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+                    left_cm=0.0,
+                    first_cm=self.first_line_cm,
+                    keep_next=(idx < len(block.items) - 1),
+                )
+                self._run(p, f"{item.get('index', idx + 1)} ")
+                inlines = item.get("inlines") or [{"type": "text", "text": item.get("text", ""), "italic": False}]
+                self._add_inline_tokens(p, inlines, rewrite_refs=True)
+        else:
+            p = self._new_paragraph()
+            if note_style is not None:
+                p.style = note_style
+            self._fmt(p, align=WD_ALIGN_PARAGRAPH.JUSTIFY, left_cm=0.0, first_cm=self.first_line_cm)
+            p.paragraph_format.space_before = Pt(6)
+            self._run(p, f"Примечание {self.caption_dash} ")
+            inlines = block.meta.get("inlines") or [{"type": "text", "text": block.text, "italic": False}]
+            self._add_inline_tokens(p, inlines, rewrite_refs=True)
+        self._mark("note")
+        self.blank()
+
+    def term_table(self, block: DocBlock) -> None:
+        """2-колоночная таблица без рамок для ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ / ПЕРЕЧЕНЬ СОКРАЩЕНИЙ."""
+        rows = [r for r in block.rows if r and (r[0].strip() or (len(r) > 1 and r[1].strip()))]
+        if not rows:
+            return
+        norm_rows = [[r[0].strip(), r[1].strip() if len(r) > 1 else ""] for r in rows]
+        table = self.doc.add_table(rows=len(norm_rows), cols=2)
+        _style_borderless_table(
+            table,
+            _term_column_widths(norm_rows, text_width_twips=self.text_width_twips),
+        )
+        tbl_p_style = self._style("table")
+        for r_idx, (term, defn) in enumerate(norm_rows):
+            tr_pr = table.rows[r_idx]._tr.get_or_add_trPr()
+            tr_pr.append(OxmlElement("w:cantSplit"))
+            p_left = table.cell(r_idx, 0).paragraphs[0]
+            if tbl_p_style is not None:
+                p_left.style = tbl_p_style
+            self._fmt(
+                p_left,
+                align=WD_ALIGN_PARAGRAPH.LEFT,
+                line=None,
+                keep_together=True,
+            )
+            self._add_cell_inlines(p_left, term)
+
+            p_right = table.cell(r_idx, 1).paragraphs[0]
+            if tbl_p_style is not None:
+                p_right.style = tbl_p_style
+            self._fmt(
+                p_right,
+                align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+                line=None,
+                keep_together=True,
+            )
+            self._add_cell_inlines(p_right, defn)
+        self._mark("table")
+        self.blank()
 
     def references_heading(self, *, page_break_before: bool = True) -> None:
         self._heading_paragraph(
@@ -1725,8 +1967,33 @@ class _Builder:
                     _add_run(paragraph, str(c_idx + 1), size=11, font_name=self.font_name)
                 target_row_idx += 1
 
+        # Подтабличные источники/примечания — привязаны к таблице без пустой строки
+        table_notes = block.meta.get("notes") or []
+        if table_notes:
+            note_style = self._style("note")
+            for n_idx, note_entry in enumerate(table_notes):
+                p = self._new_paragraph()
+                if note_style is not None:
+                    p.style = note_style
+                is_source = note_entry.get("kind") == "source"
+                self._fmt(
+                    p,
+                    align=WD_ALIGN_PARAGRAPH.LEFT if is_source else WD_ALIGN_PARAGRAPH.JUSTIFY,
+                    left_cm=0.0,
+                    first_cm=0.0 if is_source else self.first_line_cm,
+                    keep_next=(n_idx < len(table_notes) - 1),
+                )
+                prefix = "Источник: " if is_source else f"Примечание {self.caption_dash} "
+                self._run(p, prefix)
+                inlines = note_entry.get("inlines") or [
+                    {"type": "text", "text": note_entry.get("text", ""), "italic": False}
+                ]
+                self._add_inline_tokens(p, inlines, rewrite_refs=True)
+
         self._mark("table")
-        self.blank()
+        if not self._suppress_next_table_blank:
+            self.blank()
+        self._suppress_next_table_blank = False
 
     def external_table(self, block: DocBlock) -> None:
         files = self._require_files(block, "таблица")
@@ -1794,6 +2061,21 @@ class _Builder:
 
     # -- рисунки -----------------------------------------------------------
 
+    def _emit_figure_note(self, block: DocBlock) -> None:
+        """Вывести пояснительный текст (`Подрисуночный текст`) над подписью рисунка."""
+        fig_note = block.meta.get("figure_note")
+        if not fig_note:
+            return
+        p = self._new_paragraph()
+        cap_style = self._style("figure_caption")
+        if cap_style is not None:
+            p.style = cap_style
+        self._fmt(p, align=WD_ALIGN_PARAGRAPH.CENTER, line=None, keep_next=True)
+        inlines = block.meta.get("figure_note_inlines") or [
+            {"type": "text", "text": str(fig_note), "italic": False}
+        ]
+        self._add_inline_tokens(p, inlines, rewrite_refs=True)
+
     def figure(self, block: DocBlock) -> None:
         files = self._require_files(block, "скриншот")
         many = len(files) > 1
@@ -1815,6 +2097,9 @@ class _Builder:
                 font_name=self.font_name,
             )
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
+
+            if idx == len(files):
+                self._emit_figure_note(block)
 
             label = _caption_text("Рисунок", fig_num, name, self.options.em_dash_mode, self.caption_dash)
             if many:
@@ -1931,6 +2216,7 @@ class _Builder:
                 font_name=self.font_name,
             )
             pic.add_run().add_picture(stream, width=Cm(w_cm), height=Cm(h_cm))
+            self._emit_figure_note(block)
             self._emit_figure_caption(fig_num, name)
             self._mark("figure")
 
@@ -1951,9 +2237,10 @@ class _Builder:
         self._run(title, TOC_TITLE, bold=True)
         field_p = self._new_paragraph()
         self._fmt(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
+        has_h3 = any(b.block_type == BlockType.ITEM_HEADING for b in self.report.blocks)
         toc_instr = (
             'TOC \\o "1-3" \\h \\z \\u'
-            if self.use_guap_styles
+            if (self.use_guap_styles or has_h3)
             else 'TOC \\o "1-2" \\h \\z \\u'
         )
         _add_field(
@@ -1981,13 +2268,18 @@ class _Builder:
         refs_emitted = False
         self.ref_counter = 0
 
-        for block in self.report.blocks:
+        in_abstract = False
+        abstract_has_stats = False
+        blocks = self.report.blocks
+
+        for idx, block in enumerate(blocks):
             bt = block.block_type
             if skipping_refs:
                 if bt in (BlockType.LIST_ITEM, BlockType.PARAGRAPH):
                     continue
                 skipping_refs = False
             if bt == BlockType.PAGE_BREAK_SECTION and block.meta.get("kind") == "references":
+                in_abstract = False
                 if include_refs:
                     refs_emitted = True
                     in_refs = True
@@ -1997,11 +2289,53 @@ class _Builder:
                     skipping_refs = True
                     in_refs = False
                 continue
-            if bt in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.PAGE_BREAK_SECTION):
+            if bt in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.ITEM_HEADING, BlockType.PAGE_BREAK_SECTION):
                 in_refs = False
+                if bt == BlockType.PAGE_BREAK_SECTION and block.meta.get("kind") == "abstract":
+                    in_abstract = True
+                    # Проверяем, есть ли внутри реферата явный маркер или ручная строка «Отчёт ... с.»
+                    abstract_has_stats = False
+                    for k in range(idx + 1, len(blocks)):
+                        nb = blocks[k]
+                        if nb.block_type in (
+                            BlockType.SECTION,
+                            BlockType.SUBSECTION,
+                            BlockType.ITEM_HEADING,
+                            BlockType.PAGE_BREAK_SECTION,
+                        ):
+                            break
+                        if nb.meta.get("kind") == "abstract_stats":
+                            abstract_has_stats = True
+                            break
+                        if nb.block_type == BlockType.PARAGRAPH and re.match(
+                            r"^Отч[её]т\b.*\bс\.",
+                            nb.text.strip(),
+                            re.IGNORECASE,
+                        ):
+                            abstract_has_stats = True
+                            break
+                    self.special_section(block)
+                    if not abstract_has_stats:
+                        self.abstract_stats()
+                        abstract_has_stats = True
+                    continue
+                in_abstract = False
             if in_refs and bt in (BlockType.LIST_ITEM, BlockType.PARAGRAPH):
                 self.reference_item(block)
                 continue
+            if in_abstract and bt == BlockType.PARAGRAPH:
+                pkind = block.meta.get("kind")
+                if pkind == "abstract_stats":
+                    self.abstract_stats()
+                    continue
+                if pkind == "abstract_keywords":
+                    self.abstract_keywords(block)
+                    continue
+            if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                next_b = blocks[idx + 1] if idx + 1 < len(blocks) else None
+                self._suppress_next_table_blank = bool(
+                    next_b is not None and next_b.block_type == BlockType.NOTE
+                )
             self._dispatch(block)
 
         if include_refs and not refs_emitted:
@@ -2018,16 +2352,22 @@ class _Builder:
             self.section(block, 1)
         elif bt == BlockType.SUBSECTION:
             self.section(block, 2)
+        elif bt == BlockType.ITEM_HEADING:
+            self.section(block, 3)
         elif bt == BlockType.PAGE_BREAK_SECTION:
             self.special_section(block)
         elif bt == BlockType.PARAGRAPH:
             self.paragraph(block)
         elif bt == BlockType.LIST_ITEM:
             self.list_item(block)
+        elif bt == BlockType.NOTE:
+            self.note(block)
         elif bt == BlockType.FORMULA_BLOCK:
             self.formula(block)
         elif bt == BlockType.TABLE:
             self.table(block, block.rows)
+        elif bt == BlockType.TERM_TABLE:
+            self.term_table(block)
         elif bt == BlockType.EXTERNAL_TABLE:
             self.external_table(block)
         elif bt == BlockType.LISTING:

@@ -43,8 +43,8 @@ _SLOT_TYPES = {
     BlockType.EXTERNAL_TABLE: "таблицы",
 }
 _STEMS = {
-    BlockType.FIGURE: r"(?:рисунк[а-яё]*|рис\.)",
-    BlockType.DIAGRAM: r"(?:рисунк[а-яё]*|рис\.)",
+    BlockType.FIGURE: r"(?:рисун(?:ок|к[а-яё]*)|рис\.)",
+    BlockType.DIAGRAM: r"(?:рисун(?:ок|к[а-яё]*)|рис\.)",
     BlockType.TABLE: r"(?:таблиц[а-яё]*|табл\.)",
     BlockType.EXTERNAL_TABLE: r"(?:таблиц[а-яё]*|табл\.)",
     BlockType.LISTING: r"листинг[а-яё]*",
@@ -63,7 +63,27 @@ _NAMES = {
     BlockType.EXTERNAL_LISTING: "Листинг",
 }
 _TEXT_TYPES = (BlockType.PARAGRAPH, BlockType.LIST_ITEM)
-_HEADINGS = (BlockType.SECTION, BlockType.SUBSECTION, BlockType.PAGE_BREAK_SECTION)
+_HEADINGS = (
+    BlockType.SECTION,
+    BlockType.SUBSECTION,
+    BlockType.ITEM_HEADING,
+    BlockType.PAGE_BREAK_SECTION,
+)
+
+_BROKEN_REF_STEMS: tuple[tuple[str, str, str], ...] = (
+    ("figure", _STEMS[BlockType.FIGURE], "рисунок"),
+    ("table", _STEMS[BlockType.TABLE], "таблицу"),
+    ("listing", _STEMS[BlockType.LISTING], "листинг"),
+)
+_FORMULA_CTX_RE = re.compile(
+    r"(?<!\w)(?:формул|выражен|соотношен|уравнен)[а-яё]*",
+    re.IGNORECASE,
+)
+_FORMULA_NUM_PAREN_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bсм)(?<!\bср)(?<!\bнапр)(?<!\bт\.е)(?<!\bт\.д)(?<!\bрис)(?<!\bтабл)[.!?;]\s+|\n",
+    re.IGNORECASE,
+)
 
 
 def _block_texts(b: DocBlock) -> list[str]:
@@ -162,13 +182,15 @@ def validate_report(
     fig_slot_idx = 0
     table_idx = 0
     listing_idx = 0
+    formula_idx = 0
     sec_fig_idx = 0
     sec_table_idx = 0
     sec_listing_idx = 0
+    sec_formula_idx = 0
 
     def _next_num(kind: str) -> str:
-        nonlocal fig_slot_idx, table_idx, listing_idx
-        nonlocal sec_fig_idx, sec_table_idx, sec_listing_idx
+        nonlocal fig_slot_idx, table_idx, listing_idx, formula_idx
+        nonlocal sec_fig_idx, sec_table_idx, sec_listing_idx, sec_formula_idx
         if options.numbering_mode == "by_section":
             if current_section is not None:
                 if kind == "figure":
@@ -177,6 +199,9 @@ def validate_report(
                 if kind == "table":
                     sec_table_idx += 1
                     return f"{current_section}.{sec_table_idx}"
+                if kind == "formula":
+                    sec_formula_idx += 1
+                    return f"{current_section}.{sec_formula_idx}"
                 sec_listing_idx += 1
                 return f"{current_section}.{sec_listing_idx}"
             if kind == "figure":
@@ -185,6 +210,9 @@ def validate_report(
             if kind == "table":
                 table_idx += 1
                 return str(table_idx)
+            if kind == "formula":
+                formula_idx += 1
+                return str(formula_idx)
             listing_idx += 1
             return str(listing_idx)
         if kind == "figure":
@@ -197,12 +225,72 @@ def validate_report(
                 if options.numbering_mode == "by_lab"
                 else str(table_idx)
             )
+        if kind == "formula":
+            formula_idx += 1
+            return (
+                f"{work_num}.{formula_idx}"
+                if options.numbering_mode == "by_lab"
+                else str(formula_idx)
+            )
         listing_idx += 1
         return (
             f"{work_num}.{listing_idx}"
             if options.numbering_mode == "by_lab"
             else str(listing_idx)
         )
+
+    # Предварительный проход: собираем допустимые номера (и исходные, и итоговые)
+    valid_nums: dict[str, set[str]] = {
+        "figure": set(),
+        "table": set(),
+        "listing": set(),
+        "formula": set(),
+    }
+    _saved_state = (current_section, fig_slot_idx, table_idx, listing_idx, formula_idx, sec_fig_idx, sec_table_idx, sec_listing_idx, sec_formula_idx)
+    for b in doc.blocks:
+        if b.block_type == BlockType.SECTION:
+            current_section = (b.number or "").strip() or None
+            sec_fig_idx = sec_table_idx = sec_listing_idx = sec_formula_idx = 0
+        elif b.block_type == BlockType.PAGE_BREAK_SECTION:
+            if b.meta.get("kind") in (
+                "abstract",
+                "terms",
+                "abbreviations",
+                "introduction",
+                "conclusions",
+                "references",
+            ):
+                current_section = None
+        elif b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+            valid_nums["figure"].add(_next_num("figure"))
+            if b.number:
+                valid_nums["figure"].add(b.number.strip())
+        elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            valid_nums["table"].add(_next_num("table"))
+            if b.number:
+                valid_nums["table"].add(b.number.strip())
+        elif b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+            valid_nums["listing"].add(_next_num("listing"))
+            if b.number:
+                valid_nums["listing"].add(b.number.strip())
+        elif b.block_type == BlockType.FORMULA_BLOCK and b.number:
+            valid_nums["formula"].add(_next_num("formula"))
+            valid_nums["formula"].add(b.number.strip())
+    (
+        current_section,
+        fig_slot_idx,
+        table_idx,
+        listing_idx,
+        formula_idx,
+        sec_fig_idx,
+        sec_table_idx,
+        sec_listing_idx,
+        sec_formula_idx,
+    ) = _saved_state
+
+    in_references = False
+    in_terms_or_abbr = False
+    reported_broken_refs: set[tuple[int, str, str]] = set()
 
     for idx, b in enumerate(doc.blocks):
         if b.block_type == BlockType.SECTION:
@@ -211,9 +299,83 @@ def validate_report(
             sec_fig_idx = 0
             sec_table_idx = 0
             sec_listing_idx = 0
+            sec_formula_idx = 0
+            in_references = False
+            in_terms_or_abbr = False
         elif b.block_type == BlockType.PAGE_BREAK_SECTION:
-            if b.meta.get("kind") in ("introduction", "conclusions", "references"):
+            sp_kind = b.meta.get("kind")
+            if sp_kind in (
+                "abstract",
+                "terms",
+                "abbreviations",
+                "introduction",
+                "conclusions",
+                "references",
+            ):
                 current_section = None
+            in_references = sp_kind == "references"
+            in_terms_or_abbr = sp_kind in ("terms", "abbreviations")
+
+        # Проверка п. 3.14 ГУАП: минимум 3 записи в перечне сокращений
+        if b.block_type == BlockType.TERM_TABLE and b.meta.get("kind") == "abbreviations":
+            if len(b.rows) < 3:
+                issues.append(
+                    ValidationIssue(
+                        IssueLevel.WARNING,
+                        f"По п. 3.14 правил ГУАП в разделе «ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ» "
+                        f"рекомендуется указывать не менее 3 записей (найдено: {len(b.rows)}).",
+                        idx,
+                        target_tab="text",
+                        source_line=b.source_line,
+                    )
+                )
+
+        # Проверка битых текстовых ссылок на рисунки / таблицы / листинги / формулы
+        if (
+            b.block_type in _TEXT_TYPES
+            and not in_references
+            and not in_terms_or_abbr
+            and b.meta.get("kind") not in ("abstract_stats", "abstract_keywords")
+        ):
+            for kind, stem, label_acc in _BROKEN_REF_STEMS:
+                for ref_num in sorted(_extract_mentioned_numbers(b.text, stem)):
+                    if ref_num.isdigit() and int(ref_num) >= 1000:
+                        continue
+                    if ref_num not in valid_nums[kind]:
+                        dedup_key = (idx, kind, ref_num)
+                        if dedup_key not in reported_broken_refs:
+                            reported_broken_refs.add(dedup_key)
+                            issues.append(
+                                ValidationIssue(
+                                    IssueLevel.WARNING,
+                                    f"Битая ссылка: в тексте упоминается «{label_acc} {ref_num}», "
+                                    f"но объекта с таким номером нет в отчёте.",
+                                    idx,
+                                    target_tab="text",
+                                    source_line=b.source_line,
+                                )
+                            )
+            for sent in _SENTENCE_SPLIT_RE.split(b.text):
+                if not _FORMULA_CTX_RE.search(sent):
+                    continue
+                for fm in _FORMULA_NUM_PAREN_RE.finditer(sent):
+                    fnum = fm.group("num")
+                    if fnum.isdigit() and int(fnum) >= 1000:
+                        continue
+                    if fnum not in valid_nums["formula"]:
+                        dedup_key = (idx, "formula", fnum)
+                        if dedup_key not in reported_broken_refs:
+                            reported_broken_refs.add(dedup_key)
+                            issues.append(
+                                ValidationIssue(
+                                    IssueLevel.WARNING,
+                                    f"Битая ссылка: в тексте упоминается «формула ({fnum})», "
+                                    f"но формулы с таким номером нет в отчёте.",
+                                    idx,
+                                    target_tab="text",
+                                    source_line=b.source_line,
+                                )
+                            )
 
         expected_num: str | None = None
         if b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
@@ -222,6 +384,8 @@ def validate_report(
             expected_num = _next_num("table")
         elif b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
             expected_num = _next_num("listing")
+        elif b.block_type == BlockType.FORMULA_BLOCK and b.number:
+            expected_num = _next_num("formula")
 
         display_num = expected_num or b.number
 

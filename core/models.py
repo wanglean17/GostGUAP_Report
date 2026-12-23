@@ -145,9 +145,12 @@ class BlockType(str, Enum):
 
     SECTION = "section"
     SUBSECTION = "subsection"
+    ITEM_HEADING = "item_heading"  # 3-й уровень: Заголовок пункта (2.1.1)
     PARAGRAPH = "paragraph"
     LIST_ITEM = "list_item"
+    NOTE = "note"  # одиночное примечание или нумерованная группа «Примечания»
     TABLE = "table"
+    TERM_TABLE = "term_table"  # 2-колоночная таблица без рамок (термины/сокращения)
     LISTING = "listing"
     FIGURE_GROUP = "figure_group"
     FORMULA_BLOCK = "formula_block"

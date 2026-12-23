@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -46,6 +47,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -405,6 +407,9 @@ class MainWindow(QMainWindow):
         self.action_autofix_typography.triggered.connect(self.apply_typography_autofix)
         self.tools_menu.addAction(self.action_autofix_typography)
 
+        self.insert_gost_menu = self.tools_menu.addMenu("Вставить ГОСТ-блок")
+        self._populate_gost_snippets_menu(self.insert_gost_menu)
+
         self.help_menu = menu_bar.addMenu("Справка")
 
         self.action_check_updates = QAction("Проверить обновления...", self)
@@ -539,6 +544,16 @@ class MainWindow(QMainWindow):
         )
         self.bibliography_btn.clicked.connect(self.open_bibliography_dialog)
 
+        self.insert_gost_btn = QToolButton()
+        self.insert_gost_btn.setText("Вставить ГОСТ-блок")
+        self.insert_gost_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.insert_gost_btn.setToolTip(
+            "Быстрая вставка шаблонов: Реферат, Термины, Сокращения, Примечание, Источник, Подрисуночный текст"
+        )
+        gost_btn_menu = QMenu(self.insert_gost_btn)
+        self._populate_gost_snippets_menu(gost_btn_menu)
+        self.insert_gost_btn.setMenu(gost_btn_menu)
+
         self.parse_btn = QPushButton("Разобрать текст")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self.parse_current_markdown)
@@ -550,6 +565,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.clear_md_btn)
         toolbar.addWidget(self.autofix_typography_btn)
         toolbar.addWidget(self.bibliography_btn)
+        toolbar.addWidget(self.insert_gost_btn)
         toolbar.addWidget(self.parse_btn)
         toolbar.addStretch(1)
         toolbar.addWidget(self.parse_status_badge)
@@ -1222,6 +1238,15 @@ class MainWindow(QMainWindow):
                 parent_item = current_section or self.structure_tree.invisibleRootItem()
                 parent_item.addChild(item)
                 current_subsection = item
+            elif bt == BlockType.ITEM_HEADING:
+                item = QTreeWidgetItem([f"Пункт {block.number}".strip(), block.text])
+                item.setForeground(0, heading_color)
+                parent_item = (
+                    current_subsection
+                    or current_section
+                    or self.structure_tree.invisibleRootItem()
+                )
+                parent_item.addChild(item)
             else:
                 parent_item = (
                     current_subsection
@@ -1312,6 +1337,16 @@ class MainWindow(QMainWindow):
             return f"[СЛОТ] {cap}", block.meta.get("file_hint", "")[:80], True
         if bt == BlockType.TABLE:
             return f"Таблица {block.number}", block.caption or f"{len(block.rows)} строк", False
+        if bt == BlockType.TERM_TABLE:
+            kind_lbl = (
+                "Термины и определения"
+                if block.meta.get("kind") == "terms"
+                else "Перечень сокращений"
+            )
+            return kind_lbl, f"{len(block.rows)} записей", False
+        if bt == BlockType.NOTE:
+            mode_lbl = "Примечания" if block.meta.get("mode") == "group" else "Примечание"
+            return mode_lbl, block.text[:70], False
         if bt == BlockType.LISTING:
             return f"Листинг {block.number} ({block.language or 'text'})", block.caption, False
         if bt == BlockType.FORMULA_BLOCK:
@@ -1321,6 +1356,87 @@ class MainWindow(QMainWindow):
             prefix = f"{block.list_index})" if block.ordered else "•"
             return f"Список (ур. {block.level}) {prefix}", block.text[:70], False
         return "Абзац", block.text[:70], False
+
+    GOST_SNIPPETS: tuple[tuple[str, str, str], ...] = (
+        (
+            "abstract",
+            "Реферат",
+            "## РЕФЕРАТ\n\n"
+            "[АВТОСТАТИСТИКА РЕФЕРАТА]\n\n"
+            "Ключевые слова: ТЕРМИН 1, ТЕРМИН 2, ТЕРМИН 3\n\n"
+            "Объём и содержание работы: краткое описание цели, методов и результатов.\n",
+        ),
+        (
+            "terms",
+            "Термины и определения",
+            "## ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ\n\n"
+            "| Термин | Определение |\n"
+            "|---|---|\n"
+            "| Алгоритм | точное предписание, определяющее вычислительный процесс |\n"
+            "| Интерфейс | граница взаимодействия между программными компонентами |\n",
+        ),
+        (
+            "abbreviations",
+            "Перечень сокращений",
+            "## ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ\n\n"
+            "| Обозначение | Расшифровка |\n"
+            "|---|---|\n"
+            "| БД | база данных |\n"
+            "| ОС | операционная система |\n"
+            "| API | программный интерфейс приложения |\n",
+        ),
+        (
+            "note_single",
+            "Примечание",
+            "Примечание — Текст примечания.\n",
+        ),
+        (
+            "note_group",
+            "Примечания (список)",
+            "Примечания\n1 Текст первого примечания.\n2 Текст второго примечания.\n",
+        ),
+        (
+            "table_source",
+            "Источник к таблице",
+            "Источник: составлено автором по результатам эксперимента.\n",
+        ),
+        (
+            "figure_note",
+            "Подрисуночный текст",
+            "Подрисуночный текст: 1 — первый элемент; 2 — второй элемент.\n",
+        ),
+    )
+
+    def _populate_gost_snippets_menu(self, menu: QMenu) -> None:
+        for key, label, _template in self.GOST_SNIPPETS:
+            act = QAction(label, menu)
+            act.triggered.connect(lambda _checked=False, k=key: self.insert_gost_snippet(k))
+            menu.addAction(act)
+
+    def insert_gost_snippet(self, snippet_key: str) -> bool:
+        """Вставить ГОСТ-шаблон в редактор Markdown в позицию курсора."""
+        template = next(
+            (tpl for key, _lbl, tpl in self.GOST_SNIPPETS if key == snippet_key),
+            None,
+        )
+        if template is None or not hasattr(self, "markdown_edit"):
+            return False
+        self.tabs.setCurrentIndex(1)
+        cursor = self.markdown_edit.textCursor()
+        text = self.markdown_edit.toPlainText()
+        pos = cursor.position()
+        prefix = ""
+        if pos > 0:
+            before = text[:pos]
+            if not before.endswith("\n\n"):
+                prefix = "\n" if before.endswith("\n") else "\n\n"
+        suffix = "\n" if pos < len(text) and not text[pos:].startswith("\n") else ""
+        cursor.beginEditBlock()
+        cursor.insertText(prefix + template + suffix)
+        cursor.endEditBlock()
+        self.markdown_edit.setTextCursor(cursor)
+        self.markdown_edit.setFocus()
+        return True
 
     def _on_load_markdown_file(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(

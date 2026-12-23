@@ -2,12 +2,18 @@
 
 Соглашения по блокам (`DocBlock`):
 
-* SECTION / SUBSECTION — ``number`` + ``text``.
-* PAGE_BREAK_SECTION (SpecialSection) — ``meta["kind"]`` = ``conclusions`` | ``references``.
+* SECTION / SUBSECTION / ITEM_HEADING — ``number`` + ``text`` (уровни 1 / 2 / 3).
+* PAGE_BREAK_SECTION (SpecialSection) — ``meta["kind"]`` =
+  ``abstract`` | ``terms`` | ``abbreviations`` | ``introduction`` | ``conclusions`` | ``references``.
 * PARAGRAPH / LIST_ITEM — ``text`` (плоский текст) и ``meta["inlines"]`` (токены).
   LIST_ITEM: ``level`` 1|2, ``ordered``, ``list_index``.
-* TABLE — ``number``, ``caption`` (только название), ``rows`` (первая строка — шапка).
+* NOTE — одиночное примечание (``meta["mode"]="single"``) или группа «Примечания»
+  (``meta["mode"]="group"``, ``items=[{"index", "text", "inlines"}]``).
+* TABLE — ``number``, ``caption`` (только название), ``rows`` (первая строка — шапка),
+  необязательно ``meta["notes"]`` (подтабличные источники/примечания).
   Если подпись не найдена: номер ``{work}.{idx}``, ``caption=""``, ``meta["auto_caption"]=True``.
+* TERM_TABLE — 2-колоночная таблица без рамок для терминов или сокращений
+  (``meta["kind"] = "terms" | "abbreviations"``), отсортирована кириллица → латиница.
 * LISTING — ``number``, ``caption``, ``language``, ``text`` (код).
 * FIGURE — слот скриншота: ``slot_id``, ``number``, ``caption``,
   ``meta["hint"]`` (подсказка «Что должно быть на скриншоте»), ``meta["is_grouped"]``.
@@ -152,15 +158,43 @@ def strip_inline_markup(text: str) -> str:
 # Регулярные выражения структуры
 # --------------------------------------------------------------------------
 
+_H1_STRUCT_RE = re.compile(r"^#(?!#)\s+(.+?)\s*#*\s*$")
 _SECTION_RE = re.compile(r"^##(?!#)\s+(?:(\d+)[.)]?\s+)?(.+?)\s*#*\s*$")
 _SUBSECTION_RE = re.compile(r"^###(?!#)\s+(?:(\d+(?:\.\d+)+)[.)]?\s+)?(.+?)\s*#*\s*$")
-_TITLE_PAGE_RE = re.compile(r"^##\s+Титульный\s+лист\b", re.IGNORECASE)
+_ITEM_H4_RE = re.compile(r"^####(?!#)\s+(?:(\d+(?:\.\d+)+)[.)]?\s+)?(.+?)\s*#*\s*$")
+_TITLE_PAGE_RE = re.compile(r"^#{1,2}\s+Титульный\s+лист\b", re.IGNORECASE)
 _MEMO_RE = re.compile(r"^#{1,6}\s+.*памятк", re.IGNORECASE)
 _HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
 _HINT_RE = re.compile(
     r"^[\s*_>-]*Что\s+должно\s+быть\s+на\s+скриншоте\s*[:：]?[\s*_]*[:：]?\s*(.*)$",
     re.IGNORECASE,
 )
+_FIG_NOTE_RE = re.compile(
+    r"^(?:>\s*)?[\s*_]*(?:Подрисуночный\s+текст|Пояснения(?:\s+к\s+рисунку)?)\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_NOTE_SINGLE_RE = re.compile(
+    r"^(?:>\s*)?[\s*_]*Примечание(?:\s*[–—:-]+|\s+[–—-])\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_NOTES_GROUP_HEADER_RE = re.compile(
+    r"^(?:>\s*)?[\s*_]*Примечания\s*:?[\s*_]*$",
+    re.IGNORECASE,
+)
+_NOTES_GROUP_ITEM_RE = re.compile(r"^(?:>\s*)?(\d+)[.)]?\s+(.+?)\s*$")
+_TABLE_SOURCE_RE = re.compile(
+    r"^(?:>\s*)?[\s*_]*Источник(?:и)?\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_ABSTRACT_STATS_MARKER_RE = re.compile(
+    r"^\[АВТОСТАТИСТИКА\s+РЕФЕРАТА\]$",
+    re.IGNORECASE,
+)
+_ABSTRACT_KEYWORDS_RE = re.compile(
+    r"^[\s*_]*Ключевые\s+слова\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_PAIR_SPLIT_DASH_RE = re.compile(r"^(.+?)\s+[–—-]\s+(.+?)$")
 _INSTR_RE = re.compile(r"^[\s*_>-]*Инструкция\s*[:：]", re.IGNORECASE)
 _MARKER_RE = re.compile(r"^[\s*_>•-]*\[ВСТАВИТЬ\s+(.+?)\][\s*_]*$", re.IGNORECASE)
 _CAPTION_RE = re.compile(
@@ -171,6 +205,35 @@ _SEP_CELL_RE = re.compile(r"^:?-+:?$")
 _FILE_SLICE_RE = re.compile(
     r"^(?P<fname>[^\s:][^:\n]*?):(?P<start>\d*)\s*[-–—]\s*(?P<end>\d*)(?:\s+(?P<extra>.*))?$"
 )
+
+# Алфавитная сортировка для терминов и сокращений: кириллица А–Я -> латиница A–Z -> прочее
+_CYR_ALPHABET = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+_CYR_ORDER = {ch: idx for idx, ch in enumerate(_CYR_ALPHABET)}
+
+
+def gost_sort_key(term: str) -> tuple[int, list[tuple[int, int]]]:
+    """Ключ сортировки терминов/сокращений по п. 3.14 ГУАП (кириллица А–Я, затем латиница A–Z)."""
+    clean = strip_inline_markup(term).strip().lstrip("«\"'(").lower()
+    if not clean:
+        return (3, [])
+    first = clean[0]
+    if first in _CYR_ORDER:
+        group = 0
+    elif "a" <= first <= "z":
+        group = 1
+    else:
+        group = 2
+    seq: list[tuple[int, int]] = []
+    for ch in clean:
+        if ch in _CYR_ORDER:
+            seq.append((0, _CYR_ORDER[ch]))
+        elif "a" <= ch <= "z":
+            seq.append((1, ord(ch) - ord("a")))
+        elif ch.isdigit():
+            seq.append((2, ord(ch)))
+        else:
+            seq.append((3, ord(ch)))
+    return (group, seq)
 
 
 def _parse_file_slice_hint(rest: str) -> tuple[str, int | None, int | None, str]:
@@ -198,6 +261,11 @@ def _parse_file_slice_hint(rest: str) -> tuple[str, int | None, int | None, str]
     return cleaned, None, None, ""
 
 SPECIAL_SECTIONS = {
+    "реферат": "abstract",
+    "термины и определения": "terms",
+    "перечень сокращений и обозначений": "abbreviations",
+    "обозначения и сокращения": "abbreviations",
+    "сокращения и обозначения": "abbreviations",
     "введение": "introduction",
     "выводы": "conclusions",
     "вывод": "conclusions",
@@ -208,6 +276,15 @@ SPECIAL_SECTIONS = {
     "библиографический список": "references",
     "использованные источники": "references",
     "литература": "references",
+}
+
+_TERM_HEADER_COL1 = {"термин", "обозначение", "сокращение", "сокращения", "термины", "обозначение / сокращение"}
+_TERM_HEADER_COL2 = {"определение", "расшифровка", "значение", "описание", "пояснение"}
+
+_SPECIAL_CANONICAL_TITLES = {
+    "abstract": "РЕФЕРАТ",
+    "terms": "ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ",
+    "abbreviations": "ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ",
 }
 
 _LANG_BY_EXT = {
@@ -293,6 +370,14 @@ def _extract_title_hints(lines: list[str]) -> dict[str, str]:
     return hints
 
 
+def _is_special_h1_line(line: str) -> bool:
+    m = _H1_STRUCT_RE.match(line.strip())
+    if not m:
+        return False
+    title = strip_inline_markup(m.group(1)).rstrip(".").strip().lower()
+    return title in SPECIAL_SECTIONS
+
+
 def _clean_ai_noise_with_lines(text: str) -> tuple[list[tuple[int, str]], dict[str, str]]:
     """Убрать шум ИИ, сохранив 1-based номера строк исходного Markdown."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "\t").split("\n")
@@ -316,7 +401,7 @@ def _clean_ai_noise_with_lines(text: str) -> tuple[list[tuple[int, str]], dict[s
             in_title = True
             continue
         if in_title:
-            if _SECTION_RE.match(line.strip()):
+            if _SECTION_RE.match(line.strip()) or _is_special_h1_line(line):
                 in_title = False
             else:
                 title_lines.append(line)
@@ -327,13 +412,13 @@ def _clean_ai_noise_with_lines(text: str) -> tuple[list[tuple[int, str]], dict[s
             continue
         kept.append((line_no, line))
 
-    # отбросить преамбулу до первого раздела «##»
+    # отбросить преамбулу до первого раздела «##» или спецраздела «# РЕФЕРАТ / ВВЕДЕНИЕ ...»
     in_code = False
     first = None
     for idx, (_, line) in enumerate(kept):
         if _is_fence(line):
             in_code = not in_code
-        elif not in_code and _SECTION_RE.match(line.strip()):
+        elif not in_code and (_SECTION_RE.match(line.strip()) or _is_special_h1_line(line)):
             first = idx
             break
     if first is not None:
@@ -397,6 +482,136 @@ def _inline_meta(text: str) -> tuple[str, dict[str, Any]]:
     return tokens_to_plain(tokens).strip(), {"inlines": [t.to_dict() for t in tokens]}
 
 
+def _strip_outer_emphasis(text: str) -> str:
+    """Снять парные внешние маркеры *...* / **...** / _..._ у строки примечания."""
+    s = text.strip()
+    for delim in ("**", "__", "*", "_"):
+        if s.startswith(delim) and s.endswith(delim) and len(s) > 2 * len(delim):
+            s = s[len(delim) : -len(delim)].strip()
+    return s
+
+
+def _strip_trailing_emph(text: str) -> str:
+    """Снять закрывающие маркеры * / _, оставшиеся после `*Примечание: текст*`."""
+    s = text.strip()
+    while s.endswith(("*", "_")) and s.count(s[-1]) % 2 == 1:
+        s = s[:-1].rstrip()
+    return s
+
+
+def _parse_single_note_body(raw_body: str) -> tuple[str, dict[str, Any]]:
+    body = _strip_trailing_emph(raw_body.strip())
+    return _inline_meta(body)
+
+
+def _is_term_header_row(row: list[str]) -> bool:
+    if len(row) < 2:
+        return False
+    c1 = strip_inline_markup(row[0]).strip().lower().rstrip(":")
+    c2 = strip_inline_markup(row[1]).strip().lower().rstrip(":")
+    return c1 in _TERM_HEADER_COL1 and c2 in _TERM_HEADER_COL2
+
+
+def _normalize_keywords_line(raw_kw: str) -> tuple[str, list[str]]:
+    raw_clean = strip_inline_markup(_strip_trailing_emph(raw_kw))
+    parts = [p.strip().rstrip(".").strip().upper() for p in re.split(r"[,;]+", raw_clean)]
+    keywords = [p for p in parts if p]
+    return ", ".join(keywords), keywords
+
+
+def _looks_like_caps_keywords(line: str) -> bool:
+    s = line.strip()
+    if not s or "," not in s:
+        return False
+    if s.startswith(("#", "|", "[", ">", "-", "*", "•")):
+        return False
+    plain = strip_inline_markup(s)
+    if re.search(r"[a-zа-яё]", plain):
+        return False
+    if not re.search(r"[A-ZА-ЯЁ]{2,}", plain):
+        return False
+    parts = [p.strip() for p in plain.split(",") if p.strip()]
+    return len(parts) >= 2
+
+
+def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
+    """Собрать записи внутри ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ / ПЕРЕЧЕНЬ СОКРАЩЕНИЙ в единый TERM_TABLE."""
+    out: list[DocBlock] = []
+    i = 0
+    while i < len(blocks):
+        b = blocks[i]
+        out.append(b)
+        if b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") in (
+            "terms",
+            "abbreviations",
+        ):
+            kind = str(b.meta["kind"])
+            j = i + 1
+            entries: list[list[str]] = []
+            start_line: int | None = None
+            end_line: int | None = None
+            unmatched: list[DocBlock] = []
+
+            while j < len(blocks):
+                cur = blocks[j]
+                if cur.block_type in (
+                    BlockType.SECTION,
+                    BlockType.SUBSECTION,
+                    BlockType.ITEM_HEADING,
+                    BlockType.PAGE_BREAK_SECTION,
+                ):
+                    break
+                if start_line is None:
+                    start_line = cur.source_line
+                end_line = cur.source_end_line or cur.source_line
+
+                if cur.block_type == BlockType.TABLE and cur.rows:
+                    raw_rows = cur.meta.get("raw_rows") or cur.rows
+                    for r_idx, row in enumerate(raw_rows):
+                        if r_idx == 0 and _is_term_header_row(row):
+                            continue
+                        if len(row) >= 2 and (row[0].strip() or row[1].strip()):
+                            entries.append(
+                                [
+                                    strip_inline_markup(row[0]).strip(),
+                                    strip_inline_markup(row[1]).strip(),
+                                ]
+                            )
+                elif cur.block_type in (BlockType.PARAGRAPH, BlockType.LIST_ITEM):
+                    lines_in_block = cur.text.splitlines() if "\n" in cur.text else [cur.text]
+                    matched_any = False
+                    for ln in lines_in_block:
+                        m_pair = _PAIR_SPLIT_DASH_RE.match(ln.strip())
+                        if m_pair:
+                            term = strip_inline_markup(m_pair.group(1)).strip()
+                            defn = strip_inline_markup(m_pair.group(2)).strip()
+                            if term and defn:
+                                entries.append([term, defn])
+                                matched_any = True
+                    if not matched_any:
+                        unmatched.append(cur)
+                else:
+                    unmatched.append(cur)
+                j += 1
+
+            if entries:
+                entries.sort(key=lambda pair: gost_sort_key(pair[0]))
+                out.append(
+                    DocBlock(
+                        BlockType.TERM_TABLE,
+                        rows=entries,
+                        meta={"kind": kind, "sorted": True},
+                        source_line=start_line,
+                        source_end_line=end_line,
+                    )
+                )
+            out.extend(unmatched)
+            i = j
+            continue
+        i += 1
+    return out
+
+
 def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     """Разобрать Markdown-отчёт. ``work_num`` — номер работы для подписей."""
     work = str(work_num)
@@ -413,7 +628,16 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     listing_file_slots: dict[str, str] = {}
     para: list[str] = []
     para_lines: list[int] = []
-    state: dict[str, Any] = {"last_item": None, "hint": "", "caption": None}
+    state: dict[str, Any] = {
+        "last_item": None,
+        "hint": "",
+        "fig_note": None,
+        "caption": None,
+    }
+    current_h1_num = ""
+    current_h2_num = ""
+    item_counter = 0
+    current_special_kind: str | None = None
 
     def add_warning(message: str, source_line: int | None = None) -> None:
         item = ParserWarning(message=message, source_line=source_line)
@@ -445,7 +669,51 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         blocks.append(block)
         state["last_item"] = None
         state["hint"] = ""
+        state["fig_note"] = None
         state["caption"] = None
+
+    def _apply_fig_note(meta: dict[str, Any], note_info: tuple[str, list[dict[str, Any]], int] | None) -> None:
+        if note_info is not None:
+            meta["figure_note"] = note_info[0]
+            meta["figure_note_inlines"] = note_info[1]
+            meta["figure_note_line"] = note_info[2]
+
+    def _consume_table_footers(j: int) -> tuple[list[dict[str, Any]], int]:
+        """Собрать подтабличные строки `Источник:` / `*Примечание:` сразу после таблицы."""
+        notes: list[dict[str, Any]] = []
+        cur = j
+        while cur < n:
+            line_s = lines[cur].strip()
+            if not line_s:
+                break
+            sm = _TABLE_SOURCE_RE.match(line_s)
+            if sm:
+                plain, meta = _parse_single_note_body(sm.group(1))
+                notes.append(
+                    {
+                        "kind": "source",
+                        "text": plain,
+                        "inlines": meta["inlines"],
+                        "source_line": line_nos[cur],
+                    }
+                )
+                cur += 1
+                continue
+            nm = _NOTE_SINGLE_RE.match(line_s)
+            if nm:
+                plain, meta = _parse_single_note_body(nm.group(1))
+                notes.append(
+                    {
+                        "kind": "note",
+                        "text": plain,
+                        "inlines": meta["inlines"],
+                        "source_line": line_nos[cur],
+                    }
+                )
+                cur += 1
+                continue
+            break
+        return notes, cur
 
     def flush_para() -> None:
         if para:
@@ -521,7 +789,16 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 code.pop()
 
             if diagram_engine:
-                cap_after, j_after = take_caption("Рисунок", i)
+                fig_note = state["fig_note"]
+                j_scan = i
+                k_scan = next_nonblank(j_scan)
+                if k_scan < n:
+                    fnm = _FIG_NOTE_RE.match(lines[k_scan].strip())
+                    if fnm:
+                        fn_plain, fn_meta = _parse_single_note_body(fnm.group(1))
+                        fig_note = (fn_plain, fn_meta["inlines"], line_nos[k_scan])
+                        j_scan = k_scan + 1
+                cap_after, j_after = take_caption("Рисунок", j_scan)
                 cap_before = state["caption"]
                 if cap_after is not None:
                     explicit, name = cap_after
@@ -531,6 +808,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 elif cap_before and cap_before[0] == "Рисунок":
                     explicit, name = cap_before[1], cap_before[2]
                     auto_cap = False
+                    i = j_scan
                 else:
                     explicit = None
                     name = (
@@ -539,7 +817,15 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         else "Диаграмма"
                     )
                     auto_cap = True
+                    i = j_scan
                 number = auto_number("figure", explicit)
+                diag_meta: dict[str, Any] = {
+                    "engine": diagram_engine,
+                    "code_start_line": code_start_line,
+                    "auto_caption": auto_cap,
+                    "is_grouped": False,
+                }
+                _apply_fig_note(diag_meta, fig_note)
                 emit(
                     DocBlock(
                         BlockType.DIAGRAM,
@@ -547,12 +833,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         number=number,
                         caption=name,
                         language=diagram_engine,
-                        meta={
-                            "engine": diagram_engine,
-                            "code_start_line": code_start_line,
-                            "auto_caption": auto_cap,
-                            "is_grouped": False,
-                        },
+                        meta=diag_meta,
                         source_line=start_line,
                         source_end_line=end_line,
                     )
@@ -577,19 +858,71 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             continue
 
         # --- headings ---
-        m = _SUBSECTION_RE.match(s)
+        m = _ITEM_H4_RE.match(s)
         if m:
             flush_para()
+            current_special_kind = None
+            explicit_num = m.group(1) or ""
+            title = strip_inline_markup(m.group(2)).rstrip(".")
+            if explicit_num:
+                item_num = explicit_num
+                tail = explicit_num.split(".")[-1]
+                if tail.isdigit():
+                    item_counter = int(tail)
+            elif current_h2_num:
+                item_counter += 1
+                item_num = f"{current_h2_num}.{item_counter}"
+            elif current_h1_num:
+                item_counter += 1
+                item_num = f"{current_h1_num}.{item_counter}"
+            else:
+                item_num = ""
             emit(
                 DocBlock(
-                    BlockType.SUBSECTION,
-                    text=strip_inline_markup(m.group(2)),
-                    number=m.group(1) or "",
-                    level=2,
+                    BlockType.ITEM_HEADING,
+                    text=title,
+                    number=item_num,
+                    level=3,
                     source_line=cur_line,
                     source_end_line=cur_line,
                 )
             )
+            i += 1
+            continue
+        m = _SUBSECTION_RE.match(s)
+        if m:
+            flush_para()
+            current_special_kind = None
+            num = m.group(1) or ""
+            title = strip_inline_markup(m.group(2)).rstrip(".")
+            if num and num.count(".") >= 2:
+                # Явный трёхуровневый заголовок ### 2.1.1 Название -> уровень 3
+                tail = num.split(".")[-1]
+                if tail.isdigit():
+                    item_counter = int(tail)
+                emit(
+                    DocBlock(
+                        BlockType.ITEM_HEADING,
+                        text=title,
+                        number=num,
+                        level=3,
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
+            else:
+                current_h2_num = num
+                item_counter = 0
+                emit(
+                    DocBlock(
+                        BlockType.SUBSECTION,
+                        text=title,
+                        number=num,
+                        level=2,
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
             i += 1
             continue
         m = _SECTION_RE.match(s)
@@ -598,28 +931,63 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             title = strip_inline_markup(m.group(2)).rstrip(".")
             kind = SPECIAL_SECTIONS.get(title.lower())
             if kind and not m.group(1):
+                current_h1_num = ""
+                current_h2_num = ""
+                item_counter = 0
+                current_special_kind = kind
+                sp_meta: dict[str, Any] = {"kind": kind}
+                if kind in _SPECIAL_CANONICAL_TITLES:
+                    sp_meta["canonical_title"] = _SPECIAL_CANONICAL_TITLES[kind]
                 emit(
                     DocBlock(
                         BlockType.PAGE_BREAK_SECTION,
                         text=title,
-                        meta={"kind": kind},
+                        meta=sp_meta,
                         source_line=cur_line,
                         source_end_line=cur_line,
                     )
                 )
             else:
+                current_h1_num = m.group(1) or ""
+                current_h2_num = ""
+                item_counter = 0
+                current_special_kind = None
                 emit(
                     DocBlock(
                         BlockType.SECTION,
                         text=title,
-                        number=m.group(1) or "",
+                        number=current_h1_num,
                         source_line=cur_line,
                         source_end_line=cur_line,
                     )
                 )
             i += 1
             continue
-        if s.startswith("#"):  # прочие заголовки (# и ####+) — как абзац без #
+        m = _H1_STRUCT_RE.match(s)
+        if m:
+            title = strip_inline_markup(m.group(1)).rstrip(".")
+            kind = SPECIAL_SECTIONS.get(title.lower())
+            if kind:
+                flush_para()
+                current_h1_num = ""
+                current_h2_num = ""
+                item_counter = 0
+                current_special_kind = kind
+                sp_meta = {"kind": kind}
+                if kind in _SPECIAL_CANONICAL_TITLES:
+                    sp_meta["canonical_title"] = _SPECIAL_CANONICAL_TITLES[kind]
+                emit(
+                    DocBlock(
+                        BlockType.PAGE_BREAK_SECTION,
+                        text=title,
+                        meta=sp_meta,
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
+                i += 1
+                continue
+        if s.startswith("#"):  # прочие заголовки (# и #####+) — как абзац без #
             flush_para()
             plain, meta = _inline_meta(s.lstrip("#").strip())
             if plain:
@@ -635,11 +1003,118 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             i += 1
             continue
 
-        # --- подсказка скриншота (вне слота) ---
+        # --- спецблоки внутри РЕФЕРАТ ---
+        if current_special_kind == "abstract":
+            if _ABSTRACT_STATS_MARKER_RE.match(s):
+                flush_para()
+                emit(
+                    DocBlock(
+                        BlockType.PARAGRAPH,
+                        text="",
+                        meta={"kind": "abstract_stats"},
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
+                i += 1
+                continue
+            kwm = _ABSTRACT_KEYWORDS_RE.match(s)
+            if kwm:
+                flush_para()
+                kw_text, kw_list = _normalize_keywords_line(kwm.group(1))
+                emit(
+                    DocBlock(
+                        BlockType.PARAGRAPH,
+                        text=kw_text,
+                        meta={"kind": "abstract_keywords", "keywords": kw_list},
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
+                i += 1
+                continue
+            if _looks_like_caps_keywords(s):
+                flush_para()
+                kw_text, kw_list = _normalize_keywords_line(s)
+                emit(
+                    DocBlock(
+                        BlockType.PARAGRAPH,
+                        text=kw_text,
+                        meta={"kind": "abstract_keywords", "keywords": kw_list},
+                        source_line=cur_line,
+                        source_end_line=cur_line,
+                    )
+                )
+                i += 1
+                continue
+
+        # --- подсказка скриншота / подрисуночный текст (вне слота) ---
         hm = _HINT_RE.match(s)
         if hm:
             flush_para()
             state["hint"] = re.sub(r"[*_\s]+$", "", hm.group(1)).strip()
+            i += 1
+            continue
+        fnm = _FIG_NOTE_RE.match(s)
+        if fnm:
+            flush_para()
+            fn_plain, fn_meta = _parse_single_note_body(fnm.group(1))
+            state["fig_note"] = (fn_plain, fn_meta["inlines"], cur_line)
+            i += 1
+            continue
+
+        # --- нумерованная группа примечаний «Примечания» ---
+        if _NOTES_GROUP_HEADER_RE.match(s):
+            j_notes = next_nonblank(i + 1)
+            note_items: list[dict[str, Any]] = []
+            end_note_line = cur_line
+            while j_notes < n:
+                ns = lines[j_notes].strip()
+                if not ns:
+                    break
+                nim = _NOTES_GROUP_ITEM_RE.match(ns)
+                if not nim:
+                    break
+                ni_plain, ni_meta = _parse_single_note_body(nim.group(2))
+                note_items.append(
+                    {
+                        "index": nim.group(1),
+                        "text": ni_plain,
+                        "inlines": ni_meta["inlines"],
+                        "source_line": line_nos[j_notes],
+                    }
+                )
+                end_note_line = line_nos[j_notes]
+                j_notes += 1
+            if note_items:
+                flush_para()
+                emit(
+                    DocBlock(
+                        BlockType.NOTE,
+                        text="\n".join(f"{it['index']} {it['text']}" for it in note_items),
+                        items=note_items,
+                        meta={"mode": "group"},
+                        source_line=cur_line,
+                        source_end_line=end_note_line,
+                    )
+                )
+                i = j_notes
+                continue
+
+        # --- одиночное примечание «Примечание — / – / - / :» ---
+        snm = _NOTE_SINGLE_RE.match(s)
+        if snm:
+            flush_para()
+            note_plain, note_meta = _parse_single_note_body(snm.group(1))
+            emit(
+                DocBlock(
+                    BlockType.NOTE,
+                    text=note_plain,
+                    meta={"mode": "single", "inlines": note_meta["inlines"]},
+                    source_line=cur_line,
+                    source_end_line=cur_line,
+                )
+            )
             i += 1
             continue
 
@@ -656,15 +1131,22 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 flush_para()
                 start_line = cur_line
                 hint = state["hint"]
+                fig_note = state["fig_note"]
                 cap = None
                 j = i + 1
-                for _ in range(2):
+                for _ in range(3):
                     k = next_nonblank(j)
                     if k >= n:
                         break
                     hm2 = _HINT_RE.match(lines[k].strip())
                     if hm2:
                         hint = re.sub(r"[*_\s]+$", "", hm2.group(1)).strip()
+                        j = k + 1
+                        continue
+                    fnm2 = _FIG_NOTE_RE.match(lines[k].strip())
+                    if fnm2:
+                        fn_plain, fn_meta = _parse_single_note_body(fnm2.group(1))
+                        fig_note = (fn_plain, fn_meta["inlines"], line_nos[k])
                         j = k + 1
                         continue
                     if cap is None:
@@ -685,13 +1167,15 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 label = f"Рисунок {number}" + (f" – {name}" if name else "")
                 slot_id = new_slot("figure", label, s, source_line=start_line)
                 end_line = line_nos[min(max(j - 1, i), n - 1)]
+                fig_meta: dict[str, Any] = {"hint": hint, "is_grouped": False}
+                _apply_fig_note(fig_meta, fig_note)
                 emit(
                     DocBlock(
                         BlockType.FIGURE,
                         number=number,
                         caption=name,
                         slot_id=slot_id,
-                        meta={"hint": hint, "is_grouped": False},
+                        meta=fig_meta,
                         source_line=start_line,
                         source_end_line=end_line,
                     )
@@ -777,14 +1261,18 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     s,
                     source_line=start_line,
                 )
+                table_notes, j = _consume_table_footers(j)
                 end_line = line_nos[min(max(j - 1, i), n - 1)]
+                ext_meta: dict[str, Any] = {"auto_caption": cap is None, "file_hint": rest}
+                if table_notes:
+                    ext_meta["notes"] = table_notes
                 emit(
                     DocBlock(
                         BlockType.EXTERNAL_TABLE,
                         number=number,
                         caption=name,
                         slot_id=slot_id,
-                        meta={"auto_caption": cap is None, "file_hint": rest},
+                        meta=ext_meta,
                         source_line=start_line,
                         source_end_line=end_line,
                     )
@@ -819,18 +1307,26 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             while i < n and lines[i].strip().startswith("|"):
                 tbl.append(lines[i])
                 i += 1
+            table_notes, i = _consume_table_footers(i)
             end_line = line_nos[i - 1]
             cap = state["caption"]
             ok = cap and cap[0] == "Таблица"
             number = auto_number("table", cap[1] if ok else None)
             plain_rows, raw_rows = _parse_table(tbl)
+            tbl_meta: dict[str, Any] = {
+                "auto_caption": not ok,
+                "header": True,
+                "raw_rows": raw_rows,
+            }
+            if table_notes:
+                tbl_meta["notes"] = table_notes
             emit(
                 DocBlock(
                     BlockType.TABLE,
                     number=number,
                     caption=cap[2] if ok else "",
                     rows=plain_rows,
-                    meta={"auto_caption": not ok, "header": True, "raw_rows": raw_rows},
+                    meta=tbl_meta,
                     source_line=start_line,
                     source_end_line=end_line,
                 )
@@ -897,12 +1393,29 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             i += 1
             continue
 
+        # --- пары «Термин — определение» внутри терминов/сокращений (по строкам) ---
+        if current_special_kind in ("terms", "abbreviations") and _PAIR_SPLIT_DASH_RE.match(s):
+            flush_para()
+            plain, meta = _inline_meta(s)
+            emit(
+                DocBlock(
+                    BlockType.PARAGRAPH,
+                    text=plain,
+                    meta=meta,
+                    source_line=cur_line,
+                    source_end_line=cur_line,
+                )
+            )
+            i += 1
+            continue
+
         # --- обычный текст ---
         para.append(s[1:].strip() if s.startswith(">") else s)
         para_lines.append(cur_line)
         i += 1
     flush_para()
 
+    blocks = _finalize_term_tables(blocks)
     _group_figures(blocks)
     references = _collect_references(blocks)
     doc = ReportDocument(
@@ -943,7 +1456,7 @@ def _collect_references(blocks: list[DocBlock]) -> list[str]:
     refs: list[str] = []
     active = False
     for b in blocks:
-        if b.block_type in (BlockType.SECTION, BlockType.SUBSECTION):
+        if b.block_type in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.ITEM_HEADING):
             active = False
         elif b.block_type == BlockType.PAGE_BREAK_SECTION:
             active = b.meta.get("kind") == "references"

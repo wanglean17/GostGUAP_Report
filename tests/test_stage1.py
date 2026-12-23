@@ -38,7 +38,14 @@ def test_models_roundtrip_all_block_types() -> None:
     blocks = [
         DocBlock(block_type=BlockType.SECTION, number="1", text="Цель работы"),
         DocBlock(block_type=BlockType.SUBSECTION, number="1.1", text="Задачи"),
+        DocBlock(block_type=BlockType.ITEM_HEADING, number="1.1.1", level=3, text="Детализация"),
         DocBlock(block_type=BlockType.PARAGRAPH, text="Основной абзац."),
+        DocBlock(block_type=BlockType.NOTE, text="Пояснение к тексту.", meta={"mode": "single"}),
+        DocBlock(
+            block_type=BlockType.TERM_TABLE,
+            rows=[["АЦП", "аналого-цифровой преобразователь"]],
+            meta={"kind": "abbreviations"},
+        ),
         DocBlock(
             block_type=BlockType.LIST_ITEM,
             text="Пункт списка",

@@ -12,7 +12,7 @@ NBSP = "\u00A0"
 class LintIssue:
     """Единичное замечание академического линтера или проверки типографики."""
 
-    rule_id: str  # "nbsp" | "first_person" | "tautology" | "typography"
+    rule_id: str  # "nbsp" | "first_person" | "tautology" | "typography" | "raw_latex"
     severity: str  # "warning" | "info"
     message: str
     source_line: int  # 1-based номер строки в исходном Markdown
@@ -132,6 +132,70 @@ _FIRST_PERSON_VERBS_RE = re.compile(
 
 _CYRILLIC_WORD_RE = re.compile(r"[А-ЯЁа-яё]{5,}")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\bт\.е)(?<!\bт\.д)(?<!\bт\.п)(?<!\bрис)(?<!\bтабл)(?<!\bсм)[.!?]+(?:\s+|$)")
+
+# Детектор утечек сырого LaTeX вне формульных узлов, кода и URL
+_LATEX_CMD_NAMES = (
+    "frac|dfrac|tfrac|sqrt|sum|int|iint|oint|prod|lim|limsup|liminf|"
+    "alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|"
+    "iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|"
+    "Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega|"
+    "leq|le|geq|ge|neq|ne|approx|equiv|sim|simeq|propto|cdot|times|div|pm|mp|infty|"
+    "in|notin|subset|subseteq|supset|supseteq|cup|cap|setminus|emptyset|"
+    "forall|exists|neg|land|lor|rightarrow|leftarrow|leftrightarrow|Rightarrow|Leftarrow|Leftrightarrow|"
+    "left|right|text|mathrm|mathbf|mathit|mathbb|mathcal|overline|underline|hat|bar|vec|tilde|"
+    "ldots|cdots|dots|vdots|ddots|tag|qquad|quad|begin|end|log|ln|sin|cos|tan|exp"
+)
+_RAW_LATEX_CMD_RE = re.compile(
+    rf"(?<![A-Za-z0-9_:\\])\\(?:{_LATEX_CMD_NAMES})(?![A-Za-z])"
+)
+_RAW_LATEX_BRACED_RE = re.compile(
+    r"(?<![A-Za-z0-9_\\])[A-Za-z0-9)]+[\^_]\{[^}\n]+\}"
+)
+_RAW_LATEX_UNCLOSED_DOLLAR_RE = re.compile(
+    r"(?<![\\$])\$(?=[A-Za-z\\])"
+)
+_RAW_LATEX_DOLLAR_IN_PLAIN_RE = re.compile(
+    r"(?<![\\$])\$(?!\$)(?P<body>[^$\n]+?)(?<!\\)\$(?!\$)"
+)
+_CAPTION_LINE_RE = re.compile(
+    r"^[\s*_]*(?:Таблица|Листинг|Рисунок)\s+\d+(?:\.\d+)*\s*[–—-]",
+    re.IGNORECASE,
+)
+
+
+def _find_raw_latex_leaks(
+    raw_line: str,
+    segments: list[tuple[str, bool]],
+    *,
+    is_heading: bool,
+    is_caption: bool,
+) -> list[str]:
+    """Вернуть уникальные фрагменты сырого LaTeX, утёкшие в обычный текст."""
+    leaks: list[str] = []
+
+    def _add(tok: str) -> None:
+        t = tok.strip()
+        if t and t not in leaks:
+            leaks.append(t)
+
+    if is_heading or is_caption:
+        # Заголовки и подписи рисунков/таблиц/листингов не рендерятся как формулы —
+        # даже парный $x$ в них останется литеральным текстом.
+        no_code = re.sub(r"`[^`\n]+`", " ", raw_line)
+        for m in _RAW_LATEX_DOLLAR_IN_PLAIN_RE.finditer(no_code):
+            _add(m.group(0))
+
+    for frag, is_prot in segments:
+        if is_prot:
+            continue
+        for m in _RAW_LATEX_CMD_RE.finditer(frag):
+            _add(m.group(0))
+        for m in _RAW_LATEX_BRACED_RE.finditer(frag):
+            _add(m.group(0))
+        for m in _RAW_LATEX_UNCLOSED_DOLLAR_RE.finditer(frag):
+            tail = frag[m.start() : m.start() + 12].split()[0]
+            _add(tail)
+    return leaks
 
 # Стоп-лист для тавтологий (служебные слова + частые технические термины отчётов)
 _TAUTOLOGY_STOPWORDS: frozenset[str] = frozenset(
@@ -468,6 +532,31 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
                     source_line=line_no,
                     snippet=_make_snippet(raw_line),
                     auto_fixable=True,
+                )
+            )
+
+        # Детектор утечек сырого LaTeX вне формульных узлов, кода и URL
+        is_caption = bool(_CAPTION_LINE_RE.match(stripped))
+        latex_leaks = _find_raw_latex_leaks(
+            raw_line,
+            segments,
+            is_heading=is_heading,
+            is_caption=is_caption,
+        )
+        if latex_leaks:
+            sample = ", ".join(f"«{tok}»" for tok in latex_leaks[:4])
+            issues.append(
+                LintIssue(
+                    rule_id="raw_latex",
+                    severity="warning",
+                    message=(
+                        f"Обнаружен необработанный LaTeX в тексте ({sample}). "
+                        "Оформите выражение как формулу `$...$` (в основном тексте) "
+                        "или замените Unicode-символами (в заголовках и подписях)."
+                    ),
+                    source_line=line_no,
+                    snippet=_make_snippet(raw_line),
+                    auto_fixable=False,
                 )
             )
 

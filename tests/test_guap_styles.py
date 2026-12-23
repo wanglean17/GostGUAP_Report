@@ -65,10 +65,16 @@ def test_guap_named_styles_and_ooxml_flags(tmp_path: Path) -> None:
     assert abs(sec.left_margin.cm - 3.0) < 0.05
     assert abs(sec.right_margin.cm - 1.5) < 0.05
 
-    # Все официальные стили присутствуют
+    # Все официальные стили присутствуют (для роли body при дефолтном имени используется встроенный Body Text)
     for role, name in DEFAULT_STYLE_NAMES.items():
-        st = _style_by_name(doc, name)
-        assert st is not None, f"Отсутствует стиль Word {name!r} (роль {role})"
+        if role == "body" and name == "Основной текст":
+            st = next((s for s in doc.styles if s.style_id == "BodyText"), None)
+            assert st is not None, "Отсутствует встроенный стиль Word BodyText (роль body)"
+            assert st.name == "Body Text"
+            assert st.element.get(qn("w:customStyle")) is None
+        else:
+            st = _style_by_name(doc, name)
+            assert st is not None, f"Отсутствует стиль Word {name!r} (роль {role})"
 
     # Проверка w:outlineLvl
     assert _outline_lvl(_style_by_name(doc, "Структурный элемент (содержание)")) == "0"
@@ -104,7 +110,9 @@ def test_guap_named_styles_and_ooxml_flags(tmp_path: Path) -> None:
     h2_p = next(p for p in doc.paragraphs if p.text.startswith("1.1\tМодули"))
     assert h2_p.style.name == "Заголовок подраздела"
     body_p = next(p for p in doc.paragraphs if p.text == "Основной абзац текста.")
-    assert body_p.style.name == "Основной текст"
+    assert body_p.style.style_id == "BodyText"
+    assert body_p.style.name == "Body Text"
+    assert _style_by_name(doc, "Основной текст") is None
 
     # Профиль guap_gost_14: 14 пт, длинное тире «—», ЗАКЛЮЧЕНИЕ
     assert body_p.runs[0].font.size.pt == 14
