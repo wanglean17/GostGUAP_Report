@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -552,3 +553,279 @@ def test_ui_stage2b_polish_and_auto_move_controls(tmp_path: Path):
         assert "code_appendix_line_threshold" in opts.profile_overrides
     finally:
         win.close()
+
+
+# --------------------------------------------------------------------------
+# 6. Регрессия ручной проверки в MS Word: OOXML полей TC/TOC/NUMPAGES и COM
+# --------------------------------------------------------------------------
+
+
+def _extract_field_events(paragraph) -> list[tuple[str, Any]]:
+    """Разобрать последовательность элементов полей в абзаце (в порядке runs)."""
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    events: list[tuple[str, Any]] = []
+    for run_el in paragraph._p.findall(qn("w:r")):
+        rpr = run_el.find(qn("w:rPr"))
+        has_vanish = rpr is not None and rpr.find(qn("w:vanish")) is not None
+        for child in run_el:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "fldChar":
+                events.append(
+                    (
+                        "fldChar",
+                        {
+                            "type": child.get(qn("w:fldCharType")),
+                            "dirty": child.get(qn("w:dirty")),
+                            "vanish": has_vanish,
+                        },
+                    )
+                )
+            elif tag == "instrText":
+                events.append(
+                    (
+                        "instrText",
+                        {
+                            "text": child.text or "",
+                            "space": child.get(xml_space),
+                            "vanish": has_vanish,
+                        },
+                    )
+                )
+            elif tag == "t":
+                events.append(("t", {"text": child.text or "", "vanish": has_vanish}))
+    return events
+
+
+def test_tc_field_ooxml_structure_no_vanish_no_separate_and_toc_auto_move():
+    long_code = "\n".join(f"line_{i} = {i}" for i in range(1, 25))
+    md = (
+        "## 1 Реализация\n\n"
+        "Текст раздела.\n\n"
+        "Листинг 1 – Алгоритм\n"
+        f"```python\n{long_code}\n```\n\n"
+        "## СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ\n\n"
+        "1. Источник 1.\n"
+    )
+    parsed = parse_markdown(md)
+    parsed.document.options = ReportOptions(
+        include_toc=True,
+        include_references=True,
+        include_title_page=False,
+        use_guap_styles=True,
+        auto_move_long_code_to_appendix=True,
+        code_appendix_line_threshold=10,
+    )
+    doc = build_report_document(parsed.document)
+
+    # 1) Даже без ручных приложений автовынос длинного листинга включает \f C в TOC
+    toc_p = next(p for p in doc.paragraphs if "TOC " in _all_instr_text(p))
+    toc_events = _extract_field_events(toc_p)
+    assert toc_events[0] == ("fldChar", {"type": "begin", "dirty": "true", "vanish": False})
+    assert toc_events[1] == (
+        "instrText",
+        {"text": ' TOC \\o "1-3" \\f C \\h \\z \\u ', "space": "preserve", "vanish": False},
+    )
+    assert toc_events[2][0] == "fldChar" and toc_events[2][1]["type"] == "separate"
+    assert toc_events[-1][0] == "fldChar" and toc_events[-1][1]["type"] == "end"
+
+    # 2) Строгая OOXML-структура поля TC: begin -> instrText -> end, БЕЗ separate,
+    #    БЕЗ result-run и БЕЗ w:vanish (иначе MS Word игнорирует TC в TOC)
+    app_p = next(p for p in doc.paragraphs if p.text == "ПРИЛОЖЕНИЕ А")
+    events = _extract_field_events(app_p)
+    assert events[0] == ("t", {"text": "ПРИЛОЖЕНИЕ А", "vanish": False})
+    tc_events = events[1:]
+    assert len(tc_events) == 3, f"Ожидается ровно begin/instrText/end для TC, получено: {tc_events}"
+    assert tc_events[0] == ("fldChar", {"type": "begin", "dirty": None, "vanish": False})
+    assert tc_events[1] == (
+        "instrText",
+        {
+            "text": ' TC "ПРИЛОЖЕНИЕ А. Листинги исходного кода" \\f C \\l 1 ',
+            "space": "preserve",
+            "vanish": False,
+        },
+    )
+    assert tc_events[2] == ("fldChar", {"type": "end", "dirty": None, "vanish": False})
+    assert not any(ev[0] == "fldChar" and ev[1]["type"] == "separate" for ev in tc_events)
+    assert not any(ev[1]["vanish"] for ev in tc_events)
+
+    # 3) При отсутствии приложений в документе ключ \f C не добавляется
+    parsed_no_app = parse_markdown("## 1 Раздел\n\nТекст.\n")
+    parsed_no_app.document.options = ReportOptions(
+        include_toc=True,
+        include_title_page=False,
+        use_guap_styles=True,
+    )
+    doc_no_app = build_report_document(parsed_no_app.document)
+    toc_no_app = next(p for p in doc_no_app.paragraphs if "TOC " in _all_instr_text(p))
+    assert r"\f C" not in _all_instr_text(toc_no_app)
+
+
+def test_abstract_numpages_field_ooxml_structure_and_dirty_flag():
+    md = (
+        "# РЕФЕРАТ\n\n"
+        "[АВТОСТАТИСТИКА РЕФЕРАТА]\n\n"
+        "## 1 Раздел\n\n"
+        "Текст раздела.\n"
+    )
+    parsed = parse_markdown(md)
+    parsed.document.options = ReportOptions(
+        include_toc=False,
+        include_references=False,
+        include_title_page=True,
+        use_guap_styles=True,
+    )
+    doc = build_report_document(parsed.document)
+    stats_p = next(p for p in doc.paragraphs if p.text.startswith("Отчёт "))
+    events = _extract_field_events(stats_p)
+
+    # Ищем срез поля NUMPAGES: begin(dirty=true) -> instrText(" NUMPAGES ") -> separate -> t("1") -> end
+    begin_idx = next(
+        i for i, ev in enumerate(events) if ev[0] == "fldChar" and ev[1]["type"] == "begin"
+    )
+    field_slice = events[begin_idx : begin_idx + 5]
+    assert field_slice == [
+        ("fldChar", {"type": "begin", "dirty": "true", "vanish": False}),
+        ("instrText", {"text": " NUMPAGES ", "space": "preserve", "vanish": False}),
+        ("fldChar", {"type": "separate", "dirty": None, "vanish": False}),
+        ("t", {"text": "1", "vanish": False}),
+        ("fldChar", {"type": "end", "dirty": None, "vanish": False}),
+    ]
+
+    # В settings.xml должен быть включён updateFields=true
+    upd = doc.settings.element.find(qn("w:updateFields"))
+    assert upd is not None
+    assert upd.get(qn("w:val")) == "true"
+
+
+def test_office_backend_repaginate_and_fields_update_sequence(tmp_path: Path):
+    from core.office_backend import _update_all_fields_and_toc, postprocess_with_word
+
+    class _RecordingFields:
+        def __init__(self, log: list[str], label: str) -> None:
+            self._log = log
+            self._label = label
+
+        def Update(self) -> None:
+            self._log.append(self._label)
+
+    class _RecordingTOC:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        def Update(self) -> None:
+            self._log.append("TOC.Update")
+
+    class _Collection:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        @property
+        def Count(self) -> int:
+            return len(self._items)
+
+        def __call__(self, idx: int) -> Any:
+            return self._items[idx - 1]
+
+    class _Range:
+        def __init__(self, log: list[str], label: str) -> None:
+            self.Fields = _RecordingFields(log, label)
+
+    class _HF:
+        def __init__(self, log: list[str], label: str) -> None:
+            self.Exists = True
+            self.Range = _Range(log, label)
+
+    class _Section:
+        def __init__(self, log: list[str]) -> None:
+            self.Headers = _Collection([_HF(log, "Header.Fields.Update")])
+            self.Footers = _Collection([_HF(log, "Footer.Fields.Update")])
+
+    class _Doc:
+        def __init__(self, *, has_toc: bool) -> None:
+            self.log: list[str] = []
+            self.Fields = _RecordingFields(self.log, "Fields.Update")
+            self.TablesOfContents = _Collection([_RecordingTOC(self.log)] if has_toc else [])
+            self.Sections = _Collection([_Section(self.log)])
+            self.Tables = _Collection([])
+
+        def Repaginate(self) -> None:
+            self.log.append("Repaginate")
+
+        def Save(self) -> None:
+            self.log.append("Save")
+
+        def Close(self, SaveChanges: bool = False) -> None:
+            self.log.append("Close")
+
+    # 1) Документ с оглавлением: Repaginate ДО Fields.Update, затем TOC.Update,
+    #    затем повторно Repaginate + Fields.Update для финального NUMPAGES
+    doc_with_toc = _Doc(has_toc=True)
+    assert _update_all_fields_and_toc(doc_with_toc) is True
+    assert doc_with_toc.log == [
+        "Repaginate",
+        "Fields.Update",
+        "TOC.Update",
+        "Repaginate",
+        "Fields.Update",
+        "Header.Fields.Update",
+        "Footer.Fields.Update",
+    ]
+
+    # 2) Документ без оглавления: Repaginate всё равно вызывается до Fields.Update
+    doc_no_toc = _Doc(has_toc=False)
+    assert _update_all_fields_and_toc(doc_no_toc) is False
+    assert doc_no_toc.log == [
+        "Repaginate",
+        "Fields.Update",
+        "Header.Fields.Update",
+        "Footer.Fields.Update",
+    ]
+
+    # 3) Интеграция через postprocess_with_word: даже при tables_split=0 NUMPAGES обновляется после TOC
+    docx_file = tmp_path / "sample.docx"
+    docx_file.write_bytes(b"docx")
+    com_doc = _Doc(has_toc=True)
+
+    class _FakeDocs:
+        def Open(self, *args: Any, **kwargs: Any) -> _Doc:
+            return com_doc
+
+    class _FakeWord:
+        def __init__(self) -> None:
+            self.Documents = _FakeDocs()
+            self.Visible = True
+            self.DisplayAlerts = -1
+            self.ScreenUpdating = True
+
+        def Quit(self) -> None:
+            pass
+
+    class _FakeCom:
+        def CoInitialize(self) -> None:
+            pass
+
+        def CoUninitialize(self) -> None:
+            pass
+
+    class _FakeWin32:
+        def DispatchEx(self, _prog_id: str) -> _FakeWord:
+            return _FakeWord()
+
+    res = postprocess_with_word(
+        docx_file,
+        ReportOptions(include_toc=True, table_continuation=True),
+        _com_provider=lambda: (_FakeCom(), _FakeWin32()),
+    )
+    assert res.toc_updated is True
+    assert res.tables_split == 0
+    assert com_doc.log == [
+        "Repaginate",
+        "Fields.Update",
+        "TOC.Update",
+        "Repaginate",
+        "Fields.Update",
+        "Header.Fields.Update",
+        "Footer.Fields.Update",
+        "Save",
+        "Close",
+    ]

@@ -610,8 +610,10 @@ def test_word_com_splits_long_table_without_duplicate_col_nums_left_align(tmp_pa
     assert fake_doc.saved_pdf_calls == [(str(pdf_file.resolve()), WD_FORMAT_PDF)]
 
     # Повторное обновление полей/оглавления после разбиения таблиц
+    # (на каждом проходе: Repaginate -> Fields.Update -> TOC.Update -> Repaginate -> Fields.Update)
     assert fake_doc.toc.update_calls == 2
-    assert fake_doc.Fields.update_calls == 2
+    assert fake_doc.Fields.update_calls == 4
+    assert fake_doc.repaginate_calls >= 4
     assert fake_doc.section.footer.Range.Fields.update_calls == 2
 
     # Проверяем первую часть таблицы: дубликата строки номеров нет, HeadingFormat отключён

@@ -312,12 +312,13 @@ def _add_field(
     *,
     dirty: bool = False,
     size: float = FONT_SIZE_PT,
+    font_name: str = FONT_NAME,
 ) -> None:
     """Сложное поле Word (begin / instrText / separate / текст / end)."""
 
     def fld(kind: str):
         run = paragraph.add_run()
-        _style_run(run, size=size)
+        _style_run(run, size=size, font_name=font_name)
         el = OxmlElement("w:fldChar")
         el.set(qn("w:fldCharType"), kind)
         if dirty and kind == "begin":
@@ -326,13 +327,13 @@ def _add_field(
 
     fld("begin")
     run = paragraph.add_run()
-    _style_run(run, size=size)
+    _style_run(run, size=size, font_name=font_name)
     instr = OxmlElement("w:instrText")
     instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     instr.text = f" {instruction} "
     run._r.append(instr)
     fld("separate")
-    _add_run(paragraph, placeholder, size=size)
+    _add_run(paragraph, placeholder, size=size, font_name=font_name)
     fld("end")
 
 
@@ -345,29 +346,32 @@ def _add_tc_field(
     size: float = FONT_SIZE_PT,
     font_name: str = FONT_NAME,
 ) -> None:
-    """Скрытое поле ``{ TC "entry_text" \\f C \\l 1 }`` для одной строки приложения в TOC."""
+    """Поле ``{ TC "entry_text" \\f C \\l 1 }`` для одной строки приложения в TOC.
+
+    В OOXML/MS Word поле ``TC`` является безразделительным (строго ``begin`` ->
+    ``instrText`` -> ``end``, без ``separate`` и без result-run) и скрывается
+    средствами самого Word; добавлять ``w:vanish`` нельзя, иначе Word игнорирует
+    такие поля при построении оглавления ``TOC \\f C``.
+    """
     escaped = entry_text.replace("\\", "\\\\").replace('"', '\\"')
 
-    def _vanish_run():
+    def _tc_run():
         r = paragraph.add_run()
         _style_run(r, size=size, font_name=font_name)
-        rpr = r._r.get_or_add_rPr()
-        if rpr.find(qn("w:vanish")) is None:
-            rpr.append(OxmlElement("w:vanish"))
         return r
 
-    r_begin = _vanish_run()
+    r_begin = _tc_run()
     fc_begin = OxmlElement("w:fldChar")
     fc_begin.set(qn("w:fldCharType"), "begin")
     r_begin._r.append(fc_begin)
 
-    r_instr = _vanish_run()
+    r_instr = _tc_run()
     instr = OxmlElement("w:instrText")
     instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
     instr.text = f' TC "{escaped}" \\f {table_id} \\l {int(level)} '
     r_instr._r.append(instr)
 
-    r_end = _vanish_run()
+    r_end = _tc_run()
     fc_end = OxmlElement("w:fldChar")
     fc_end.set(qn("w:fldCharType"), "end")
     r_end._r.append(fc_end)
@@ -410,7 +414,7 @@ def _setup_section(
         size=body_font_size,
         font_name=font_name,
     )
-    _add_field(paragraph, "PAGE", "2", size=body_font_size)
+    _add_field(paragraph, "PAGE", "2", size=body_font_size, font_name=font_name)
 
     if title_page:
         first = section.first_page_footer
@@ -2048,7 +2052,14 @@ class _Builder:
             p.style = st
         self._fmt(p, align=WD_ALIGN_PARAGRAPH.JUSTIFY, first_cm=self.first_line_cm)
         self._run(p, "Отчёт ")
-        _add_field(p, "NUMPAGES", "1", dirty=True, size=self.body_font_size)
+        _add_field(
+            p,
+            "NUMPAGES",
+            "1",
+            dirty=True,
+            size=self.body_font_size,
+            font_name=self.font_name,
+        )
         parts = ["с."]
         if n_fig > 0:
             parts.append(f"{n_fig}\u00A0рис.")
@@ -2608,18 +2619,18 @@ class _Builder:
         field_p = self._new_paragraph()
         self._fmt(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
         has_h3 = any(b.block_type == BlockType.ITEM_HEADING for b in self._all_final_blocks)
-        base_instr = (
-            'TOC \\o "1-3" \\h \\z \\u'
-            if (self.use_guap_styles or has_h3)
-            else 'TOC \\o "1-2" \\h \\z \\u'
-        )
-        toc_instr = f"{base_instr} \\f C" if self._resolved_appendices else base_instr
+        levels = "1-3" if (self.use_guap_styles or has_h3) else "1-2"
+        if self._resolved_appendices:
+            toc_instr = f'TOC \\o "{levels}" \\f C \\h \\z \\u'
+        else:
+            toc_instr = f'TOC \\o "{levels}" \\h \\z \\u'
         _add_field(
             field_p,
             toc_instr,
             "Нажмите F9 (Обновить поле), чтобы построить содержание.",
             dirty=True,
             size=self.body_font_size,
+            font_name=self.font_name,
         )
         _enable_update_fields(self.doc)
         # Следующий блок начнётся с новой страницы через page_break_before

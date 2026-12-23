@@ -242,8 +242,16 @@ def _safe_repaginate(doc: Any) -> None:
 
 
 def _update_all_fields_and_toc(doc: Any) -> bool:
-    """Обновить поля тела документа, все оглавления и поля в колонтитулах."""
+    """Обновить поля тела документа, все оглавления и поля в колонтитулах.
+
+    Перед обновлением полей вызывается ``doc.Repaginate()``, чтобы поле
+    ``NUMPAGES`` (например, в РЕФЕРАТЕ) вычислялось по реальной разбивке на
+    страницы, а не оставалось равным ``1``. После обновления оглавлений
+    выполняются повторная пагинация и ``doc.Fields.Update()``, чтобы все
+    поля тела документа отражали итоговое число страниц.
+    """
     toc_updated = False
+    _safe_repaginate(doc)
     try:
         doc.Fields.Update()
     except Exception:  # noqa: BLE001
@@ -257,6 +265,13 @@ def _update_all_fields_and_toc(doc: Any) -> bool:
             toc_updated = True
     except Exception:  # noqa: BLE001
         pass
+
+    if toc_updated:
+        _safe_repaginate(doc)
+        try:
+            doc.Fields.Update()
+        except Exception:  # noqa: BLE001
+            pass
 
     try:
         sections = doc.Sections
