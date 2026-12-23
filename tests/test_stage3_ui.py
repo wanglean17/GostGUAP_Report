@@ -199,3 +199,55 @@ def test_standalone_title_dialog_all_types(
         assert saved.stat().st_size > 1000
     finally:
         dlg.close()
+
+
+def test_stage3_polish_ui_layouts_and_filenames(qapp: QApplication, tmp_path: Path) -> None:
+    win = _make_window(tmp_path)
+    try:
+        win.resize(940, 620)
+        win.show()
+        qapp.processEvents()
+
+        # 1. Верхняя панель: нет пересечения doc_type_combo с кнопками, все кнопки в пределах окна
+        assert win.doc_type_combo.width() <= 210
+        assert not win.doc_type_combo.geometry().intersects(win.new_project_btn.geometry())
+        for btn in (
+            win.new_project_btn,
+            win.open_project_btn,
+            win.save_project_btn,
+            win.standalone_title_btn,
+            win.pdf_extractor_btn,
+        ):
+            assert btn.geometry().right() <= win.width()
+
+        # 2. PromptTab в проектном режиме: нет горизонтального переполнения внутри QScrollArea
+        for dt in ("coursework", "internship"):
+            win.set_doc_type(dt)
+            win.tabs.setCurrentIndex(4)
+            qapp.processEvents()
+            pt = win.prompt_tab
+            vp_w = pt.left_scroll.viewport().width()
+            assert pt.left_panel.width() <= vp_w
+            assert pt.left_scroll.horizontalScrollBar().maximum() == 0
+
+        # 3. TitleFormWidget: компактная кафедра и плейсхолдер оценки в отзыве
+        win.set_doc_type("internship")
+        win.tabs.setCurrentIndex(0)
+        qapp.processEvents()
+        tf = win.title_form
+        assert tf.department_mode_combo.width() <= 180
+        assert tf.department_edit.width() <= 90
+        assert tf.review_grade_combo.lineEdit() is not None
+        assert "отлично" in tf.review_grade_combo.lineEdit().placeholderText()
+
+        # 4. Имя выходного .docx учитывает doc_type
+        tf.student_group_edit.setText("4517")
+        tf.work_number_edit.setText("2")
+        win.set_doc_type("coursework")
+        assert win._suggested_docx_name() == "Курсовая_работа_4517.docx"
+        win.set_doc_type("internship")
+        assert win._suggested_docx_name() == "Отчет_Практика_4517.docx"
+        win.set_doc_type("essay")
+        assert win._suggested_docx_name() == "Реферат_4517.docx"
+    finally:
+        win.close()

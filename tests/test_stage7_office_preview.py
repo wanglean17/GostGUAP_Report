@@ -9,7 +9,10 @@ from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 import pytest
 from PySide6.QtWidgets import QApplication
 

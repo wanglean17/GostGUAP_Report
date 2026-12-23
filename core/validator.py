@@ -61,9 +61,10 @@ _STEMS = {
     BlockType.EXTERNAL_LISTING: r"листинг[а-яё]*",
 }
 _NUM_TOKEN = r"(?:[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)*)"
+_APPENDIX_NUM_RE = re.compile(r"[А-ЯЁA-Z]\.\d+", re.IGNORECASE)
 _REF_SEP = r"(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+)"
 _NUM_SEQ = rf"(?:№\s*)?{_NUM_TOKEN}(?:{_REF_SEP}{_NUM_TOKEN})*"
-_PAIR_SPLIT_RE = re.compile(rf"({_NUM_TOKEN})|([-–—])")
+_PAIR_SPLIT_RE = re.compile(rf"({_NUM_TOKEN})|([-–—])", re.IGNORECASE)
 _APP_LBL_TOKEN = r"(?:[А-ЯЁA-Z](?![А-ЯЁа-яёA-Za-z])|\d+)"
 _APP_LBL_SEQ = rf"{_APP_LBL_TOKEN}(?:{_REF_SEP}{_APP_LBL_TOKEN})*"
 _APP_REF_RE = re.compile(
@@ -166,11 +167,12 @@ def _extract_mentioned_numbers(text: str, stem: str) -> set[str]:
         for part in _PAIR_SPLIT_RE.finditer(nums_str):
             num, dash = part.group(1), part.group(2)
             if num is not None:
-                mentioned.add(num)
+                norm_num = num.upper()
+                mentioned.add(norm_num)
                 if pending_range and last_num is not None:
-                    mentioned.update(_expand_range(last_num, num))
+                    mentioned.update(_expand_range(last_num, norm_num))
                     pending_range = False
-                last_num = num
+                last_num = norm_num
             elif dash is not None and last_num is not None:
                 pending_range = True
     return mentioned
@@ -180,26 +182,33 @@ def _has_mention(
     blocks: Sequence[DocBlock],
     idx: int,
     expected_number: str | None = None,
+    *,
+    in_appendix: bool = False,
 ) -> bool:
     block = blocks[idx]
     stem = _STEMS[block.block_type]
     candidates: set[str] = set()
     if expected_number:
-        candidates.add(expected_number.strip())
+        candidates.add(expected_number.strip().upper())
     if block.number:
-        candidates.add(block.number.strip())
+        candidates.add(block.number.strip().upper())
     stem_only_re = re.compile(rf"(?<!\w){stem}", re.IGNORECASE)
+    is_appendix_obj = in_appendix or any(_APPENDIX_NUM_RE.fullmatch(c) for c in candidates)
 
+    passed_heading = False
     for k in range(idx - 1, -1, -1):
         prev = blocks[k]
         if prev.block_type in _HEADINGS:
-            break
-        if prev.block_type not in _TEXT_TYPES:
+            if not is_appendix_obj or not candidates:
+                break
+            passed_heading = True
+            continue
+        if prev.block_type not in (*_TEXT_TYPES, BlockType.NOTE):
             continue
         if candidates:
             if _extract_mentioned_numbers(prev.text, stem) & candidates:
                 return True
-        elif stem_only_re.search(prev.text):
+        elif not passed_heading and stem_only_re.search(prev.text):
             return True
     return False
 
@@ -364,20 +373,20 @@ def validate_report(
             ):
                 current_section = None
         elif b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
-            valid_nums["figure"].add(_next_num("figure"))
+            valid_nums["figure"].add(_next_num("figure").upper())
             if b.number:
-                valid_nums["figure"].add(b.number.strip())
+                valid_nums["figure"].add(b.number.strip().upper())
         elif b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
-            valid_nums["table"].add(_next_num("table"))
+            valid_nums["table"].add(_next_num("table").upper())
             if b.number:
-                valid_nums["table"].add(b.number.strip())
+                valid_nums["table"].add(b.number.strip().upper())
         elif b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
-            valid_nums["listing"].add(_next_num("listing"))
+            valid_nums["listing"].add(_next_num("listing").upper())
             if b.number:
-                valid_nums["listing"].add(b.number.strip())
+                valid_nums["listing"].add(b.number.strip().upper())
         elif b.block_type == BlockType.FORMULA_BLOCK and b.number:
-            valid_nums["formula"].add(_next_num("formula"))
-            valid_nums["formula"].add(b.number.strip())
+            valid_nums["formula"].add(_next_num("formula").upper())
+            valid_nums["formula"].add(b.number.strip().upper())
     (
         current_section,
         current_appendix,
@@ -695,7 +704,12 @@ def validate_report(
                 )
                 break
         # 3. упоминание в тексте
-        if b.block_type in _STEMS and not _has_mention(doc.blocks, idx, expected_num):
+        if b.block_type in _STEMS and not _has_mention(
+            doc.blocks,
+            idx,
+            expected_num,
+            in_appendix=current_appendix is not None,
+        ):
             label = f"{_NAMES[b.block_type]} {display_num}".strip()
             issues.append(
                 ValidationIssue(

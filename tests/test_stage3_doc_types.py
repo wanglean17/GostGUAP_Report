@@ -28,6 +28,7 @@ from core.doc_types import (
     get_doc_type_spec,
     list_doc_types,
     parse_extra_meta,
+    suggest_output_filename,
     suggest_student_cases,
 )
 from core.docx_builder import build_report_document
@@ -631,3 +632,179 @@ def test_validator_contextual_rules_by_doc_type() -> None:
             doc_type="internship",
         )
         assert not any("ВВЕДЕНИЕ" in i.message or "ЗАКЛЮЧЕНИЕ" in i.message for i in intern_issues)
+
+
+# ---------------------------------------------------------------------------
+# 11. Полиш Этапа 3/6: имена файлов, ссылки на приложения, шаблоны практики
+# ---------------------------------------------------------------------------
+
+
+def test_suggest_output_filename_all_doc_types() -> None:
+    base_title = TitleData(work_number="3", student_group="4517")
+
+    # Основные файлы отчётов (standalone_title=False)
+    assert suggest_output_filename("lab", base_title, None) == "Отчет_ЛР3_4517.docx"
+    assert suggest_output_filename("practice_work", base_title, None) == "Отчет_ПР3_4517.docx"
+    assert (
+        suggest_output_filename("coursework", base_title, {"coursework_kind": "work"})
+        == "Курсовая_работа_4517.docx"
+    )
+    assert (
+        suggest_output_filename("coursework", base_title, {"coursework_kind": "project"})
+        == "Курсовой_проект_4517.docx"
+    )
+    assert suggest_output_filename("internship", base_title, None) == "Отчет_Практика_4517.docx"
+    assert suggest_output_filename("control_work", base_title, None) == "Контрольная_3_4517.docx"
+    assert (
+        suggest_output_filename("control_work", TitleData(work_number="", student_group="4517"), None)
+        == "Контрольная_4517.docx"
+    )
+    assert suggest_output_filename("essay", base_title, None) == "Реферат_4517.docx"
+
+    # Автономные титульные листы (standalone_title=True)
+    assert suggest_output_filename("lab", base_title, None, standalone_title=True) == "Титульник_ЛР3_4517.docx"
+    assert (
+        suggest_output_filename("practice_work", base_title, None, standalone_title=True)
+        == "Титульник_ПР3_4517.docx"
+    )
+    assert (
+        suggest_output_filename("coursework", base_title, {"coursework_kind": "work"}, standalone_title=True)
+        == "Титульник_Курсовая_4517.docx"
+    )
+    assert (
+        suggest_output_filename("coursework", base_title, {"coursework_kind": "project"}, standalone_title=True)
+        == "Титульник_Курсовой_проект_4517.docx"
+    )
+    assert (
+        suggest_output_filename("internship", base_title, None, standalone_title=True)
+        == "Титульник_Практика_4517.docx"
+    )
+    assert (
+        suggest_output_filename("control_work", base_title, None, standalone_title=True)
+        == "Титульник_Контрольная_3_4517.docx"
+    )
+    assert (
+        suggest_output_filename(
+            "control_work",
+            TitleData(work_number="", student_group="4517"),
+            None,
+            standalone_title=True,
+        )
+        == "Титульник_Контрольная_4517.docx"
+    )
+    assert (
+        suggest_output_filename("essay", base_title, None, standalone_title=True)
+        == "Титульник_Реферат_4517.docx"
+    )
+
+    # Очистка запрещённых для Windows символов и пропуск пустой группы
+    dirty = TitleData(work_number="2/a:*?", student_group='45:17<>|"')
+    assert suggest_output_filename("lab", dirty, None) == "Отчет_ЛР2a_4517.docx"
+    no_group = TitleData(work_number="", student_group="   ")
+    assert suggest_output_filename("lab", no_group, None) == "Отчет_ЛР1.docx"
+    assert suggest_output_filename("essay", no_group, None) == "Реферат.docx"
+    assert suggest_output_filename("control_work", no_group, None) == "Контрольная.docx"
+    assert suggest_output_filename("internship", no_group, None, standalone_title=True) == "Титульник_Практика.docx"
+
+
+def test_validator_appendix_listing_table_figure_mention_no_false_warning() -> None:
+    md = (
+        "## 1 Цель работы\n\n"
+        "Описание цели.\n\n"
+        "## 2 Ход работы\n\n"
+        "Исходный код приведён в приложении А (листинг А.1), таблица данных — в таблице А.1.\n\n"
+        "## Приложение А\n\n"
+        "Листинг А.1 – Основной модуль\n"
+        "```python\n"
+        "def run():\n"
+        "    return 42\n"
+        "```\n\n"
+        "Таблица А.1 – Сводные показатели\n"
+        "| Параметр | Значение |\n"
+        "| --- | --- |\n"
+        "| Время | 12 мс |\n"
+    )
+    parsed = parse_markdown(md)
+    issues = validate_report(
+        parsed.document,
+        options=ReportOptions(include_toc=False, include_references=False),
+        doc_type="lab",
+    )
+    assert not any("Листинг А.1" in i.message for i in issues), [str(i) for i in issues]
+    assert not any("Таблица А.1" in i.message for i in issues), [str(i) for i in issues]
+
+    # Неупомянутый листинг в приложении по-прежнему должен выдавать WARNING
+    md_missing = (
+        "## 1 Цель работы\n\n"
+        "См. приложение А.\n\n"
+        "## Приложение А\n\n"
+        "Листинг А.1 – Код без упоминания номера\n"
+        "```python\n"
+        "x = 1\n"
+        "```\n"
+    )
+    parsed_missing = parse_markdown(md_missing)
+    issues_missing = validate_report(
+        parsed_missing.document,
+        options=ReportOptions(include_toc=False, include_references=False),
+        doc_type="lab",
+    )
+    assert any("Перед «Листинг А.1» нет упоминания в тексте" in i.message for i in issues_missing)
+
+
+def test_practice_review_mid_sentence_lowercase_and_acronym_preservation() -> None:
+    title = TitleData(
+        student_name="Е. В. Авдошин",
+        student_group="4517",
+        year="2026",
+    )
+    extra = DocExtraMeta(
+        org_name="ООО «ТехноСофт»",
+        practice_kind="учебная",
+        practice_start_date="01.02.2026",
+        practice_end_date="01.06.2026",
+        review_characteristic="Выполнял работу чётко и самостоятельно",
+        external_org_work_quality="Добросовестно и в установленные сроки",
+        external_org_personal_qualities="SQL-ориентированным и дисциплинированным специалистом",
+        review_remarks="Отсутствуют",
+        review_grade="отлично",
+    )
+    doc = build_practice_review_document(title, extra)
+    full_text = _collect_all_text(doc)
+    assert "Е. В. Авдошин выполнял работу чётко и самостоятельно." in full_text
+    assert "выполнял добросовестно и в установленные сроки." in full_text
+    assert "Показал себя SQL-ориентированным и дисциплинированным специалистом." in full_text
+    assert "Замечания о прохождении практики: отсутствуют." in full_text
+
+
+def test_practice_title_department_underline_and_profile_name_centered() -> None:
+    # 1. Проверка самого шаблона practice_title.docx
+    tpl_doc = Document(str(get_asset_path("templates", "practice_title.docx")))
+    tpl_dept_p = next(p for p in tpl_doc.paragraphs if "Кафедра" in p.text)
+    tpl_p_bdr = tpl_dept_p._p.find(qn("w:pPr")).find(qn("w:pBdr"))
+    assert tpl_p_bdr is not None and tpl_p_bdr.find(qn("w:bottom")) is not None
+    assert tpl_doc.tables[4].rows[4].cells[3].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
+
+    # 2. Проверка сгенерированного титульного листа отчёта по практике
+    title = TitleData(
+        department="62",
+        work_title="Разработка веб-приложения",
+        teacher_position="доцент",
+        teacher_name="И. И. Иванов",
+        student_group="4517",
+        student_name="Е. В. Авдошин",
+        year="2026",
+    )
+    extra = DocExtraMeta(
+        direction_code="09.03.03",
+        direction_name="Прикладная информатика",
+        profile_code="01",
+        profile_name="Прикладная информатика в экономике",
+    )
+    out_doc = build_title_document(title, doc_type="internship", extra_meta=extra)
+    dept_p = next(p for p in out_doc.paragraphs if "Кафедра" in p.text)
+    p_bdr = dept_p._p.find(qn("w:pPr")).find(qn("w:pBdr"))
+    assert p_bdr is not None and p_bdr.find(qn("w:bottom")) is not None
+    prof_name_cell = out_doc.tables[4].rows[4].cells[3]
+    assert prof_name_cell.text.strip() == "Прикладная информатика в экономике"
+    assert prof_name_cell.paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER

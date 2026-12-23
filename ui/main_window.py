@@ -56,7 +56,12 @@ from PySide6.QtWidgets import (
 
 from core.ai_client import AIConfigStore
 from core.blank_generator import export_companion_blanks
-from core.doc_types import get_doc_type_spec, list_doc_types, parse_extra_meta
+from core.doc_types import (
+    get_doc_type_spec,
+    list_doc_types,
+    parse_extra_meta,
+    suggest_output_filename,
+)
 from core.docx_builder import ReportBuildError, build_report
 from core.linter import (
     LintIssue,
@@ -438,31 +443,49 @@ class MainWindow(QMainWindow):
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("TopBar")
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(8)
+        layout = QVBoxLayout(bar)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
 
         title = QLabel(APP_NAME)
         title.setObjectName("AppTitle")
-        layout.addWidget(title)
+        row1.addWidget(title)
 
         version_lbl = QLabel(f"v{APP_VERSION}")
         version_lbl.setObjectName("MutedLabel")
-        layout.addWidget(version_lbl)
+        row1.addWidget(version_lbl)
 
-        layout.addSpacing(10)
+        row1.addSpacing(10)
 
         doc_type_lbl = QLabel("Тип работы:")
         doc_type_lbl.setObjectName("MutedLabel")
         self.doc_type_combo = QComboBox()
-        self.doc_type_combo.setMinimumWidth(190)
+        self.doc_type_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.doc_type_combo.setMinimumContentsLength(18)
+        self.doc_type_combo.setMinimumWidth(195)
+        self.doc_type_combo.setMaximumWidth(210)
         for spec in list_doc_types():
             self.doc_type_combo.addItem(spec.name, spec.id)
+        if self.doc_type_combo.view() is not None:
+            self.doc_type_combo.view().setMinimumWidth(290)
         self.doc_type_combo.currentIndexChanged.connect(self._on_doc_type_combo_changed)
-        layout.addWidget(doc_type_lbl)
-        layout.addWidget(self.doc_type_combo)
+        row1.addWidget(doc_type_lbl)
+        row1.addWidget(self.doc_type_combo)
+        row1.addStretch(1)
 
-        layout.addSpacing(8)
+        self.validation_badge = QLabel("Текст не разобран")
+        set_badge_style(self.validation_badge, "neutral")
+        row1.addWidget(self.validation_badge)
+
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(8)
 
         self.new_project_btn = QPushButton("Новый проект")
         self.new_project_btn.clicked.connect(self._on_new_project)
@@ -482,17 +505,15 @@ class MainWindow(QMainWindow):
         )
         self.pdf_extractor_btn.clicked.connect(self.open_pdf_extractor_dialog)
 
-        layout.addWidget(self.new_project_btn)
-        layout.addWidget(self.open_project_btn)
-        layout.addWidget(self.save_project_btn)
-        layout.addWidget(self.standalone_title_btn)
-        layout.addWidget(self.pdf_extractor_btn)
-        layout.addStretch(1)
+        row2.addWidget(self.new_project_btn)
+        row2.addWidget(self.open_project_btn)
+        row2.addWidget(self.save_project_btn)
+        row2.addWidget(self.standalone_title_btn)
+        row2.addWidget(self.pdf_extractor_btn)
+        row2.addStretch(1)
 
-        self.validation_badge = QLabel("Текст не разобран")
-        set_badge_style(self.validation_badge, "neutral")
-        layout.addWidget(self.validation_badge)
-
+        layout.addLayout(row1)
+        layout.addLayout(row2)
         return bar
 
     def _build_title_tab(self) -> QWidget:
@@ -2122,11 +2143,12 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(3)
 
     def _suggested_docx_name(self) -> str:
-        t = self.title_form.get_title_data()
-        kind = "ЛР" if t.work_type.upper().startswith("ЛАБ") else "ПР"
-        num = t.work_number.strip() or "1"
-        grp = t.student_group.strip() or "ГУАП"
-        return f"Отчет_{kind}{num}_{grp}.docx"
+        return suggest_output_filename(
+            self.doc_type(),
+            self.title_form.get_title_data(),
+            self.title_form.get_extra_meta(),
+            standalone_title=False,
+        )
 
     def _on_build_docx(self) -> None:
         self.ensure_markdown_parsed()

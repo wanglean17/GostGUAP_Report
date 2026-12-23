@@ -394,6 +394,29 @@ def _fill_guap_classic_extended_title(
         _pin_paragraph_to_bottom_margin(city_para)
 
 
+def _ensure_paragraph_bottom_border(
+    paragraph: Paragraph,
+    *,
+    color: str = "000000",
+    sz: str = "4",
+    space: str = "1",
+) -> None:
+    """Добавить аккуратную тонкую нижнюю линию подчёркивания к абзацу."""
+    p_pr = paragraph._p.get_or_add_pPr()
+    p_bdr = p_pr.find(qn("w:pBdr"))
+    if p_bdr is None:
+        p_bdr = OxmlElement("w:pBdr")
+        p_pr.append(p_bdr)
+    bottom = p_bdr.find(qn("w:bottom"))
+    if bottom is None:
+        bottom = OxmlElement("w:bottom")
+        p_bdr.append(bottom)
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), sz)
+    bottom.set(qn("w:space"), space)
+    bottom.set(qn("w:color"), color)
+
+
 def _fill_practice_title(
     doc: DocxDocument,
     title: TitleData,
@@ -410,6 +433,8 @@ def _fill_practice_title(
             num = title.department.strip() or "41"
             text = f"Кафедра № {num}"
         _set_paragraph_text_preserving_style(dept_para, text)
+        _center_paragraph_clean(dept_para)
+        _ensure_paragraph_bottom_border(dept_para)
 
     # Руководитель практики (Table 1, Row 1)
     if len(doc.tables) > 1 and len(doc.tables[1].rows) > 1:
@@ -449,6 +474,8 @@ def _fill_practice_title(
                 _center_paragraph_clean(p)
         for name_cell in (dir_name_cell, prof_name_cell):
             name_cell.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+            for p in name_cell.paragraphs:
+                _center_paragraph_clean(p)
 
     # Обучающийся группы № (Table 5)
     if len(doc.tables) > 5:

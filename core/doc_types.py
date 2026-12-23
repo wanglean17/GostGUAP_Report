@@ -1107,3 +1107,88 @@ def default_calendar_plan_rows() -> list[CalendarPlanRow]:
         CalendarPlanRow("2", "Выполнение основных разделов задания", "", ""),
         CalendarPlanRow("3", "Подготовка и защита отчёта по практике", "", ""),
     ]
+
+
+_WIN_FORBIDDEN_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_FILENAME_WS_RE = re.compile(r"\s+")
+
+
+def _sanitize_filename_part(value: str | None) -> str:
+    """Очистить фрагмент имени файла от запрещённых в Windows символов."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    cleaned = _WIN_FORBIDDEN_FILENAME_RE.sub("", raw)
+    cleaned = _FILENAME_WS_RE.sub("_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
+    return cleaned
+
+
+def suggest_output_filename(
+    doc_type: str | None,
+    title_data: Any,
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+    standalone_title: bool = False,
+) -> str:
+    """Сформировать имя выходного ``.docx`` с учётом типа работы и реквизитов.
+
+    - ``lab``: ``Отчет_ЛР{num}_{group}.docx``
+    - ``practice_work``: ``Отчет_ПР{num}_{group}.docx``
+    - ``coursework``: ``Курсовой_проект_{group}.docx`` / ``Курсовая_работа_{group}.docx``
+    - ``internship``: ``Отчет_Практика_{group}.docx``
+    - ``control_work``: ``Контрольная_{num}_{group}.docx`` (без номера — ``Контрольная_{group}.docx``)
+    - ``essay``: ``Реферат_{group}.docx``
+    - ``standalone_title=True``: префикс ``Титульник_``
+    """
+    spec = get_doc_type_spec(doc_type)
+    extra = parse_extra_meta(extra_meta)
+
+    if isinstance(title_data, Mapping):
+        raw_num = str(title_data.get("work_number", "") or "")
+        raw_grp = str(title_data.get("student_group", "") or "")
+    elif title_data is not None:
+        raw_num = str(getattr(title_data, "work_number", "") or "")
+        raw_grp = str(getattr(title_data, "student_group", "") or "")
+    else:
+        raw_num = ""
+        raw_grp = ""
+
+    num = _sanitize_filename_part(raw_num)
+    grp = _sanitize_filename_part(raw_grp)
+
+    parts: list[str] = []
+    if spec.id == "lab":
+        prefix = "Титульник" if standalone_title else "Отчет"
+        parts.extend([prefix, f"ЛР{num or '1'}"])
+    elif spec.id == "practice_work":
+        prefix = "Титульник" if standalone_title else "Отчет"
+        parts.extend([prefix, f"ПР{num or '1'}"])
+    elif spec.id == "coursework":
+        is_project = extra.coursework_kind == "project"
+        if standalone_title:
+            parts.extend(["Титульник", "Курсовой_проект" if is_project else "Курсовая"])
+        else:
+            parts.append("Курсовой_проект" if is_project else "Курсовая_работа")
+    elif spec.id == "internship":
+        prefix = "Титульник" if standalone_title else "Отчет"
+        parts.extend([prefix, "Практика"])
+    elif spec.id == "control_work":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("Контрольная")
+        if num:
+            parts.append(num)
+    elif spec.id == "essay":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("Реферат")
+    else:
+        prefix = "Титульник" if standalone_title else "Отчет"
+        parts.extend([prefix, _sanitize_filename_part(spec.short_name) or "Документ"])
+
+    if grp:
+        parts.append(grp)
+
+    stem = "_".join(p for p in parts if p)
+    stem = _sanitize_filename_part(stem) or ("Титульник" if standalone_title else "Отчет")
+    return f"{stem}.docx"

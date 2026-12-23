@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -108,26 +109,28 @@ class TitleFormWidget(QWidget):
 
         # 1. Блок «Работа и дисциплина»
         work_group = QGroupBox("Работа и дисциплина")
-        work_form = QFormLayout(work_group)
-        work_form.setSpacing(8)
+        self._work_form = QFormLayout(work_group)
+        work_form = self._work_form
+        work_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        work_form.setHorizontalSpacing(12)
+        work_form.setVerticalSpacing(8)
 
         type_num_row = QHBoxLayout()
-        type_num_row.setSpacing(8)
+        type_num_row.setSpacing(6)
+        type_num_row.setContentsMargins(0, 0, 0, 0)
         self.work_type_num_label = QLabel("Номер работы:")
-        self.work_type_combo = QComboBox()
+        self.work_type_combo = QComboBox(self)
         self.work_type_combo.addItems(list(WORK_TYPES))
         self.work_type_combo.setVisible(False)
-        self.work_number_label = QLabel("№")
+        self.work_number_label = QLabel("№", self)
+        self.work_number_label.setVisible(False)
         self.work_number_edit = QLineEdit("1")
-        self.work_number_edit.setPlaceholderText("№")
-        self.work_number_edit.setMaximumWidth(90)
-        type_num_row.addWidget(self.work_type_combo)
-        type_num_row.addWidget(self.work_number_label)
+        self.work_number_edit.setPlaceholderText("1")
+        self.work_number_edit.setFixedWidth(80)
         type_num_row.addWidget(self.work_number_edit)
         type_num_row.addStretch(1)
         self.work_type_row_widget = QWidget()
         self.work_type_row_widget.setLayout(type_num_row)
-        type_num_row.setContentsMargins(0, 0, 0, 0)
         work_form.addRow(self.work_type_num_label, self.work_type_row_widget)
 
         self.coursework_kind_label = QLabel("Вид курсовой:")
@@ -179,19 +182,26 @@ class TitleFormWidget(QWidget):
         teacher_form.setSpacing(8)
 
         dept_row = QHBoxLayout()
-        dept_row.setSpacing(6)
+        dept_row.setSpacing(8)
         dept_row.setContentsMargins(0, 0, 0, 0)
         self.department_mode_combo = QComboBox()
+        self.department_mode_combo.setFixedWidth(165)
         self.department_mode_combo.addItem("Номер кафедры", "number")
         self.department_mode_combo.addItem("Полное название", "name")
         self.department_mode_combo.currentIndexChanged.connect(self._on_department_mode_changed)
         self.department_edit = QLineEdit("41")
         self.department_edit.setPlaceholderText("41")
-        self.department_edit.setMaximumWidth(120)
+        self.department_edit.setFixedWidth(80)
+        self._dept_spacer = QWidget()
+        self._dept_spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
         self.department_name_edit = QLineEdit()
         self.department_name_edit.setPlaceholderText("Например: ВЫЧИСЛИТЕЛЬНЫХ СИСТЕМ И СЕТЕЙ")
         dept_row.addWidget(self.department_mode_combo)
         dept_row.addWidget(self.department_edit)
+        dept_row.addWidget(self._dept_spacer, 1)
         dept_row.addWidget(self.department_name_edit, 1)
         self.department_label = QLabel("Кафедра:")
         teacher_form.addRow(self.department_label, dept_row)
@@ -416,7 +426,8 @@ class TitleFormWidget(QWidget):
         # 7. Внешняя профильная организация (только для internship)
         self.external_org_group = QGroupBox("Профильная организация и отзыв")
         ext_layout = QVBoxLayout(self.external_org_group)
-        ext_layout.setSpacing(6)
+        ext_layout.setContentsMargins(12, 12, 12, 12)
+        ext_layout.setSpacing(10)
         self.has_external_org_check = QCheckBox(
             "Внешняя профильная организация (СОГЛАСОВАНО + отдельный бланк отзыва)"
         )
@@ -424,8 +435,10 @@ class TitleFormWidget(QWidget):
 
         self.external_org_fields = QWidget()
         ext_form = QFormLayout(self.external_org_fields)
-        ext_form.setContentsMargins(0, 4, 0, 0)
-        ext_form.setSpacing(6)
+        ext_form.setContentsMargins(4, 8, 4, 4)
+        ext_form.setHorizontalSpacing(12)
+        ext_form.setVerticalSpacing(8)
+        ext_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.org_name_edit = QLineEdit()
         self.org_name_edit.setPlaceholderText("ООО «Название организации»")
         ext_form.addRow("Организация:", self.org_name_edit)
@@ -452,6 +465,10 @@ class TitleFormWidget(QWidget):
         self.review_grade_combo = QComboBox()
         self.review_grade_combo.setEditable(True)
         self.review_grade_combo.addItems(["", "отлично", "хорошо", "удовлетворительно", "неудовлетворительно"])
+        if self.review_grade_combo.lineEdit() is not None:
+            self.review_grade_combo.lineEdit().setPlaceholderText(
+                "отлично / хорошо / удовлетворительно"
+            )
         ext_form.addRow("Оценка в отзыве:", self.review_grade_combo)
 
         self.review_characteristic_edit = QPlainTextEdit()
@@ -769,16 +786,20 @@ class TitleFormWidget(QWidget):
         finally:
             self._updating = prev_upd
 
+        self._work_form.setRowVisible(self.work_type_row_widget, spec.show_work_number)
         self.work_type_num_label.setVisible(spec.show_work_number)
         self.work_type_row_widget.setVisible(spec.show_work_number)
         self.work_type_combo.setVisible(False)
-        self.work_number_label.setVisible(spec.show_work_number)
+        self.work_number_label.setVisible(False)
         self.work_number_edit.setVisible(spec.show_work_number)
         self.work_type_num_label.setText("Номер работы:")
 
+        self._work_form.setRowVisible(self.coursework_kind_combo, spec.show_coursework_kind)
         self.coursework_kind_label.setVisible(spec.show_coursework_kind)
         self.coursework_kind_combo.setVisible(spec.show_coursework_kind)
 
+        self._work_form.setRowVisible(self.course_preset_row_widget, spec.show_discipline)
+        self._work_form.setRowVisible(self.course_row_widget, spec.show_discipline)
         self.course_preset_label.setVisible(spec.show_discipline)
         self.course_preset_row_widget.setVisible(spec.show_discipline)
         self.course_row_label.setVisible(spec.show_discipline)
@@ -815,6 +836,7 @@ class TitleFormWidget(QWidget):
         mode = str(self.department_mode_combo.currentData() or "number")
         use_name = spec.show_flexible_department and mode == "name"
         self.department_edit.setVisible(not use_name)
+        self._dept_spacer.setVisible(not use_name)
         self.department_name_edit.setVisible(use_name)
 
     def _sync_assignment_controls(self, checked: bool) -> None:

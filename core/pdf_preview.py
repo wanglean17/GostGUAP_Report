@@ -19,7 +19,12 @@ MAX_DPI = 300
 
 def _import_fitz() -> Any | None:
     try:
-        import fitz  # type: ignore[import-not-found]
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import fitz  # type: ignore[import-not-found,no-redef]
+        except Exception:  # noqa: BLE001
+            return None
     except Exception:  # noqa: BLE001
         return None
     return fitz

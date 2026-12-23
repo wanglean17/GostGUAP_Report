@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.doc_types import get_doc_type_spec, list_doc_types, parse_extra_meta
+from core.doc_types import list_doc_types, suggest_output_filename
 from core.models import TITLE_HEADER_MODES, TitleData
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore
 from core.title_generator import export_title_only
@@ -138,25 +138,12 @@ class TitleStandaloneWindow(QDialog):
 
     def _suggested_filename(self, data: TitleData) -> str:
         doc_type = str(self.doc_type_combo.currentData() or "lab")
-        extra = parse_extra_meta(self.title_form.get_extra_meta())
-        grp = data.student_group.strip() or "ГУАП"
-        if doc_type == "lab":
-            return f"Титульник_ЛР{data.work_number.strip() or '1'}_{grp}.docx"
-        if doc_type == "practice_work":
-            return f"Титульник_ПР{data.work_number.strip() or '1'}_{grp}.docx"
-        if doc_type == "coursework":
-            tag = "КП" if extra.coursework_kind == "project" else "КР"
-            return f"Титульник_{tag}_{grp}.docx"
-        if doc_type == "internship":
-            return f"Титульник_Практика_{grp}.docx"
-        if doc_type == "control_work":
-            num = data.work_number.strip()
-            suffix = f"{num}_" if num else ""
-            return f"Титульник_Контрольная_{suffix}{grp}.docx"
-        if doc_type == "essay":
-            return f"Титульник_Реферат_{grp}.docx"
-        spec = get_doc_type_spec(doc_type)
-        return f"Титульник_{spec.short_name}_{grp}.docx"
+        return suggest_output_filename(
+            doc_type,
+            data,
+            self.title_form.get_extra_meta(),
+            standalone_title=True,
+        )
 
     def export_to(self, path: Path | str) -> Path:
         data = self.title_form.get_title_data()

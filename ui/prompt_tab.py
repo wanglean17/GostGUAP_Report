@@ -141,107 +141,146 @@ class PromptTab(QWidget):
         self.left_scroll = QScrollArea()
         self.left_scroll.setWidgetResizable(True)
         self.left_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.left_scroll.setMinimumWidth(340)
 
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
+        self.left_panel = QWidget()
+        self.left_panel.setMinimumWidth(0)
+        self.left_panel.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Preferred,
+        )
+        left_layout = QVBoxLayout(self.left_panel)
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(10)
 
         params_group = QGroupBox("Параметры работы для промта")
-        params_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        form = QFormLayout(params_group)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.setSpacing(8)
+        params_group.setMinimumWidth(0)
+        params_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._params_form = QFormLayout(params_group)
+        form = self._params_form
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
 
         self.mode_badge_label = QLabel("Режим: Экспресс (1-шаговый промт)")
-        self.mode_badge_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.mode_badge_label.setWordWrap(True)
+        self.mode_badge_label.setMinimumWidth(0)
+        self.mode_badge_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         set_badge_style(self.mode_badge_label, "neutral")
         form.addRow("Активный режим:", self.mode_badge_label)
 
         self.project_submode_label = QLabel("Подрежим:")
         self.project_submode_combo = QComboBox()
-        self.project_submode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.project_submode_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.project_submode_combo.setMinimumContentsLength(8)
+        self.project_submode_combo.setMinimumWidth(0)
+        self.project_submode_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.project_submode_combo.addItem("По главам (для ИИ-чата)", "chapter")
         self.project_submode_combo.addItem("Промт для IDE-агента (Antigravity / Cursor)", "ide_agent")
+        if self.project_submode_combo.view() is not None:
+            self.project_submode_combo.view().setMinimumWidth(300)
         form.addRow(self.project_submode_label, self.project_submode_combo)
 
         self.target_section_label = QLabel("Целевой раздел:")
         self.target_section_combo = QComboBox()
-        self.target_section_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.target_section_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.target_section_combo.setMinimumContentsLength(8)
+        self.target_section_combo.setMinimumWidth(0)
+        self.target_section_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.target_section_combo.setEditable(True)
+        if self.target_section_combo.view() is not None:
+            self.target_section_combo.view().setMinimumWidth(300)
         form.addRow(self.target_section_label, self.target_section_combo)
 
         self.type_row_label = QLabel("Номер работы:")
         type_row = QHBoxLayout()
         type_row.setSpacing(8)
         type_row.setContentsMargins(0, 0, 0, 0)
-        self.work_type_combo = QComboBox()
+        self.work_type_combo = QComboBox(self)
         self.work_type_combo.addItems(list(WORK_TYPES))
         self.work_type_combo.setVisible(False)
         self.work_number_edit = QLineEdit("1")
-        self.work_number_edit.setMaximumWidth(80)
+        self.work_number_edit.setFixedWidth(80)
         self.work_number_edit.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        type_row.addWidget(self.work_type_combo)
-        type_row.addWidget(QLabel("№"))
         type_row.addWidget(self.work_number_edit)
         type_row.addStretch(1)
         self.type_row_widget = QWidget()
+        self.type_row_widget.setMinimumWidth(0)
         self.type_row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.type_row_widget.setLayout(type_row)
         form.addRow(self.type_row_label, self.type_row_widget)
 
         self.discipline_edit = QLineEdit()
+        self.discipline_edit.setMinimumWidth(0)
         self.discipline_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.discipline_edit.setPlaceholderText("Название дисциплины")
         form.addRow("Дисциплина:", self.discipline_edit)
 
         self.topic_edit = QLineEdit()
+        self.topic_edit.setMinimumWidth(0)
         self.topic_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.topic_edit.setPlaceholderText("Тема лабораторной / практической работы")
         form.addRow("Тема работы:", self.topic_edit)
 
         self.variant_edit = QLineEdit()
+        self.variant_edit.setMinimumWidth(0)
         self.variant_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.variant_edit.setPlaceholderText("Например: 5 (необязательно)")
         form.addRow("Вариант:", self.variant_edit)
 
         self.include_refs_check = QCheckBox("Включить «Список использованных источников»")
-        self.include_refs_check.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        form.addRow("", self.include_refs_check)
+        self.include_refs_check.setMinimumWidth(0)
+        self.include_refs_check.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        form.addRow(self.include_refs_check)
 
         self.include_code_screenshots_check = QCheckBox(
             "Добавить требования к скриншотам и листингам кода"
         )
+        self.include_code_screenshots_check.setMinimumWidth(0)
         self.include_code_screenshots_check.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
         self.include_code_screenshots_check.setChecked(True)
-        form.addRow("", self.include_code_screenshots_check)
+        form.addRow(self.include_code_screenshots_check)
 
         self.include_diagrams_check = QCheckBox("В работе нужны блок-схемы / диаграммы")
+        self.include_diagrams_check.setMinimumWidth(0)
         self.include_diagrams_check.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
         self.include_diagrams_check.setChecked(False)
         self.include_diagrams_check.setToolTip(
             "Добавить в системный промт правила генерации блок-схем ГОСТ (gost-flow) и UML/ER (mermaid)"
         )
-        form.addRow("", self.include_diagrams_check)
+        form.addRow(self.include_diagrams_check)
 
         self.sync_btn = QPushButton("Подтянуть данные из титульного листа")
-        self.sync_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.sync_btn.setMinimumWidth(0)
+        self.sync_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.sync_btn.clicked.connect(self.sync_requested.emit)
-        form.addRow("", self.sync_btn)
+        form.addRow(self.sync_btn)
 
         left_layout.addWidget(params_group)
 
         self.project_context_group = QGroupBox("Контекст проекта / план / что уже написано")
+        self.project_context_group.setMinimumWidth(0)
         self.project_context_group.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum
         )
         ctx_layout = QVBoxLayout(self.project_context_group)
         self.project_context_edit = QPlainTextEdit()
+        self.project_context_edit.setMinimumWidth(0)
         self.project_context_edit.setPlaceholderText(
             "Кратко опишите архитектуру проекта, стек, цель, уже готовые главы или ключевые результаты..."
         )
@@ -251,31 +290,39 @@ class PromptTab(QWidget):
         left_layout.addWidget(self.project_context_group)
 
         req_group = QGroupBox("Требования методички / задание")
-        req_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
+        req_group.setMinimumWidth(0)
+        req_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.MinimumExpanding)
         req_layout = QVBoxLayout(req_group)
-        req_header = QHBoxLayout()
-        req_header.setSpacing(8)
+        req_layout.setSpacing(6)
         req_hint = QLabel(
             "Вставьте текст задания, контрольные вопросы или требования преподавателя:"
         )
         req_hint.setObjectName("MutedLabel")
         req_hint.setWordWrap(True)
+        req_hint.setMinimumWidth(0)
+        req_btn_row = QHBoxLayout()
+        req_btn_row.setContentsMargins(0, 0, 0, 0)
         self.load_pdf_methodology_btn = QPushButton("Загрузить из PDF-методички...")
+        self.load_pdf_methodology_btn.setMinimumWidth(0)
+        self.load_pdf_methodology_btn.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
         self.load_pdf_methodology_btn.clicked.connect(self.pdf_extract_requested.emit)
-        req_header.addWidget(req_hint, 1)
-        req_header.addWidget(self.load_pdf_methodology_btn)
+        req_btn_row.addWidget(self.load_pdf_methodology_btn, 1)
         self.requirements_edit = QPlainTextEdit()
+        self.requirements_edit.setMinimumWidth(0)
         self.requirements_edit.setMinimumHeight(115)
         self.requirements_edit.setPlaceholderText(
             "1. Реализовать алгоритм...\n"
             "2. Провести замеры времени при N = 100, 500, 1000...\n"
             "3. Построить сравнительную таблицу и сделать выводы."
         )
-        req_layout.addLayout(req_header)
+        req_layout.addWidget(req_hint)
+        req_layout.addLayout(req_btn_row)
         req_layout.addWidget(self.requirements_edit, 1)
         left_layout.addWidget(req_group, 1)
 
-        self.left_scroll.setWidget(left_panel)
+        self.left_scroll.setWidget(self.left_panel)
         splitter.addWidget(self.left_scroll)
 
         # Правая колонка: живое превью, копирование и опциональная генерация через API
@@ -377,7 +424,8 @@ class PromptTab(QWidget):
         right_layout.addWidget(api_group)
 
         splitter.addWidget(right_panel)
-        splitter.setSizes([420, 580])
+        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([440, 560])
 
         # Автообновление превью
         self.project_submode_combo.currentIndexChanged.connect(self._on_project_submode_changed)
@@ -421,6 +469,8 @@ class PromptTab(QWidget):
         is_classic_lab = spec.id in ("lab", "practice_work")
         is_academic_express = spec.id in ("control_work", "essay")
 
+        self._params_form.setRowVisible(self.project_submode_combo, is_project)
+        self._params_form.setRowVisible(self.target_section_combo, is_project)
         self.project_submode_label.setVisible(is_project)
         self.project_submode_combo.setVisible(is_project)
         self.target_section_label.setVisible(is_project)
@@ -428,6 +478,7 @@ class PromptTab(QWidget):
         self.project_context_group.setVisible(is_project)
         self.append_to_editor_check.setVisible(is_project)
 
+        self._params_form.setRowVisible(self.type_row_widget, spec.show_work_number)
         self.type_row_label.setVisible(spec.show_work_number)
         self.type_row_widget.setVisible(spec.show_work_number)
         self.type_row_label.setText("Номер работы:")
@@ -438,6 +489,7 @@ class PromptTab(QWidget):
         elif spec.id == "practice_work":
             self._set_work_type_silent("ПРАКТИЧЕСКОЙ")
 
+        self._params_form.setRowVisible(self.include_code_screenshots_check, is_academic_express)
         self.include_code_screenshots_check.setVisible(is_academic_express)
         if is_academic_express:
             self.include_code_screenshots_check.setChecked(spec.default_include_code_and_screenshots)

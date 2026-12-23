@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from docx import Document
@@ -407,6 +408,26 @@ def _ensure_sentence_end(text: str) -> str:
     if clean[-1] in ".!?…":
         return clean
     return clean + "."
+
+
+_LEADING_WORD_RE = re.compile(r"([A-Za-zА-ЯЁа-яё]+)")
+
+
+def _lowercase_mid_sentence(text: str) -> str:
+    """Привести первую букву к строчной для подстановки в середину предложения.
+
+    Аббревиатуры в ВЕРХНЕМ РЕГИСТРЕ из 2+ букв (``SQL``, ``API``, ``ГУАП``,
+    ``CI/CD``) сохраняют исходный регистр.
+    """
+    clean = text.strip()
+    if not clean or not clean[0].isupper():
+        return clean
+    m = _LEADING_WORD_RE.match(clean)
+    if m:
+        first_token = m.group(1)
+        if len(first_token) >= 2 and first_token.isupper():
+            return clean
+    return clean[0].lower() + clean[1:]
 
 
 # ---------------------------------------------------------------------------
@@ -1014,7 +1035,8 @@ def build_practice_review_document(
     if characteristic:
         _add_styled_paragraph(
             doc,
-            f"В течение прохождения практики обучающийся {student_short} {_ensure_sentence_end(characteristic)}",
+            f"В течение прохождения практики обучающийся {student_short} "
+            f"{_ensure_sentence_end(_lowercase_mid_sentence(characteristic))}",
             align=WD_ALIGN_PARAGRAPH.JUSTIFY,
             size_pt=12.0,
             space_after_pt=10.0,
@@ -1053,7 +1075,8 @@ def build_practice_review_document(
     if work_quality:
         _add_styled_paragraph(
             doc,
-            f"Поручаемую работу обучающийся {student_short} выполнял {_ensure_sentence_end(work_quality)}",
+            f"Поручаемую работу обучающийся {student_short} выполнял "
+            f"{_ensure_sentence_end(_lowercase_mid_sentence(work_quality))}",
             align=WD_ALIGN_PARAGRAPH.JUSTIFY,
             size_pt=12.0,
             space_after_pt=10.0,
@@ -1084,7 +1107,7 @@ def build_practice_review_document(
     if personal_qualities:
         _add_styled_paragraph(
             doc,
-            f"Показал себя {_ensure_sentence_end(personal_qualities)}",
+            f"Показал себя {_ensure_sentence_end(_lowercase_mid_sentence(personal_qualities))}",
             align=WD_ALIGN_PARAGRAPH.JUSTIFY,
             size_pt=12.0,
             space_after_pt=10.0,
@@ -1115,7 +1138,7 @@ def build_practice_review_document(
     if remarks:
         _add_styled_paragraph(
             doc,
-            f"Замечания о прохождении практики: {_ensure_sentence_end(remarks)}",
+            f"Замечания о прохождении практики: {_ensure_sentence_end(_lowercase_mid_sentence(remarks))}",
             align=WD_ALIGN_PARAGRAPH.JUSTIFY,
             size_pt=12.0,
             space_after_pt=10.0,
