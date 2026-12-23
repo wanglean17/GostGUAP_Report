@@ -121,8 +121,10 @@ def test_three_level_headings_hybrid_and_toc_1_3() -> None:
     assert toc2 is not None and toc3 is not None
     assert int(toc2.element.find(f"{qn('w:pPr')}/{qn('w:ind')}").get(qn("w:left"))) == 238
     assert int(toc3.element.find(f"{qn('w:pPr')}/{qn('w:ind')}").get(qn("w:left"))) == 482
-    tab3 = toc3.element.find(f"{qn('w:pPr')}/{qn('w:tabs')}/{qn('w:tab')}")
-    assert tab3 is not None and tab3.get(qn("w:val")) == "right" and tab3.get(qn("w:leader")) == "dot"
+    tabs3 = toc3.element.findall(f"{qn('w:pPr')}/{qn('w:tabs')}/{qn('w:tab')}")
+    assert len(tabs3) == 2
+    assert tabs3[0].get(qn("w:val")) == "left" and tabs3[0].get(qn("w:leader")) == "none"
+    assert tabs3[1].get(qn("w:val")) == "right" and tabs3[1].get(qn("w:leader")) == "dot"
 
 
 def test_numbered_paragraphs_without_heading_preserved() -> None:

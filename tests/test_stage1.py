@@ -93,6 +93,12 @@ def test_models_roundtrip_all_block_types() -> None:
             text="Выводы",
             meta={"centered": False},
         ),
+        DocBlock(
+            block_type=BlockType.APPENDIX,
+            number="А",
+            text="Исходный код",
+            level=1,
+        ),
     ]
     report = ReportDocument(
         title=TitleData(work_number="3", work_title="Графы"),

@@ -255,6 +255,40 @@ QPushButton:disabled {
     border-color: #262D3B;
 }
 
+QPushButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 8px;
+    width: 10px;
+    height: 10px;
+}
+
+QToolButton {
+    background-color: #2A3344;
+    color: #F4F7FC;
+    border: 1px solid #4A5873;
+    border-radius: 6px;
+    padding: 6px 28px 6px 12px;
+    font-weight: 600;
+}
+
+QToolButton:hover {
+    background-color: #344056;
+    border-color: #5D7094;
+}
+
+QToolButton:pressed {
+    background-color: #1F2633;
+}
+
+QToolButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 8px;
+    width: 10px;
+    height: 10px;
+}
+
 QPushButton[variant="primary"] {
     background-color: #2F6FEB;
     border: 1px solid #4A85F5;

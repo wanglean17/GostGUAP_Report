@@ -58,6 +58,62 @@ REFERENCES_TITLES: tuple[str, ...] = (
 
 DEFAULT_PROFILE_ID = "guap_lab_12"
 
+# Обозначения приложений по ГОСТ 7.32-2017 / пп. 7.4–7.6 правил ГУАП:
+# 1) 25 прописных букв кириллицы (без Ё, З, Й, О, Ч, Ъ, Ы, Ь);
+# 2) 24 прописные буквы латиницы (без I, O);
+# 3) арабские цифры (1, 2, 3, ...).
+APPENDIX_CYRILLIC_ALPHABET: str = "АБВГДЕЖИКЛМНПРСТУФХЦШЩЭЮЯ"
+APPENDIX_LATIN_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+APPENDIX_FORBIDDEN_CYRILLIC: frozenset[str] = frozenset("ЁЗЙОЧЪЫЬ")
+APPENDIX_FORBIDDEN_LATIN: frozenset[str] = frozenset("IO")
+APPENDIX_FORBIDDEN_LABELS: frozenset[str] = (
+    APPENDIX_FORBIDDEN_CYRILLIC | APPENDIX_FORBIDDEN_LATIN
+)
+
+
+def appendix_label(index: int) -> str:
+    """Вернуть обозначение приложения по 1-based порядковому номеру."""
+    if index <= 0:
+        raise ValueError(f"Номер приложения должен быть >= 1, получено: {index}")
+    cyr_len = len(APPENDIX_CYRILLIC_ALPHABET)
+    lat_len = len(APPENDIX_LATIN_ALPHABET)
+    if index <= cyr_len:
+        return APPENDIX_CYRILLIC_ALPHABET[index - 1]
+    if index <= cyr_len + lat_len:
+        return APPENDIX_LATIN_ALPHABET[index - cyr_len - 1]
+    return str(index - cyr_len - lat_len)
+
+
+def appendix_label_rank(label: str) -> int | None:
+    """Вернуть 1-based ранг допустимого обозначения приложения (или None)."""
+    clean = label.strip().upper()
+    if not clean:
+        return None
+    if len(clean) == 1:
+        pos = APPENDIX_CYRILLIC_ALPHABET.find(clean)
+        if pos >= 0:
+            return pos + 1
+        pos = APPENDIX_LATIN_ALPHABET.find(clean)
+        if pos >= 0:
+            return len(APPENDIX_CYRILLIC_ALPHABET) + pos + 1
+    if clean.isdigit():
+        num = int(clean)
+        if num >= 1:
+            return len(APPENDIX_CYRILLIC_ALPHABET) + len(APPENDIX_LATIN_ALPHABET) + num
+    return None
+
+
+def expand_appendix_label_range(start: str, end: str) -> set[str]:
+    """Развернуть диапазон обозначений приложений вида А–В или A–D."""
+    s = start.strip().upper()
+    e = end.strip().upper()
+    result = {s, e}
+    r1 = appendix_label_rank(s)
+    r2 = appendix_label_rank(e)
+    if r1 is not None and r2 is not None and 0 <= r2 - r1 <= 50:
+        result.update(appendix_label(r) for r in range(r1, r2 + 1))
+    return result
+
 DEFAULT_STYLE_NAMES: dict[str, str] = {
     "body": "Основной текст",
     "list_numbered": "Список нумерованный",
@@ -155,6 +211,7 @@ class BlockType(str, Enum):
     FIGURE_GROUP = "figure_group"
     FORMULA_BLOCK = "formula_block"
     PAGE_BREAK_SECTION = "page_break_section"
+    APPENDIX = "appendix"  # приложение ГОСТ 7.32 / пп. 7.1–7.7 ГУАП
     FIGURE = "figure"  # слот скриншота (FigureSlot)
     DIAGRAM = "diagram"  # встроенная диаграмма (gost-flow / mermaid)
     EXTERNAL_LISTING = "external_listing"  # слот [ВСТАВИТЬ ТЕКСТ ФАЙЛА ...]

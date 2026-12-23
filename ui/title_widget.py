@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -453,8 +454,6 @@ class ReportOptionsWidget(QGroupBox):
         self._use_guap_styles = True
         self._code_font_name = "Courier New"
         self._code_font_size = 10
-        self._auto_move_long_code_to_appendix = False
-        self._code_appendix_line_threshold = 60
         self._style_names: dict[str, str] = dict(DEFAULT_STYLE_NAMES)
         self._build_ui()
         self.reload_profiles(select_id=self._profile_id)
@@ -550,6 +549,9 @@ class ReportOptionsWidget(QGroupBox):
         self.table_continuation_check = QCheckBox(
             "Повтор шапки и нумерация столбцов при переносе длинных таблиц (п. 6.5 ГОСТ)"
         )
+        self.auto_move_code_check = QCheckBox(
+            "Выносить длинные листинги кода в приложение"
+        )
         self.render_mermaid_online_check = QCheckBox(
             "Онлайн-рендер диаграмм Mermaid (kroki.io / mermaid.ink, для UML и ER-схем)"
         )
@@ -562,7 +564,6 @@ class ReportOptionsWidget(QGroupBox):
             self.code_soft_wrap_check,
             self.section_page_breaks_check,
             self.table_continuation_check,
-            self.render_mermaid_online_check,
         ):
             root.addWidget(chk)
             chk.toggled.connect(self._emit_changed)
@@ -582,7 +583,32 @@ class ReportOptionsWidget(QGroupBox):
         align_row.addStretch(1)
         root.addLayout(align_row)
 
+        root.addWidget(self.auto_move_code_check)
+        self.auto_move_code_check.toggled.connect(self._emit_changed)
+
+        code_app_row = QHBoxLayout()
+        code_app_row.setContentsMargins(24, 0, 0, 0)
+        code_app_row.setSpacing(8)
+        self.code_appendix_threshold_label = QLabel("Порог строк для выноса в приложение:")
+        self.code_appendix_threshold_label.setObjectName("SectionHint")
+        self.code_appendix_threshold_spin = QSpinBox()
+        self.code_appendix_threshold_spin.setRange(10, 1000)
+        self.code_appendix_threshold_spin.setSingleStep(5)
+        self.code_appendix_threshold_spin.setValue(60)
+        self.code_appendix_threshold_spin.setSuffix(" строк")
+        self.code_appendix_threshold_spin.setEnabled(False)
+        self.code_appendix_threshold_label.setEnabled(False)
+        self.code_appendix_threshold_spin.valueChanged.connect(self._emit_changed)
+        code_app_row.addWidget(self.code_appendix_threshold_label)
+        code_app_row.addWidget(self.code_appendix_threshold_spin)
+        code_app_row.addStretch(1)
+        root.addLayout(code_app_row)
+
+        root.addWidget(self.render_mermaid_online_check)
+        self.render_mermaid_online_check.toggled.connect(self._emit_changed)
+
         self.table_continuation_check.toggled.connect(self._sync_table_continuation_controls)
+        self.auto_move_code_check.toggled.connect(self._sync_code_appendix_controls)
 
         for combo in (
             self.title_header_mode_combo,
@@ -600,6 +626,10 @@ class ReportOptionsWidget(QGroupBox):
     def _sync_table_continuation_controls(self, enabled: bool) -> None:
         self.table_continuation_align_label.setEnabled(enabled)
         self.table_continuation_align_combo.setEnabled(enabled)
+
+    def _sync_code_appendix_controls(self, enabled: bool) -> None:
+        self.code_appendix_threshold_label.setEnabled(enabled)
+        self.code_appendix_threshold_spin.setEnabled(enabled)
 
     def _update_overrides_indicator(self) -> None:
         count = len(self._profile_overrides)
@@ -705,8 +735,8 @@ class ReportOptionsWidget(QGroupBox):
             code_font_size=self._code_font_size,
             code_soft_wrap=self.code_soft_wrap_check.isChecked(),
             code_wrap_width=self._code_wrap_width,
-            auto_move_long_code_to_appendix=self._auto_move_long_code_to_appendix,
-            code_appendix_line_threshold=self._code_appendix_line_threshold,
+            auto_move_long_code_to_appendix=self.auto_move_code_check.isChecked(),
+            code_appendix_line_threshold=int(self.code_appendix_threshold_spin.value()),
             flowchart_arrow_style=str(
                 self.flowchart_arrow_style_combo.currentData() or "gost"
             ),
@@ -737,8 +767,6 @@ class ReportOptionsWidget(QGroupBox):
             self._use_guap_styles = options.use_guap_styles
             self._code_font_name = options.code_font_name
             self._code_font_size = options.code_font_size
-            self._auto_move_long_code_to_appendix = options.auto_move_long_code_to_appendix
-            self._code_appendix_line_threshold = options.code_appendix_line_threshold
             self._style_names = dict(DEFAULT_STYLE_NAMES)
             self._style_names.update(options.style_names or {})
 
@@ -775,6 +803,11 @@ class ReportOptionsWidget(QGroupBox):
             if idx_fs >= 0:
                 self.body_font_size_combo.setCurrentIndex(idx_fs)
             self._sync_table_continuation_controls(options.table_continuation)
+            self.auto_move_code_check.setChecked(options.auto_move_long_code_to_appendix)
+            self.code_appendix_threshold_spin.setValue(
+                max(10, min(1000, int(options.code_appendix_line_threshold or 60)))
+            )
+            self._sync_code_appendix_controls(options.auto_move_long_code_to_appendix)
             self._update_overrides_indicator()
         finally:
             self._updating = False

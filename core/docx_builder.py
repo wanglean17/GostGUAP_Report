@@ -25,6 +25,7 @@ from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from PIL import Image
 
 from core.code_highlighter import (
+    count_code_lines,
     fill_cell_with_code,
     language_from_path,
     slice_code_lines,
@@ -48,6 +49,8 @@ from core.models import (
     DocBlock,
     ReportDocument,
     ReportOptions,
+    appendix_label,
+    expand_appendix_label_range,
 )
 from core.parser import tokenize_inline
 from core.tables_import import (
@@ -82,10 +85,11 @@ _BULLET_MARKERS = {
 _TEXTISH = {"paragraph", "list", "formula"}
 _PIL_NATIVE = {"PNG", "JPEG", "GIF", "BMP", "TIFF"}
 
-_REF_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+_REF_NUM_PAT = r"(?:[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)*)"
+_REF_NUM_TOKEN_RE = re.compile(_REF_NUM_PAT)
 _REF_NUM_SEQ = (
-    r"(?:№\s*)?\d+(?:\.\d+)*"
-    r"(?:(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+)\d+(?:\.\d+)*)*"
+    rf"(?:№\s*)?{_REF_NUM_PAT}"
+    rf"(?:(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+){_REF_NUM_PAT})*"
 )
 _TABLE_REF_RE = re.compile(
     rf"(?P<prefix>(?<!\w)(?:таблиц[а-яё]*\s+|табл\.\s*))(?P<nums>{_REF_NUM_SEQ})",
@@ -99,7 +103,16 @@ _FIGURE_REF_RE = re.compile(
     rf"(?P<prefix>(?<!\w)(?:рисун(?:ок|к[а-яё]*)\s+|рис\.\s*))(?P<nums>{_REF_NUM_SEQ})",
     re.IGNORECASE,
 )
-_FORMULA_REF_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
+_APP_LBL_PAT = r"(?:[А-ЯЁA-Z](?![А-ЯЁа-яёA-Za-z])|\d+)"
+_APP_LBL_TOKEN_RE = re.compile(_APP_LBL_PAT)
+_APP_LBL_SEQ = (
+    rf"{_APP_LBL_PAT}"
+    rf"(?:(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+){_APP_LBL_PAT})*"
+)
+_APPENDIX_REF_RE = re.compile(
+    rf"(?P<prefix>(?<!\w)(?i:приложени(?:е|я|ю|ем|и|й|ям|ями|ях)|прил\.)\s+)(?P<labels>{_APP_LBL_SEQ})"
+)
+_FORMULA_REF_RE = re.compile(rf"(?<!\w)\((?P<num>{_REF_NUM_PAT})\)")
 _FORMULA_CONTEXT_RE = re.compile(
     r"(?<!\w)(?:формул|выражен|соотношен|уравнен|оцено?к|услови|правил|"
     r"сложност|равенств|неравенств|зависимост|границ)[а-яё]*",
@@ -323,6 +336,43 @@ def _add_field(
     fld("end")
 
 
+def _add_tc_field(
+    paragraph,
+    entry_text: str,
+    *,
+    level: int = 1,
+    table_id: str = "C",
+    size: float = FONT_SIZE_PT,
+    font_name: str = FONT_NAME,
+) -> None:
+    """Скрытое поле ``{ TC "entry_text" \\f C \\l 1 }`` для одной строки приложения в TOC."""
+    escaped = entry_text.replace("\\", "\\\\").replace('"', '\\"')
+
+    def _vanish_run():
+        r = paragraph.add_run()
+        _style_run(r, size=size, font_name=font_name)
+        rpr = r._r.get_or_add_rPr()
+        if rpr.find(qn("w:vanish")) is None:
+            rpr.append(OxmlElement("w:vanish"))
+        return r
+
+    r_begin = _vanish_run()
+    fc_begin = OxmlElement("w:fldChar")
+    fc_begin.set(qn("w:fldCharType"), "begin")
+    r_begin._r.append(fc_begin)
+
+    r_instr = _vanish_run()
+    instr = OxmlElement("w:instrText")
+    instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr.text = f' TC "{escaped}" \\f {table_id} \\l {int(level)} '
+    r_instr._r.append(instr)
+
+    r_end = _vanish_run()
+    fc_end = OxmlElement("w:fldChar")
+    fc_end.set(qn("w:fldCharType"), "end")
+    r_end._r.append(fc_end)
+
+
 def _setup_section(
     doc: DocxDocument,
     title_page: bool,
@@ -460,6 +510,7 @@ def _configure_para_style(
     suppress_hyphens: bool = False,
     outline_level: int | None = None,
     right_tab_pos_twips: int | None = None,
+    left_tab_pos_twips: int | None = None,
 ) -> None:
     if base_style is not None:
         style.base_style = base_style
@@ -505,16 +556,23 @@ def _configure_para_style(
 
     _set_ppr_outline_level(ppr, outline_level)
 
-    if right_tab_pos_twips is not None:
+    if right_tab_pos_twips is not None or left_tab_pos_twips is not None:
         existing_tabs = ppr.find(qn("w:tabs"))
         if existing_tabs is not None:
             ppr.remove(existing_tabs)
         tabs = OxmlElement("w:tabs")
-        tab = OxmlElement("w:tab")
-        tab.set(qn("w:val"), "right")
-        tab.set(qn("w:leader"), "dot")
-        tab.set(qn("w:pos"), str(int(right_tab_pos_twips)))
-        tabs.append(tab)
+        if left_tab_pos_twips is not None:
+            left_tab = OxmlElement("w:tab")
+            left_tab.set(qn("w:val"), "left")
+            left_tab.set(qn("w:leader"), "none")
+            left_tab.set(qn("w:pos"), str(int(left_tab_pos_twips)))
+            tabs.append(left_tab)
+        if right_tab_pos_twips is not None:
+            tab = OxmlElement("w:tab")
+            tab.set(qn("w:val"), "right")
+            tab.set(qn("w:leader"), "dot")
+            tab.set(qn("w:pos"), str(int(right_tab_pos_twips)))
+            tabs.append(tab)
         _insert_ppr_element(
             ppr,
             tabs,
@@ -872,10 +930,10 @@ def _setup_styles(
     styles_map["figure_caption"] = fig_cap
     fig_style.next_paragraph_style = fig_cap
 
-    for role, style_id, left_twips in (
-        ("toc_1", "TOC1", 0),
-        ("toc_2", "TOC2", 238),
-        ("toc_3", "TOC3", 482),
+    for role, style_id, left_twips, left_tab_twips in (
+        ("toc_1", "TOC1", 0, 360),
+        ("toc_2", "TOC2", 238, 720),
+        ("toc_3", "TOC3", 482, 1140),
     ):
         st_name = names[role]
         if st_name.strip().lower() in ("toc 1", "toc 2", "toc 3"):
@@ -895,6 +953,7 @@ def _setup_styles(
             space_after_pt=5.0,
             line_spacing=None,
             outline_level=None,
+            left_tab_pos_twips=left_tab_twips,
             right_tab_pos_twips=text_width_twips,
         )
         styles_map[role] = toc_st
@@ -1147,6 +1206,7 @@ class _Builder:
         self._has_content = False
         self._pending_page_break = start_on_new_page
         self.current_section: str | None = None
+        self.current_appendix: str | None = None
         self._suppress_next_table_blank = False
         self.figure_counter = 0
         self.table_counter = 0
@@ -1156,14 +1216,29 @@ class _Builder:
         self.sec_table_counter = 0
         self.sec_listing_counter = 0
         self.sec_formula_counter = 0
+        self.app_figure_counter = 0
+        self.app_table_counter = 0
+        self.app_listing_counter = 0
+        self.app_formula_counter = 0
         self.list_counters: dict[int, int] = {1: 0, 2: 0}
         self.toc_mode = report.options.include_toc
+        (
+            self._abstract_blocks,
+            self._main_blocks,
+            self._resolved_appendices,
+            self._all_final_blocks,
+            self.appendix_label_map,
+            self._moved_listing_map,
+        ) = self._prepare_layout()
         (
             self.table_num_map,
             self.listing_num_map,
             self.formula_num_map,
             self.figure_num_map,
         ) = self._build_number_maps()
+        for old_lnum, new_lnum in self._moved_listing_map.items():
+            if old_lnum and old_lnum != new_lnum:
+                self.listing_num_map[old_lnum] = new_lnum
 
     # -- состояние ---------------------------------------------------------
 
@@ -1191,6 +1266,167 @@ class _Builder:
             return f"{work}.{idx}"
         return str(idx)
 
+    def _measure_listing_lines(self, block: DocBlock) -> tuple[int | None, str]:
+        """Подсчитать строки листинга для автовыноса в приложение (или None, если файл недоступен)."""
+        if block.block_type == BlockType.LISTING:
+            return count_code_lines(block.text), block.caption.strip()
+        if block.block_type == BlockType.EXTERNAL_LISTING:
+            files = self._slot_files(block)
+            if not files or not files[0].is_file():
+                return None, block.caption.strip() or str(block.meta.get("file_hint") or "").strip()
+            path = files[0]
+            try:
+                code = _read_text_file(path)
+                line_start = block.meta.get("line_start")
+                line_end = block.meta.get("line_end")
+                if line_start is not None or line_end is not None:
+                    code = slice_code_lines(code, line_start, line_end)
+            except (OSError, ValueError):
+                return None, block.caption.strip() or path.name
+            return count_code_lines(code), block.caption.strip() or path.name
+        return None, ""
+
+    def _prepare_layout(
+        self,
+    ) -> tuple[
+        list[DocBlock],
+        list[DocBlock],
+        list[tuple[str, DocBlock, list[DocBlock]]],
+        list[DocBlock],
+        dict[str, str],
+        dict[str, str],
+    ]:
+        """Разделить блоки: РЕФЕРАТ -> (СОДЕРЖАНИЕ) -> основная часть -> приложения.
+
+        При ``auto_move_long_code_to_appendix=True`` длинные листинги основной части
+        выносятся в общее автоприложение «Листинги исходного кода» после ручных приложений.
+        """
+        abstract_blocks: list[DocBlock] = []
+        main_blocks: list[DocBlock] = []
+        appendix_groups: list[tuple[DocBlock, list[DocBlock]]] = []
+
+        blocks = self.report.blocks
+        i = 0
+        n = len(blocks)
+        abstract_captured = False
+        while i < n:
+            b = blocks[i]
+            bt = b.block_type
+            if (
+                not abstract_captured
+                and bt == BlockType.PAGE_BREAK_SECTION
+                and b.meta.get("kind") == "abstract"
+            ):
+                abstract_captured = True
+                abstract_blocks.append(b)
+                i += 1
+                while i < n and blocks[i].block_type not in (
+                    BlockType.SECTION,
+                    BlockType.SUBSECTION,
+                    BlockType.ITEM_HEADING,
+                    BlockType.PAGE_BREAK_SECTION,
+                    BlockType.APPENDIX,
+                ):
+                    abstract_blocks.append(blocks[i])
+                    i += 1
+                continue
+            if bt == BlockType.APPENDIX:
+                children: list[DocBlock] = []
+                i += 1
+                while i < n and blocks[i].block_type not in (
+                    BlockType.APPENDIX,
+                    BlockType.SECTION,
+                    BlockType.PAGE_BREAK_SECTION,
+                ):
+                    children.append(blocks[i])
+                    i += 1
+                appendix_groups.append((b, children))
+                continue
+            main_blocks.append(b)
+            i += 1
+
+        # Автовынос длинных листингов кода основной части в общее приложение
+        moved_listings: list[DocBlock] = []
+        moved_info: list[tuple[int, str, str]] = []  # (stub_idx_in_main, old_num, display_name)
+        if self.options.auto_move_long_code_to_appendix:
+            threshold = int(self.options.code_appendix_line_threshold or 60)
+            new_main: list[DocBlock] = []
+            for b in main_blocks:
+                if b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                    line_cnt, disp_name = self._measure_listing_lines(b)
+                    if line_cnt is not None and line_cnt > threshold:
+                        stub = DocBlock(
+                            BlockType.PARAGRAPH,
+                            text="",
+                            meta={"kind": "moved_code_stub"},
+                            source_line=b.source_line,
+                            source_end_line=b.source_end_line,
+                        )
+                        moved_info.append((len(new_main), (b.number or "").strip(), disp_name))
+                        moved_listings.append(b)
+                        new_main.append(stub)
+                        continue
+                new_main.append(b)
+            main_blocks = new_main
+
+        auto_app_idx: int | None = None
+        if moved_listings:
+            auto_hdr = DocBlock(
+                BlockType.APPENDIX,
+                text="Листинги исходного кода",
+                number="",
+                level=1,
+                meta={"auto_generated": True, "raw_label": ""},
+            )
+            auto_app_idx = len(appendix_groups)
+            appendix_groups.append((auto_hdr, moved_listings))
+
+        # Назначаем последовательные допустимые обозначения приложений
+        resolved_appendices: list[tuple[str, DocBlock, list[DocBlock]]] = []
+        app_label_map: dict[str, str] = {}
+        for idx, (hdr, children) in enumerate(appendix_groups, start=1):
+            final_lbl = appendix_label(idx)
+            old_num = (hdr.number or "").strip().upper()
+            raw_lbl = str(hdr.meta.get("raw_label") or "").strip().upper()
+            if old_num and old_num != final_lbl:
+                app_label_map[old_num] = final_lbl
+            if raw_lbl and raw_lbl != final_lbl:
+                app_label_map[raw_lbl] = final_lbl
+            resolved_appendices.append((final_lbl, hdr, children))
+
+        moved_listing_map: dict[str, str] = {}
+        if moved_listings and auto_app_idx is not None:
+            auto_lbl = resolved_appendices[auto_app_idx][0]
+            for local_idx, (stub_idx, old_num, disp_name) in enumerate(moved_info, start=1):
+                new_num = f"{auto_lbl}.{local_idx}"
+                if old_num and old_num != new_num:
+                    moved_listing_map[old_num] = new_num
+                if disp_name:
+                    stub_text = (
+                        f"Полный текст листинга «{disp_name}» приведён в приложении "
+                        f"{auto_lbl} (листинг {new_num})."
+                    )
+                else:
+                    stub_text = (
+                        f"Полный текст листинга приведён в приложении "
+                        f"{auto_lbl} (листинг {new_num})."
+                    )
+                main_blocks[stub_idx].text = stub_text
+
+        all_final: list[DocBlock] = list(abstract_blocks) + list(main_blocks)
+        for _lbl, hdr, children in resolved_appendices:
+            all_final.append(hdr)
+            all_final.extend(children)
+
+        return (
+            abstract_blocks,
+            main_blocks,
+            resolved_appendices,
+            all_final,
+            app_label_map,
+            moved_listing_map,
+        )
+
     def _build_number_maps(
         self,
     ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
@@ -1204,63 +1440,109 @@ class _Builder:
         sec_t = sec_l = sec_f = sec_fig = 0
         by_section = self.options.numbering_mode == "by_section"
 
-        for block in self.report.blocks:
-            bt = block.block_type
-            if bt == BlockType.SECTION:
-                cur_sec = (block.number or "").strip() or None
-                sec_t = sec_l = sec_f = sec_fig = 0
-                continue
-            if bt == BlockType.PAGE_BREAK_SECTION:
-                if block.meta.get("kind") in (
-                    "abstract",
-                    "terms",
-                    "abbreviations",
-                    "introduction",
-                    "conclusions",
-                    "references",
-                ):
-                    cur_sec = None
-                continue
+        def _scan_main(blocks: Sequence[DocBlock]) -> None:
+            nonlocal cur_sec, t_idx, l_idx, f_idx, fig_idx
+            nonlocal sec_t, sec_l, sec_f, sec_fig
+            for block in blocks:
+                bt = block.block_type
+                if bt == BlockType.SECTION:
+                    cur_sec = (block.number or "").strip() or None
+                    sec_t = sec_l = sec_f = sec_fig = 0
+                    continue
+                if bt == BlockType.PAGE_BREAK_SECTION:
+                    if block.meta.get("kind") in (
+                        "abstract",
+                        "terms",
+                        "abbreviations",
+                        "introduction",
+                        "conclusions",
+                        "references",
+                    ):
+                        cur_sec = None
+                    continue
 
-            old_num = (block.number or "").strip()
-            if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
-                if by_section and cur_sec is not None:
-                    sec_t += 1
-                    new_num = self._format_object_number(sec_t, kind="table", section_num=cur_sec)
-                else:
-                    t_idx += 1
-                    new_num = self._format_object_number(t_idx, kind="table")
-                if old_num and old_num != new_num and old_num not in table_map:
-                    table_map[old_num] = new_num
-            elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
-                if by_section and cur_sec is not None:
-                    sec_l += 1
-                    new_num = self._format_object_number(sec_l, kind="listing", section_num=cur_sec)
-                else:
-                    l_idx += 1
-                    new_num = self._format_object_number(l_idx, kind="listing")
-                if old_num and old_num != new_num and old_num not in listing_map:
-                    listing_map[old_num] = new_num
-            elif bt == BlockType.FORMULA_BLOCK and old_num:
-                if by_section and cur_sec is not None:
-                    sec_f += 1
-                    new_num = self._format_object_number(sec_f, kind="formula", section_num=cur_sec)
-                else:
-                    f_idx += 1
-                    new_num = self._format_object_number(f_idx, kind="formula")
-                if old_num != new_num and old_num not in formula_map:
-                    formula_map[old_num] = new_num
-            elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
-                if by_section and cur_sec is not None:
-                    sec_fig += 1
-                    new_num = self._format_object_number(sec_fig, kind="figure", section_num=cur_sec)
-                else:
-                    fig_idx += 1
-                    new_num = self._format_object_number(fig_idx, kind="figure")
-                if old_num and old_num != new_num and old_num not in figure_map:
-                    figure_map[old_num] = new_num
+                old_num = (block.number or "").strip()
+                if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                    if by_section and cur_sec is not None:
+                        sec_t += 1
+                        new_num = self._format_object_number(sec_t, kind="table", section_num=cur_sec)
+                    else:
+                        t_idx += 1
+                        new_num = self._format_object_number(t_idx, kind="table")
+                    if old_num and old_num != new_num and old_num not in table_map:
+                        table_map[old_num] = new_num
+                elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                    if by_section and cur_sec is not None:
+                        sec_l += 1
+                        new_num = self._format_object_number(sec_l, kind="listing", section_num=cur_sec)
+                    else:
+                        l_idx += 1
+                        new_num = self._format_object_number(l_idx, kind="listing")
+                    if old_num and old_num != new_num and old_num not in listing_map:
+                        listing_map[old_num] = new_num
+                elif bt == BlockType.FORMULA_BLOCK and old_num:
+                    if by_section and cur_sec is not None:
+                        sec_f += 1
+                        new_num = self._format_object_number(sec_f, kind="formula", section_num=cur_sec)
+                    else:
+                        f_idx += 1
+                        new_num = self._format_object_number(f_idx, kind="formula")
+                    if old_num != new_num and old_num not in formula_map:
+                        formula_map[old_num] = new_num
+                elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+                    if by_section and cur_sec is not None:
+                        sec_fig += 1
+                        new_num = self._format_object_number(sec_fig, kind="figure", section_num=cur_sec)
+                    else:
+                        fig_idx += 1
+                        new_num = self._format_object_number(fig_idx, kind="figure")
+                    if old_num and old_num != new_num and old_num not in figure_map:
+                        figure_map[old_num] = new_num
+
+        _scan_main(self._abstract_blocks)
+        _scan_main(self._main_blocks)
+
+        # Объекты внутри приложений нумеруются локально (А.1, Б.1, ...) и не сдвигают основную часть.
+        for final_lbl, _hdr, children in self._resolved_appendices:
+            at = al = af = afig = 0
+            for block in children:
+                bt = block.block_type
+                old_num = (block.number or "").strip()
+                if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                    at += 1
+                    new_num = f"{final_lbl}.{at}"
+                    if old_num and old_num != new_num and old_num not in table_map:
+                        table_map[old_num] = new_num
+                elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                    al += 1
+                    new_num = f"{final_lbl}.{al}"
+                    if old_num and old_num != new_num and old_num not in listing_map:
+                        listing_map[old_num] = new_num
+                elif bt == BlockType.FORMULA_BLOCK and old_num:
+                    af += 1
+                    new_num = f"{final_lbl}.{af}"
+                    if old_num != new_num and old_num not in formula_map:
+                        formula_map[old_num] = new_num
+                elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+                    afig += 1
+                    new_num = f"{final_lbl}.{afig}"
+                    if old_num and old_num != new_num and old_num not in figure_map:
+                        figure_map[old_num] = new_num
 
         return table_map, listing_map, formula_map, figure_map
+
+    def _rewrite_appendix_refs(self, text: str) -> str:
+        if not self.appendix_label_map:
+            return text
+
+        def _repl(match: re.Match[str]) -> str:
+            labels = _APP_LBL_TOKEN_RE.sub(
+                lambda lm: self.appendix_label_map.get(lm.group(0), lm.group(0)),
+                match.group("labels"),
+            )
+            return f"{match.group('prefix')}{labels}"
+
+        return _APPENDIX_REF_RE.sub(_repl, text)
 
     def _rewrite_object_refs(
         self,
@@ -1320,11 +1602,13 @@ class _Builder:
             or self.listing_num_map
             or self.formula_num_map
             or self.figure_num_map
+            or self.appendix_label_map
         ):
             return text
         text = self._rewrite_object_refs(text, _TABLE_REF_RE, self.table_num_map)
         text = self._rewrite_object_refs(text, _LISTING_REF_RE, self.listing_num_map)
         text = self._rewrite_object_refs(text, _FIGURE_REF_RE, self.figure_num_map)
+        text = self._rewrite_appendix_refs(text)
         text = self._rewrite_formula_refs(
             text,
             prefix_before=prefix_before,
@@ -1336,6 +1620,21 @@ class _Builder:
         return _apply_em_dash(text, self.options.em_dash_mode)
 
     def _next_object_number(self, kind: str) -> str:
+        if self.current_appendix is not None:
+            if kind == "table":
+                self.app_table_counter += 1
+                return f"{self.current_appendix}.{self.app_table_counter}"
+            if kind == "listing":
+                self.app_listing_counter += 1
+                return f"{self.current_appendix}.{self.app_listing_counter}"
+            if kind == "formula":
+                self.app_formula_counter += 1
+                return f"{self.current_appendix}.{self.app_formula_counter}"
+            if kind == "figure":
+                self.app_figure_counter += 1
+                return f"{self.current_appendix}.{self.app_figure_counter}"
+            raise ValueError(f"Unknown object kind: {kind}")
+
         by_section = self.options.numbering_mode == "by_section"
         if by_section and self.current_section is not None:
             if kind == "table":
@@ -1655,23 +1954,88 @@ class _Builder:
             self.references_heading(page_break_before=need_break)
         self._mark("section")
 
+    def appendix_heading(self, final_label: str, block: DocBlock) -> None:
+        """Заголовок приложения: 2 абзаца в тексте + скрытое поле TC для 1 строки в СОДЕРЖАНИЕ."""
+        clean_title = self._fix_dashes((block.text or "").strip().rstrip("."))
+        st = self._style("heading_appendix")
+
+        p_label = self._new_paragraph()
+        if st is not None:
+            p_label.style = st
+        self._fmt(
+            p_label,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            left_cm=0.0,
+            first_cm=0.0,
+            keep_next=True,
+            keep_together=True,
+            page_break_before=True,
+        )
+        if not clean_title:
+            p_label.paragraph_format.space_after = Pt(12)
+        if self.options.suppress_heading_hyphens:
+            _set_suppress_auto_hyphens(p_label)
+        # Скрываем оба абзаца из outline-сбора TOC (outlineLvl=0 остаётся на стиле!).
+        _set_ppr_outline_level(p_label._p.get_or_add_pPr(), 9)
+        self._run(p_label, f"ПРИЛОЖЕНИЕ {final_label}", bold=True)
+        tc_entry = (
+            f"ПРИЛОЖЕНИЕ {final_label}. {clean_title}"
+            if clean_title
+            else f"ПРИЛОЖЕНИЕ {final_label}"
+        )
+        _add_tc_field(
+            p_label,
+            tc_entry,
+            level=1,
+            table_id="C",
+            size=self.body_font_size,
+            font_name=self.font_name,
+        )
+
+        if clean_title:
+            p_title = self._new_paragraph()
+            if st is not None:
+                p_title.style = st
+            self._fmt(
+                p_title,
+                align=WD_ALIGN_PARAGRAPH.CENTER,
+                left_cm=0.0,
+                first_cm=0.0,
+                keep_next=True,
+                keep_together=True,
+                page_break_before=False,
+            )
+            # Явно сбрасываем pageBreakBefore, унаследованный от стиля «Заголовок приложения».
+            p_title.paragraph_format.page_break_before = False
+            p_title.paragraph_format.space_after = Pt(12)
+            if self.options.suppress_heading_hyphens:
+                _set_suppress_auto_hyphens(p_title)
+            _set_ppr_outline_level(p_title._p.get_or_add_pPr(), 9)
+            self._run(p_title, clean_title, bold=True)
+
+        self._mark("section")
+
     def _abstract_counts(self) -> tuple[int, int, int, int]:
+        source = self._all_final_blocks
         n_fig = sum(
             1
-            for b in self.report.blocks
+            for b in source
             if b.block_type in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM)
         )
         n_tbl = sum(
             1
-            for b in self.report.blocks
+            for b in source
             if b.block_type in (BlockType.TABLE, BlockType.EXTERNAL_TABLE)
         )
         n_ref = len(self.report.references) if self.options.include_references else 0
         n_app = sum(
             1
-            for b in self.report.blocks
-            if b.block_type == BlockType.PAGE_BREAK_SECTION
-            and b.meta.get("kind") == "appendix"
+            for b in source
+            if b.block_type == BlockType.APPENDIX
+            or (
+                b.block_type == BlockType.PAGE_BREAK_SECTION
+                and b.meta.get("kind") == "appendix"
+            )
         )
         return n_fig, n_tbl, n_ref, n_app
 
@@ -1779,7 +2143,7 @@ class _Builder:
                 p_right.style = tbl_p_style
             self._fmt(
                 p_right,
-                align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+                align=WD_ALIGN_PARAGRAPH.LEFT,
                 line=None,
                 keep_together=True,
             )
@@ -1806,7 +2170,8 @@ class _Builder:
             p.style = st
         intro = block.text.rstrip().endswith(":")
         self._fmt(p, first_cm=self.first_line_cm, keep_next=intro)
-        self._add_inlines(p, block, rewrite_refs=True)
+        rewrite_refs = block.meta.get("kind") != "moved_code_stub"
+        self._add_inlines(p, block, rewrite_refs=rewrite_refs)
         self._mark("paragraph")
 
     def list_item(self, block: DocBlock) -> None:
@@ -2231,18 +2596,24 @@ class _Builder:
         st = self._style("structural_no_toc")
         if st is not None:
             title.style = st
-        self._fmt(title, align=WD_ALIGN_PARAGRAPH.CENTER, keep_next=True)
+        self._fmt(
+            title,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            keep_next=True,
+            page_break_before=self._has_content,
+        )
         if self.options.suppress_heading_hyphens:
             _set_suppress_auto_hyphens(title)
         self._run(title, TOC_TITLE, bold=True)
         field_p = self._new_paragraph()
         self._fmt(field_p, align=WD_ALIGN_PARAGRAPH.LEFT)
-        has_h3 = any(b.block_type == BlockType.ITEM_HEADING for b in self.report.blocks)
-        toc_instr = (
+        has_h3 = any(b.block_type == BlockType.ITEM_HEADING for b in self._all_final_blocks)
+        base_instr = (
             'TOC \\o "1-3" \\h \\z \\u'
             if (self.use_guap_styles or has_h3)
             else 'TOC \\o "1-2" \\h \\z \\u'
         )
+        toc_instr = f"{base_instr} \\f C" if self._resolved_appendices else base_instr
         _add_field(
             field_p,
             toc_instr,
@@ -2258,19 +2629,30 @@ class _Builder:
 
     # -- основной цикл -----------------------------------------------------
 
-    def run(self) -> None:
-        if self.toc_mode:
-            self.toc()
-
-        include_refs = self.options.include_references
+    def _run_sequence(
+        self,
+        blocks: Sequence[DocBlock],
+        *,
+        include_refs: bool,
+        in_abstract_init: bool = False,
+    ) -> bool:
         skipping_refs = False
         in_refs = False
         refs_emitted = False
-        self.ref_counter = 0
-
-        in_abstract = False
+        in_abstract = in_abstract_init
         abstract_has_stats = False
-        blocks = self.report.blocks
+        if in_abstract_init and blocks:
+            for nb in blocks[1:]:
+                if nb.meta.get("kind") == "abstract_stats":
+                    abstract_has_stats = True
+                    break
+                if nb.block_type == BlockType.PARAGRAPH and re.match(
+                    r"^Отч[её]т\b.*\bс\.",
+                    nb.text.strip(),
+                    re.IGNORECASE,
+                ):
+                    abstract_has_stats = True
+                    break
 
         for idx, block in enumerate(blocks):
             bt = block.block_type
@@ -2293,27 +2675,26 @@ class _Builder:
                 in_refs = False
                 if bt == BlockType.PAGE_BREAK_SECTION and block.meta.get("kind") == "abstract":
                     in_abstract = True
-                    # Проверяем, есть ли внутри реферата явный маркер или ручная строка «Отчёт ... с.»
-                    abstract_has_stats = False
-                    for k in range(idx + 1, len(blocks)):
-                        nb = blocks[k]
-                        if nb.block_type in (
-                            BlockType.SECTION,
-                            BlockType.SUBSECTION,
-                            BlockType.ITEM_HEADING,
-                            BlockType.PAGE_BREAK_SECTION,
-                        ):
-                            break
-                        if nb.meta.get("kind") == "abstract_stats":
-                            abstract_has_stats = True
-                            break
-                        if nb.block_type == BlockType.PARAGRAPH and re.match(
-                            r"^Отч[её]т\b.*\bс\.",
-                            nb.text.strip(),
-                            re.IGNORECASE,
-                        ):
-                            abstract_has_stats = True
-                            break
+                    if not abstract_has_stats:
+                        for k in range(idx + 1, len(blocks)):
+                            nb = blocks[k]
+                            if nb.block_type in (
+                                BlockType.SECTION,
+                                BlockType.SUBSECTION,
+                                BlockType.ITEM_HEADING,
+                                BlockType.PAGE_BREAK_SECTION,
+                            ):
+                                break
+                            if nb.meta.get("kind") == "abstract_stats":
+                                abstract_has_stats = True
+                                break
+                            if nb.block_type == BlockType.PARAGRAPH and re.match(
+                                r"^Отч[её]т\b.*\bс\.",
+                                nb.text.strip(),
+                                re.IGNORECASE,
+                            ):
+                                abstract_has_stats = True
+                                break
                     self.special_section(block)
                     if not abstract_has_stats:
                         self.abstract_stats()
@@ -2337,6 +2718,21 @@ class _Builder:
                     next_b is not None and next_b.block_type == BlockType.NOTE
                 )
             self._dispatch(block)
+        return refs_emitted
+
+    def run(self) -> None:
+        include_refs = self.options.include_references
+        self.ref_counter = 0
+
+        # ГОСТ 7.32: Титульник -> РЕФЕРАТ -> СОДЕРЖАНИЕ -> основная часть -> Источники -> Приложения
+        if self._abstract_blocks:
+            self._run_sequence(self._abstract_blocks, include_refs=include_refs, in_abstract_init=True)
+            self._pending_page_break = True
+
+        if self.toc_mode:
+            self.toc()
+
+        refs_emitted = self._run_sequence(self._main_blocks, include_refs=include_refs)
 
         if include_refs and not refs_emitted:
             self.references_heading(page_break_before=self._has_content)
@@ -2345,6 +2741,18 @@ class _Builder:
                 self.reference_item(
                     DocBlock(BlockType.LIST_ITEM, text=ref, ordered=True, level=1)
                 )
+
+        # Все приложения всегда размещаются после СПИСКА ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ (п. 7.7 ГУАП).
+        for final_lbl, hdr, children in self._resolved_appendices:
+            self.current_appendix = final_lbl
+            self.current_section = None
+            self.app_figure_counter = 0
+            self.app_table_counter = 0
+            self.app_listing_counter = 0
+            self.app_formula_counter = 0
+            self.appendix_heading(final_lbl, hdr)
+            self._run_sequence(children, include_refs=False)
+        self.current_appendix = None
 
     def _dispatch(self, block: DocBlock) -> None:
         bt = block.block_type

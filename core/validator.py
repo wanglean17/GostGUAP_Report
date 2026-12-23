@@ -16,7 +16,16 @@ from core.mermaid_renderer import (
     find_cached_mermaid_png,
     is_mermaid_flowchart_code,
 )
-from core.models import BlockType, DocBlock, ReportDocument, ReportOptions
+from core.models import (
+    APPENDIX_FORBIDDEN_LABELS,
+    BlockType,
+    DocBlock,
+    ReportDocument,
+    ReportOptions,
+    appendix_label,
+    appendix_label_rank,
+    expand_appendix_label_range,
+)
 
 
 class IssueLevel(str, Enum):
@@ -50,10 +59,16 @@ _STEMS = {
     BlockType.LISTING: r"листинг[а-яё]*",
     BlockType.EXTERNAL_LISTING: r"листинг[а-яё]*",
 }
-_NUM_TOKEN = r"\d+(?:\.\d+)*"
+_NUM_TOKEN = r"(?:[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)*)"
 _REF_SEP = r"(?:\s*[-–—]\s*|,\s*(?:(?:и|или)\s+)?|\s+(?:и|или)\s+)"
 _NUM_SEQ = rf"(?:№\s*)?{_NUM_TOKEN}(?:{_REF_SEP}{_NUM_TOKEN})*"
 _PAIR_SPLIT_RE = re.compile(rf"({_NUM_TOKEN})|([-–—])")
+_APP_LBL_TOKEN = r"(?:[А-ЯЁA-Z](?![А-ЯЁа-яёA-Za-z])|\d+)"
+_APP_LBL_SEQ = rf"{_APP_LBL_TOKEN}(?:{_REF_SEP}{_APP_LBL_TOKEN})*"
+_APP_REF_RE = re.compile(
+    rf"(?<!\w)(?i:приложени(?:е|я|ю|ем|и|й|ям|ями|ях)|прил\.)\s+(?P<labels>{_APP_LBL_SEQ})"
+)
+_APP_PAIR_SPLIT_RE = re.compile(rf"({_APP_LBL_TOKEN})|([-–—])")
 _NAMES = {
     BlockType.FIGURE: "Рисунок",
     BlockType.DIAGRAM: "Рисунок",
@@ -68,6 +83,7 @@ _HEADINGS = (
     BlockType.SUBSECTION,
     BlockType.ITEM_HEADING,
     BlockType.PAGE_BREAK_SECTION,
+    BlockType.APPENDIX,
 )
 
 _BROKEN_REF_STEMS: tuple[tuple[str, str, str], ...] = (
@@ -79,7 +95,7 @@ _FORMULA_CTX_RE = re.compile(
     r"(?<!\w)(?:формул|выражен|соотношен|уравнен)[а-яё]*",
     re.IGNORECASE,
 )
-_FORMULA_NUM_PAREN_RE = re.compile(r"(?<!\w)\((?P<num>\d+(?:\.\d+)*)\)")
+_FORMULA_NUM_PAREN_RE = re.compile(r"(?<!\w)\((?P<num>(?:[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)*))\)")
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<!\bсм)(?<!\bср)(?<!\bнапр)(?<!\bт\.е)(?<!\bт\.д)(?<!\bрис)(?<!\bтабл)[.!?;]\s+|\n",
     re.IGNORECASE,
@@ -108,6 +124,34 @@ def _expand_range(start: str, end: str) -> set[str]:
             if 0 <= b - a <= 50:
                 result.update(f"{p1}.{v}" for v in range(a, b + 1))
     return result
+
+
+def _extract_appendix_mentions_ordered(text: str) -> list[str]:
+    """Извлечь обозначения приложений из текста в порядке упоминания (включая диапазоны А–В)."""
+    mentioned: list[str] = []
+    for match in _APP_REF_RE.finditer(text):
+        labels_str = match.group("labels")
+        last_lbl: str | None = None
+        pending_range = False
+        for part in _APP_PAIR_SPLIT_RE.finditer(labels_str):
+            lbl, dash = part.group(1), part.group(2)
+            if lbl is not None:
+                lbl_up = lbl.upper()
+                if pending_range and last_lbl is not None:
+                    expanded = sorted(
+                        expand_appendix_label_range(last_lbl, lbl_up),
+                        key=lambda x: appendix_label_rank(x) or 9999,
+                    )
+                    for item in expanded:
+                        if item != last_lbl:
+                            mentioned.append(item)
+                    pending_range = False
+                else:
+                    mentioned.append(lbl_up)
+                last_lbl = lbl_up
+            elif dash is not None and last_lbl is not None:
+                pending_range = True
+    return mentioned
 
 
 def _extract_mentioned_numbers(text: str, stem: str) -> set[str]:
@@ -179,6 +223,8 @@ def validate_report(
 
     work_num = (doc.title.work_number or "1").strip()
     current_section: str | None = None
+    current_appendix: str | None = None
+    app_seq = 0
     fig_slot_idx = 0
     table_idx = 0
     listing_idx = 0
@@ -187,10 +233,27 @@ def validate_report(
     sec_table_idx = 0
     sec_listing_idx = 0
     sec_formula_idx = 0
+    app_fig_idx = 0
+    app_table_idx = 0
+    app_listing_idx = 0
+    app_formula_idx = 0
 
     def _next_num(kind: str) -> str:
         nonlocal fig_slot_idx, table_idx, listing_idx, formula_idx
         nonlocal sec_fig_idx, sec_table_idx, sec_listing_idx, sec_formula_idx
+        nonlocal app_fig_idx, app_table_idx, app_listing_idx, app_formula_idx
+        if current_appendix is not None:
+            if kind == "figure":
+                app_fig_idx += 1
+                return f"{current_appendix}.{app_fig_idx}"
+            if kind == "table":
+                app_table_idx += 1
+                return f"{current_appendix}.{app_table_idx}"
+            if kind == "formula":
+                app_formula_idx += 1
+                return f"{current_appendix}.{app_formula_idx}"
+            app_listing_idx += 1
+            return f"{current_appendix}.{app_listing_idx}"
         if options.numbering_mode == "by_section":
             if current_section is not None:
                 if kind == "figure":
@@ -239,19 +302,54 @@ def validate_report(
             else str(listing_idx)
         )
 
-    # Предварительный проход: собираем допустимые номера (и исходные, и итоговые)
+    # Предварительный проход: собираем допустимые номера (и исходные, и итоговые) и приложения
     valid_nums: dict[str, set[str]] = {
         "figure": set(),
         "table": set(),
         "listing": set(),
         "formula": set(),
     }
-    _saved_state = (current_section, fig_slot_idx, table_idx, listing_idx, formula_idx, sec_fig_idx, sec_table_idx, sec_listing_idx, sec_formula_idx)
-    for b in doc.blocks:
-        if b.block_type == BlockType.SECTION:
+    appendices: list[tuple[int, DocBlock, str, str]] = []
+    app_label_to_assigned: dict[str, str] = {}
+    valid_app_labels: set[str] = set()
+    _saved_state = (
+        current_section,
+        current_appendix,
+        app_seq,
+        fig_slot_idx,
+        table_idx,
+        listing_idx,
+        formula_idx,
+        sec_fig_idx,
+        sec_table_idx,
+        sec_listing_idx,
+        sec_formula_idx,
+        app_fig_idx,
+        app_table_idx,
+        app_listing_idx,
+        app_formula_idx,
+    )
+    for b_idx, b in enumerate(doc.blocks):
+        if b.block_type == BlockType.APPENDIX:
+            app_seq += 1
+            assigned_lbl = appendix_label(app_seq)
+            raw_lbl = str(b.meta.get("raw_label") or "").strip().upper()
+            appendices.append((b_idx, b, assigned_lbl, raw_lbl))
+            valid_app_labels.add(assigned_lbl)
+            app_label_to_assigned.setdefault(assigned_lbl, assigned_lbl)
+            if raw_lbl:
+                app_label_to_assigned.setdefault(raw_lbl, assigned_lbl)
+            if b.number:
+                app_label_to_assigned.setdefault(b.number.strip().upper(), assigned_lbl)
+            current_appendix = assigned_lbl
+            current_section = None
+            app_fig_idx = app_table_idx = app_listing_idx = app_formula_idx = 0
+        elif b.block_type == BlockType.SECTION:
+            current_appendix = None
             current_section = (b.number or "").strip() or None
             sec_fig_idx = sec_table_idx = sec_listing_idx = sec_formula_idx = 0
         elif b.block_type == BlockType.PAGE_BREAK_SECTION:
+            current_appendix = None
             if b.meta.get("kind") in (
                 "abstract",
                 "terms",
@@ -278,6 +376,8 @@ def validate_report(
             valid_nums["formula"].add(b.number.strip())
     (
         current_section,
+        current_appendix,
+        app_seq,
         fig_slot_idx,
         table_idx,
         listing_idx,
@@ -286,14 +386,45 @@ def validate_report(
         sec_table_idx,
         sec_listing_idx,
         sec_formula_idx,
+        app_fig_idx,
+        app_table_idx,
+        app_listing_idx,
+        app_formula_idx,
     ) = _saved_state
 
     in_references = False
     in_terms_or_abbr = False
     reported_broken_refs: set[tuple[int, str, str]] = set()
+    mentioned_apps: set[str] = set()
+    first_seen_app_ranks: dict[str, int] = {}
+    max_seen_app_rank = -1
+    max_seen_app_lbl = ""
+    reported_app_order: set[str] = set()
 
     for idx, b in enumerate(doc.blocks):
+        if b.block_type == BlockType.APPENDIX:
+            app_seq += 1
+            assigned_lbl = appendix_label(app_seq)
+            current_appendix = assigned_lbl
+            current_section = None
+            app_fig_idx = app_table_idx = app_listing_idx = app_formula_idx = 0
+            in_references = False
+            in_terms_or_abbr = False
+            raw_lbl = str(b.meta.get("raw_label") or "").strip().upper()
+            if raw_lbl in APPENDIX_FORBIDDEN_LABELS:
+                issues.append(
+                    ValidationIssue(
+                        IssueLevel.WARNING,
+                        f"Недопустимое обозначение приложения «{raw_lbl}» по пп. 7.4–7.6 правил ГУАП "
+                        f"(исключены Ё, З, Й, О, Ч, Ъ, Ы, Ь, I, O); при сборке будет заменено на «{assigned_lbl}».",
+                        idx,
+                        target_tab="text",
+                        source_line=b.source_line,
+                    )
+                )
+            continue
         if b.block_type == BlockType.SECTION:
+            current_appendix = None
             sec_num = (b.number or "").strip()
             current_section = sec_num or None
             sec_fig_idx = 0
@@ -303,6 +434,7 @@ def validate_report(
             in_references = False
             in_terms_or_abbr = False
         elif b.block_type == BlockType.PAGE_BREAK_SECTION:
+            current_appendix = None
             sp_kind = b.meta.get("kind")
             if sp_kind in (
                 "abstract",
@@ -329,6 +461,53 @@ def validate_report(
                         source_line=b.source_line,
                     )
                 )
+
+        # Проверка битых ссылок и порядка ссылок на приложения
+        if (
+            b.block_type in (*_TEXT_TYPES, BlockType.NOTE)
+            and not in_references
+            and not in_terms_or_abbr
+            and b.meta.get("kind") not in ("abstract_stats", "abstract_keywords")
+        ):
+            for app_lbl in _extract_appendix_mentions_ordered(b.text):
+                if app_lbl.isdigit() and int(app_lbl) >= 100:
+                    continue
+                assigned = app_label_to_assigned.get(app_lbl)
+                if assigned is None:
+                    dedup_key = (idx, "appendix", app_lbl)
+                    if dedup_key not in reported_broken_refs:
+                        reported_broken_refs.add(dedup_key)
+                        issues.append(
+                            ValidationIssue(
+                                IssueLevel.WARNING,
+                                f"Битая ссылка: в тексте упоминается «приложение {app_lbl}», "
+                                f"но такого приложения нет в отчёте.",
+                                idx,
+                                target_tab="text",
+                                source_line=b.source_line,
+                            )
+                        )
+                    continue
+                if current_appendix is None:
+                    mentioned_apps.add(assigned)
+                    rank = appendix_label_rank(assigned)
+                    if rank is not None and assigned not in first_seen_app_ranks:
+                        first_seen_app_ranks[assigned] = rank
+                        if rank < max_seen_app_rank and assigned not in reported_app_order:
+                            reported_app_order.add(assigned)
+                            issues.append(
+                                ValidationIssue(
+                                    IssueLevel.WARNING,
+                                    f"Нарушен порядок ссылок на приложения: «приложение {assigned}» "
+                                    f"впервые упомянуто после «приложение {max_seen_app_lbl}».",
+                                    idx,
+                                    target_tab="text",
+                                    source_line=b.source_line,
+                                )
+                            )
+                        elif rank > max_seen_app_rank:
+                            max_seen_app_rank = rank
+                            max_seen_app_lbl = assigned
 
         # Проверка битых текстовых ссылок на рисунки / таблицы / листинги / формулы
         if (
@@ -522,6 +701,19 @@ def validate_report(
                     b.slot_id or None,
                     target_tab="text",
                     source_line=b.source_line,
+                )
+            )
+
+    # Проверка п. 7.1 правил ГУАП: на каждое приложение должна быть ссылка в тексте отчёта
+    for app_idx, app_b, assigned_lbl, _raw_lbl in appendices:
+        if assigned_lbl not in mentioned_apps:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"По п. 7.1 правил ГУАП на приложение {assigned_lbl} отсутствует ссылка в тексте отчёта.",
+                    app_idx,
+                    target_tab="text",
+                    source_line=app_b.source_line,
                 )
             )
 

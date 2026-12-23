@@ -548,7 +548,7 @@ class MainWindow(QMainWindow):
         self.insert_gost_btn.setText("Вставить ГОСТ-блок")
         self.insert_gost_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.insert_gost_btn.setToolTip(
-            "Быстрая вставка шаблонов: Реферат, Термины, Сокращения, Примечание, Источник, Подрисуночный текст"
+            "Быстрая вставка шаблонов: Реферат, Термины, Сокращения, Примечание, Источник, Подрисуночный текст, Приложение"
         )
         gost_btn_menu = QMenu(self.insert_gost_btn)
         self._populate_gost_snippets_menu(gost_btn_menu)
@@ -1232,6 +1232,13 @@ class MainWindow(QMainWindow):
                 self.structure_tree.addTopLevelItem(item)
                 current_section = item
                 current_subsection = None
+            elif bt == BlockType.APPENDIX:
+                app_lbl = f"Приложение {block.number}".strip() if block.number else "Приложение"
+                item = QTreeWidgetItem([app_lbl, block.text])
+                item.setForeground(0, heading_color)
+                self.structure_tree.addTopLevelItem(item)
+                current_section = item
+                current_subsection = None
             elif bt == BlockType.SUBSECTION:
                 item = QTreeWidgetItem([f"Подраздел {block.number}".strip(), block.text])
                 item.setForeground(0, heading_color)
@@ -1355,6 +1362,14 @@ class MainWindow(QMainWindow):
         if bt == BlockType.LIST_ITEM:
             prefix = f"{block.list_index})" if block.ordered else "•"
             return f"Список (ур. {block.level}) {prefix}", block.text[:70], False
+        if bt == BlockType.PARAGRAPH and block.meta.get("kind") == "abstract_stats":
+            return (
+                "Автостатистика реферата",
+                "Отчёт N с., X рис., Y табл., Z источн., W прил.",
+                False,
+            )
+        if bt == BlockType.PARAGRAPH and block.meta.get("kind") == "abstract_keywords":
+            return "Ключевые слова", block.text[:70], False
         return "Абзац", block.text[:70], False
 
     GOST_SNIPPETS: tuple[tuple[str, str, str], ...] = (
@@ -1404,6 +1419,11 @@ class MainWindow(QMainWindow):
             "figure_note",
             "Подрисуночный текст",
             "Подрисуночный текст: 1 — первый элемент; 2 — второй элемент.\n",
+        ),
+        (
+            "appendix",
+            "Приложение",
+            "## ПРИЛОЖЕНИЕ: Название приложения\n\nТекст приложения.\n",
         ),
     )
 

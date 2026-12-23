@@ -29,7 +29,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.models import AssetSlot, BlockType, DocBlock, ReportDocument, TitleData
+from core.models import (
+    APPENDIX_FORBIDDEN_LABELS,
+    AssetSlot,
+    BlockType,
+    DocBlock,
+    ReportDocument,
+    TitleData,
+    appendix_label,
+)
 
 # --------------------------------------------------------------------------
 # Инлайн-токены
@@ -159,6 +167,14 @@ def strip_inline_markup(text: str) -> str:
 # --------------------------------------------------------------------------
 
 _H1_STRUCT_RE = re.compile(r"^#(?!#)\s+(.+?)\s*#*\s*$")
+_APPENDIX_PREFIX_RE = re.compile(r"^#{1,2}(?!#)\s+(?i:приложение)\b(?P<rest>.*?)\s*#*\s*$")
+_APPENDIX_TITLE_ONLY_RE = re.compile(r"^\s*[:–—-]\s*(?P<title>.+)$")
+_APPENDIX_LABEL_SEP_RE = re.compile(
+    r"^\s+(?P<label>[А-ЯЁа-яёA-Za-z]|\d+)(?:\s*[.:–—-]\s*(?P<title>.+)|\s*)$"
+)
+_APPENDIX_LABEL_SPACE_RE = re.compile(
+    r"^\s+(?P<label>[А-ЯЁA-Z]|\d+)\s+(?P<title>.+)$"
+)
 _SECTION_RE = re.compile(r"^##(?!#)\s+(?:(\d+)[.)]?\s+)?(.+?)\s*#*\s*$")
 _SUBSECTION_RE = re.compile(r"^###(?!#)\s+(?:(\d+(?:\.\d+)+)[.)]?\s+)?(.+?)\s*#*\s*$")
 _ITEM_H4_RE = re.compile(r"^####(?!#)\s+(?:(\d+(?:\.\d+)+)[.)]?\s+)?(.+?)\s*#*\s*$")
@@ -197,8 +213,9 @@ _ABSTRACT_KEYWORDS_RE = re.compile(
 _PAIR_SPLIT_DASH_RE = re.compile(r"^(.+?)\s+[–—-]\s+(.+?)$")
 _INSTR_RE = re.compile(r"^[\s*_>-]*Инструкция\s*[:：]", re.IGNORECASE)
 _MARKER_RE = re.compile(r"^[\s*_>•-]*\[ВСТАВИТЬ\s+(.+?)\][\s*_]*$", re.IGNORECASE)
+_CAP_NUM_PATTERN = r"(?:[А-ЯЁA-Z]|\d+)(?:\.\d+)*"
 _CAPTION_RE = re.compile(
-    r"^[\s*_]*(Таблица|Листинг|Рисунок)\s+(\d+(?:\.\d+)*)\s*(?:[–—-]+\s*(.*?))?[\s*_]*$"
+    rf"^[\s*_]*(Таблица|Листинг|Рисунок)\s+({_CAP_NUM_PATTERN})\s*(?:[–—-]+\s*(.*?))?[\s*_]*$"
 )
 _LIST_RE = re.compile(r"^(\s*)([-*+•]|\d+[.)])\s+(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
@@ -370,7 +387,55 @@ def _extract_title_hints(lines: list[str]) -> dict[str, str]:
     return hints
 
 
+def _parse_appendix_header(line: str) -> tuple[str, str] | None:
+    """Распознать заголовок приложения; вернуть ``(raw_label, title)`` или ``None``."""
+    m = _APPENDIX_PREFIX_RE.match(line.strip())
+    if not m:
+        return None
+    rest = m.group("rest") or ""
+    if not rest.strip():
+        return "", ""
+    m_to = _APPENDIX_TITLE_ONLY_RE.match(rest)
+    if m_to:
+        title = strip_inline_markup(m_to.group("title")).rstrip(".").strip()
+        return "", title
+    m_ls = _APPENDIX_LABEL_SEP_RE.match(rest)
+    if m_ls:
+        raw_lbl = m_ls.group("label").strip()
+        raw_title = m_ls.group("title") or ""
+        # Защита от ложного срабатывания «## Приложение к» / «## Приложение в» без заголовка
+        if not raw_title and len(raw_lbl) == 1 and raw_lbl.islower():
+            return None
+        title = strip_inline_markup(raw_title).rstrip(".").strip()
+        return raw_lbl.upper(), title
+    m_sp = _APPENDIX_LABEL_SPACE_RE.match(rest)
+    if m_sp:
+        raw_lbl = m_sp.group("label").strip()
+        title = strip_inline_markup(m_sp.group("title")).rstrip(".").strip()
+        return raw_lbl.upper(), title
+    return None
+
+
+def _looks_like_appendix_title_line(line: str) -> bool:
+    """Эвристика: следующая непустая строка после ``## Приложение А`` — это заголовок."""
+    s = line.strip()
+    if not s or len(s) > 120:
+        return False
+    if s.startswith(("#", "```", "|", "[", ">", "-", "*", "+", "•", "$$")):
+        return False
+    if re.match(r"^\d+[.)]\s+", s):
+        return False
+    if re.match(r"^(?:Таблица|Листинг|Рисунок|Примечани[ея]|Источник)", s, re.IGNORECASE):
+        return False
+    plain = strip_inline_markup(s).strip()
+    if not plain or plain.endswith(".") or ". " in plain:
+        return False
+    return True
+
+
 def _is_special_h1_line(line: str) -> bool:
+    if _parse_appendix_header(line) is not None and line.strip().startswith("# ") :
+        return True
     m = _H1_STRUCT_RE.match(line.strip())
     if not m:
         return False
@@ -462,15 +527,18 @@ def _parse_table(lines: list[str]) -> tuple[list[list[str]], list[list[str]]]:
     return plain_padded, raw_padded
 
 
+_FORMULA_NUM_PAT = r"(?:[А-ЯЁA-Z]\.\d+|\d+(?:\.\d+)*)"
+
+
 def _formula_number(latex: str, tail: str) -> tuple[str, str]:
-    m = re.search(r"\(\s*(\d+(?:\.\d+)*)\s*\)", tail)
+    m = re.search(rf"\(\s*({_FORMULA_NUM_PAT})\s*\)", tail)
     if m:
         return latex, m.group(1)
     m = re.search(r"\\tag\{\s*\(?([^})]+?)\)?\s*\}", latex)
     if m:
         return (latex[: m.start()] + latex[m.end() :]).strip(), m.group(1)
     m = re.search(
-        r"(?:\\q?quad|\\;|\\,|\s)*\(\s*(\d+(?:\.\d+)*)\s*\)\s*$", latex
+        rf"(?:\\q?quad|\\;|\\,|\s)*\(\s*({_FORMULA_NUM_PAT})\s*\)\s*$", latex
     )
     if m:
         return latex[: m.start()].strip(), m.group(1)
@@ -559,6 +627,7 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
                     BlockType.SUBSECTION,
                     BlockType.ITEM_HEADING,
                     BlockType.PAGE_BREAK_SECTION,
+                    BlockType.APPENDIX,
                 ):
                     break
                 if start_line is None:
@@ -624,6 +693,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     warnings: list[str] = []
     warning_items: list[ParserWarning] = []
     counters = {"table": 0, "listing": 0, "figure": 0}
+    app_counters = {"table": 0, "listing": 0, "figure": 0}
+    appendix_seq = 0
+    current_appendix_label = ""
     slot_counters = {"figure": 0, "listing": 0, "table": 0}
     listing_file_slots: dict[str, str] = {}
     para: list[str] = []
@@ -666,6 +738,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         return slot_id
 
     def emit(block: DocBlock) -> None:
+        if current_appendix_label and block.block_type != BlockType.APPENDIX:
+            block.meta.setdefault("appendix_label", current_appendix_label)
         blocks.append(block)
         state["last_item"] = None
         state["hint"] = ""
@@ -739,6 +813,17 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         return j
 
     def auto_number(kind: str, explicit: str | None) -> str:
+        if current_appendix_label:
+            if explicit:
+                if "." in explicit:
+                    prefix, tail = explicit.rsplit(".", 1)
+                    if prefix.upper() == current_appendix_label and tail.isdigit():
+                        app_counters[kind] = max(app_counters[kind], int(tail))
+                elif explicit.isdigit():
+                    app_counters[kind] = max(app_counters[kind], int(explicit))
+                return explicit
+            app_counters[kind] += 1
+            return f"{current_appendix_label}.{app_counters[kind]}"
         if explicit:
             tail = explicit.split(".")[-1]
             if tail.isdigit():
@@ -857,6 +942,50 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             )
             continue
 
+        # --- заголовки приложений ГОСТ 7.32 / пп. 7.1–7.7 ГУАП ---
+        app_hdr = _parse_appendix_header(s)
+        if app_hdr is not None:
+            flush_para()
+            raw_lbl, app_title = app_hdr
+            end_line = cur_line
+            next_i = i + 1
+            if not app_title:
+                k = next_nonblank(i + 1)
+                if k < n and _looks_like_appendix_title_line(lines[k]):
+                    app_title = strip_inline_markup(lines[k]).rstrip(".").strip()
+                    end_line = line_nos[k]
+                    next_i = k + 1
+            appendix_seq += 1
+            assigned_lbl = appendix_label(appendix_seq)
+            current_appendix_label = assigned_lbl
+            app_counters["table"] = 0
+            app_counters["listing"] = 0
+            app_counters["figure"] = 0
+            current_h1_num = ""
+            current_h2_num = ""
+            item_counter = 0
+            current_special_kind = None
+            app_meta: dict[str, Any] = {
+                "raw_label": raw_lbl,
+                "appendix_label": assigned_lbl,
+                "auto_generated": False,
+            }
+            if raw_lbl in APPENDIX_FORBIDDEN_LABELS:
+                app_meta["has_forbidden_label"] = True
+            emit(
+                DocBlock(
+                    BlockType.APPENDIX,
+                    text=app_title,
+                    number=assigned_lbl,
+                    level=1,
+                    meta=app_meta,
+                    source_line=cur_line,
+                    source_end_line=end_line,
+                )
+            )
+            i = next_i
+            continue
+
         # --- headings ---
         m = _ITEM_H4_RE.match(s)
         if m:
@@ -934,6 +1063,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 current_h1_num = ""
                 current_h2_num = ""
                 item_counter = 0
+                current_appendix_label = ""
                 current_special_kind = kind
                 sp_meta: dict[str, Any] = {"kind": kind}
                 if kind in _SPECIAL_CANONICAL_TITLES:
@@ -951,6 +1081,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 current_h1_num = m.group(1) or ""
                 current_h2_num = ""
                 item_counter = 0
+                current_appendix_label = ""
                 current_special_kind = None
                 emit(
                     DocBlock(
@@ -972,6 +1103,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 current_h1_num = ""
                 current_h2_num = ""
                 item_counter = 0
+                current_appendix_label = ""
                 current_special_kind = kind
                 sp_meta = {"kind": kind}
                 if kind in _SPECIAL_CANONICAL_TITLES:
@@ -1156,10 +1288,15 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                             continue
                     break
                 if cap is None:
-                    nm = re.search(r"Рисунок\s+(\d+)", detail, re.IGNORECASE)
+                    nm = re.search(rf"Рисунок\s+({_CAP_NUM_PATTERN})", detail, re.IGNORECASE)
                     explicit = nm.group(1) if nm else None
                     name = strip_inline_markup(
-                        re.sub(r"^Рисунок\s+\d+\s*[–—:-]?\s*", "", rest, flags=re.IGNORECASE)
+                        re.sub(
+                            rf"^Рисунок\s+{_CAP_NUM_PATTERN}\s*[–—:-]?\s*",
+                            "",
+                            rest,
+                            flags=re.IGNORECASE,
+                        )
                     )
                 else:
                     explicit, name = cap
@@ -1456,7 +1593,12 @@ def _collect_references(blocks: list[DocBlock]) -> list[str]:
     refs: list[str] = []
     active = False
     for b in blocks:
-        if b.block_type in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.ITEM_HEADING):
+        if b.block_type in (
+            BlockType.SECTION,
+            BlockType.SUBSECTION,
+            BlockType.ITEM_HEADING,
+            BlockType.APPENDIX,
+        ):
             active = False
         elif b.block_type == BlockType.PAGE_BREAK_SECTION:
             active = b.meta.get("kind") == "references"
