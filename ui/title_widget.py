@@ -65,6 +65,7 @@ class TitleFormWidget(QWidget):
 
     data_changed = Signal()
     presets_updated = Signal(object)
+    work_type_changed = Signal(str)  # обратная синхронизация ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ
 
     def __init__(
         self,
@@ -112,16 +113,18 @@ class TitleFormWidget(QWidget):
 
         type_num_row = QHBoxLayout()
         type_num_row.setSpacing(8)
-        self.work_type_num_label = QLabel("Тип и номер работы:")
+        self.work_type_num_label = QLabel("Номер работы:")
         self.work_type_combo = QComboBox()
         self.work_type_combo.addItems(list(WORK_TYPES))
+        self.work_type_combo.setVisible(False)
         self.work_number_label = QLabel("№")
         self.work_number_edit = QLineEdit("1")
         self.work_number_edit.setPlaceholderText("№")
         self.work_number_edit.setMaximumWidth(90)
-        type_num_row.addWidget(self.work_type_combo, 1)
+        type_num_row.addWidget(self.work_type_combo)
         type_num_row.addWidget(self.work_number_label)
         type_num_row.addWidget(self.work_number_edit)
+        type_num_row.addStretch(1)
         self.work_type_row_widget = QWidget()
         self.work_type_row_widget.setLayout(type_num_row)
         type_num_row.setContentsMargins(0, 0, 0, 0)
@@ -382,11 +385,16 @@ class TitleFormWidget(QWidget):
 
         self.calendar_table = QTableWidget(0, 4)
         self.calendar_table.setHorizontalHeaderLabels(["Этап", "Краткое содержание", "По плану", "Фактически"])
-        self.calendar_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.calendar_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.calendar_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.calendar_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.calendar_table.setMaximumHeight(130)
+        self.calendar_table.verticalHeader().setVisible(False)
+        cal_hdr = self.calendar_table.horizontalHeader()
+        cal_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        cal_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        cal_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        cal_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.calendar_table.setColumnWidth(0, 55)
+        self.calendar_table.setColumnWidth(2, 105)
+        self.calendar_table.setColumnWidth(3, 105)
+        self.calendar_table.setMinimumHeight(185)
         self.calendar_table.itemChanged.connect(self._emit_changed)
         cal_layout.addWidget(self.calendar_table)
 
@@ -451,6 +459,18 @@ class TitleFormWidget(QWidget):
         self.review_characteristic_edit.setMaximumHeight(54)
         ext_form.addRow("Характеристика:", self.review_characteristic_edit)
 
+        self.external_org_work_quality_edit = QLineEdit()
+        self.external_org_work_quality_edit.setPlaceholderText(
+            "добросовестно, аккуратно и в установленные сроки"
+        )
+        ext_form.addRow("Поручаемую работу выполнял:", self.external_org_work_quality_edit)
+
+        self.external_org_personal_qualities_edit = QLineEdit()
+        self.external_org_personal_qualities_edit.setPlaceholderText(
+            "дисциплинированным, ответственным и исполнительным работником"
+        )
+        ext_form.addRow("Показал себя:", self.external_org_personal_qualities_edit)
+
         self.review_remarks_edit = QLineEdit()
         self.review_remarks_edit.setPlaceholderText("Замечания (или «отсутствуют»)")
         ext_form.addRow("Замечания:", self.review_remarks_edit)
@@ -482,6 +502,8 @@ class TitleFormWidget(QWidget):
             self.org_sup_name_edit,
             self.practice_start_edit,
             self.practice_end_edit,
+            self.external_org_work_quality_edit,
+            self.external_org_personal_qualities_edit,
             self.review_remarks_edit,
         ):
             edit.textChanged.connect(self._emit_changed)
@@ -489,8 +511,8 @@ class TitleFormWidget(QWidget):
         for pte in (self.initial_data_edit, self.task_sections_edit, self.review_characteristic_edit):
             pte.textChanged.connect(self._emit_changed)
 
+        self.work_type_combo.currentTextChanged.connect(self._on_work_type_combo_changed)
         for combo in (
-            self.work_type_combo,
             self.course_label_combo,
             self.teacher_position_combo,
             self.practice_kind_combo,
@@ -509,6 +531,11 @@ class TitleFormWidget(QWidget):
 
     def _emit_changed(self) -> None:
         if not self._updating:
+            self.data_changed.emit()
+
+    def _on_work_type_combo_changed(self, text: str) -> None:
+        if not self._updating:
+            self.work_type_changed.emit(text)
             self.data_changed.emit()
 
     # ------------------------------------------------------------------
@@ -727,16 +754,27 @@ class TitleFormWidget(QWidget):
         spec = get_doc_type_spec(doc_type)
         self._doc_type = spec.id
 
-        is_classic_lab = spec.id in ("lab", "practice_work")
-        self.work_type_num_label.setVisible(is_classic_lab or spec.show_work_number)
-        self.work_type_row_widget.setVisible(is_classic_lab or spec.show_work_number)
-        self.work_type_combo.setVisible(is_classic_lab)
+        # Синхронизируем скрытый work_type_combo с верхним doc_type
+        prev_upd = self._updating
+        self._updating = True
+        try:
+            if spec.id == "lab":
+                idx = self.work_type_combo.findText("ЛАБОРАТОРНОЙ")
+                if idx >= 0:
+                    self.work_type_combo.setCurrentIndex(idx)
+            elif spec.id == "practice_work":
+                idx = self.work_type_combo.findText("ПРАКТИЧЕСКОЙ")
+                if idx >= 0:
+                    self.work_type_combo.setCurrentIndex(idx)
+        finally:
+            self._updating = prev_upd
+
+        self.work_type_num_label.setVisible(spec.show_work_number)
+        self.work_type_row_widget.setVisible(spec.show_work_number)
+        self.work_type_combo.setVisible(False)
         self.work_number_label.setVisible(spec.show_work_number)
         self.work_number_edit.setVisible(spec.show_work_number)
-        if is_classic_lab:
-            self.work_type_num_label.setText("Тип и номер работы:")
-        elif spec.show_work_number:
-            self.work_type_num_label.setText("Номер работы:")
+        self.work_type_num_label.setText("Номер работы:")
 
         self.coursework_kind_label.setVisible(spec.show_coursework_kind)
         self.coursework_kind_combo.setVisible(spec.show_coursework_kind)
@@ -761,8 +799,8 @@ class TitleFormWidget(QWidget):
         self.team_group.setVisible(spec.supports_team_authors)
         self.practice_group.setVisible(spec.show_practice_fields)
         self.assignment_group.setVisible(spec.has_assignment_blank)
-        self.issued_date_label.setVisible(spec.id == "coursework")
-        self.issued_date_edit.setVisible(spec.id == "coursework")
+        self.issued_date_label.setVisible(spec.has_assignment_blank)
+        self.issued_date_edit.setVisible(spec.has_assignment_blank)
         self.task_sections_label.setVisible(spec.id == "coursework")
         self.task_sections_edit.setVisible(spec.id == "coursework")
         self.calendar_section.setVisible(spec.id == "internship")
@@ -905,6 +943,8 @@ class TitleFormWidget(QWidget):
             practice_start_date=self.practice_start_edit.text().strip(),
             practice_end_date=self.practice_end_edit.text().strip(),
             review_characteristic=self.review_characteristic_edit.toPlainText().strip(),
+            external_org_work_quality=self.external_org_work_quality_edit.text().strip(),
+            external_org_personal_qualities=self.external_org_personal_qualities_edit.text().strip(),
             review_remarks=self.review_remarks_edit.text().strip(),
             review_grade=self.review_grade_combo.currentText().strip(),
         )
@@ -965,6 +1005,12 @@ class TitleFormWidget(QWidget):
             self.practice_start_edit.setText(meta.practice_start_date)
             self.practice_end_edit.setText(meta.practice_end_date)
             self.review_characteristic_edit.setPlainText(meta.review_characteristic)
+            self.external_org_work_quality_edit.setText(
+                meta.external_org_work_quality or meta.review_performance
+            )
+            self.external_org_personal_qualities_edit.setText(
+                meta.external_org_personal_qualities or meta.review_qualities
+            )
             self.review_remarks_edit.setText(meta.review_remarks)
             self.review_grade_combo.setCurrentText(meta.review_grade)
 

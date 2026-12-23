@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 import pytest
 
 from core.models import TitleData
@@ -114,6 +114,61 @@ def test_prompt_tab_two_modes_and_append(qapp: QApplication, tmp_path: Path) -> 
         full_md = win.markdown_edit.toPlainText()
         assert "## ВВЕДЕНИЕ" in full_md
         assert "## 1 Глава" in full_md
+
+        # Левая колонка PromptTab обёрнута в QScrollArea
+        assert isinstance(pt.left_scroll, QScrollArea)
+        assert pt.left_scroll.widgetResizable() is True
+        assert pt.project_context_edit.minimumHeight() >= 70
+        assert pt.requirements_edit.minimumHeight() >= 100
+    finally:
+        win.close()
+
+
+def test_lab_practice_work_sync_and_ui_fixes(qapp: QApplication, tmp_path: Path) -> None:
+    win = _make_window(tmp_path)
+    try:
+        tf = win.title_form
+        pt = win.prompt_tab
+
+        # Дублирующие комбобоксы ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ скрыты визуально
+        assert tf.work_type_combo.isHidden()
+        assert pt.work_type_combo.isHidden()
+
+        # Переключение в шапке lab -> practice_work синхронизирует TitleFormWidget и PromptTab
+        win.set_doc_type("practice_work")
+        assert tf.work_type_combo.currentText() == "ПРАКТИЧЕСКОЙ"
+        assert pt.work_type_combo.currentText() == "ПРАКТИЧЕСКОЙ"
+        assert "практической работе" in pt.current_prompt().lower()
+
+        # Обратная синхронизация: изменение скрытого комбобокса (как в старых тестах) -> doc_type
+        tf.work_type_combo.setCurrentText("ЛАБОРАТОРНОЙ")
+        assert win.doc_type() == "lab"
+        assert pt.work_type_combo.currentText() == "ЛАБОРАТОРНОЙ"
+        assert "лабораторной работе" in pt.current_prompt().lower()
+
+        # Смена doc_type очищает устаревший статус сборки на вкладке 4
+        win.build_result_label.setText("Готово: old_report.docx")
+        win.build_result_label.setVisible(True)
+        win.set_doc_type("internship")
+        assert win.build_result_label.text() == ""
+        assert win.build_result_label.isHidden()
+
+        # Таблица календарного плана имеет нормальную минимальную высоту и скрытую нумерацию строк
+        assert tf.calendar_table.minimumHeight() >= 185
+        assert tf.calendar_table.verticalHeader().isHidden()
+
+        # Новые поля отзыва профильной организации сохраняются и восстанавливаются
+        tf.has_external_org_check.setChecked(True)
+        tf.external_org_work_quality_edit.setText("добросовестно и в срок")
+        tf.external_org_personal_qualities_edit.setText("ответственным работником")
+        meta = tf.get_extra_meta()
+        assert meta["external_org_work_quality"] == "добросовестно и в срок"
+        assert meta["external_org_personal_qualities"] == "ответственным работником"
+        tf.external_org_work_quality_edit.clear()
+        tf.external_org_personal_qualities_edit.clear()
+        tf.set_extra_meta(meta)
+        assert tf.external_org_work_quality_edit.text() == "добросовестно и в срок"
+        assert tf.external_org_personal_qualities_edit.text() == "ответственным работником"
     finally:
         win.close()
 

@@ -2809,21 +2809,28 @@ class _Builder:
 
 
 def _splice_assignment_blank(target_doc: DocxDocument, blank_doc: DocxDocument) -> None:
-    """Встроить тело бланка задания в конец ``target_doc`` (с новой страницы, без ``w:framePr``)."""
+    """Встроить тело бланка задания в конец ``target_doc`` (чистый переход через ``page_break_before``)."""
     import copy
-
-    # Отдельный разрыв страницы после титульного листа (снаружи w:framePr)
-    brk_p = target_doc.add_paragraph()
-    brk_pf = brk_p.paragraph_format
-    brk_pf.space_before = Pt(0)
-    brk_pf.space_after = Pt(0)
-    brk_pf.line_spacing = 1.0
-    br = OxmlElement("w:br")
-    br.set(qn("w:type"), "page")
-    brk_p.add_run()._r.append(br)
 
     body = target_doc.element.body
     sect_pr = body.find(qn("w:sectPr"))
+
+    # Убираем возможные хвостовые пустые абзацы после «Санкт-Петербург <год>» на титульнике,
+    # чтобы на 1-й странице не появлялся пустой ¶ или видимый разрыв страницы поверх года.
+    while True:
+        children = [ch for ch in list(body) if ch.tag != qn("w:sectPr")]
+        if not children:
+            break
+        last_el = children[-1]
+        if last_el.tag != qn("w:p"):
+            break
+        has_text = bool("".join(last_el.itertext()).strip())
+        has_drawing = last_el.find(".//" + qn("w:drawing")) is not None
+        ppr = last_el.find(qn("w:pPr"))
+        has_frame = ppr is not None and ppr.find(qn("w:framePr")) is not None
+        if has_text or has_drawing or has_frame:
+            break
+        body.remove(last_el)
 
     # Убираем завершающие пустые абзацы у бланка
     elements = [ch for ch in list(blank_doc.element.body) if ch.tag != qn("w:sectPr")]
@@ -2832,21 +2839,21 @@ def _splice_assignment_blank(target_doc: DocxDocument, blank_doc: DocxDocument) 
             break
         elements.pop()
 
-    for idx, el in enumerate(elements):
+    page_break_applied = False
+    for el in elements:
         cloned = copy.deepcopy(el)
-        # Убираем w:framePr на встроенных страницах, чтобы не конфликтовал с титульником
-        for fp in list(cloned.findall(".//" + qn("w:framePr"))):
-            fp.getparent().remove(fp)
         # Убираем outlineLvl и Heading-стили, чтобы бланк задания не попал в авто-оглавление
         for ol in list(cloned.findall(".//" + qn("w:outlineLvl"))):
             ol.getparent().remove(ol)
-        # Гарантируем, что первый абзац бланка не тащит page_break_before поверх нашего brk_p
-        if idx == 0 and cloned.tag == qn("w:p"):
+        # Начинаем встроенный бланк с чистого pageBreakBefore на первом абзаце
+        if not page_break_applied and cloned.tag == qn("w:p"):
             ppr = cloned.find(qn("w:pPr"))
-            if ppr is not None:
-                pbb = ppr.find(qn("w:pageBreakBefore"))
-                if pbb is not None:
-                    ppr.remove(pbb)
+            if ppr is None:
+                ppr = OxmlElement("w:pPr")
+                cloned.insert(0, ppr)
+            if ppr.find(qn("w:pageBreakBefore")) is None:
+                ppr.append(OxmlElement("w:pageBreakBefore"))
+            page_break_applied = True
         if sect_pr is not None:
             sect_pr.addprevious(cloned)
         else:

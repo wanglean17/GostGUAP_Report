@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -97,6 +100,7 @@ class PromptTab(QWidget):
     pdf_extract_requested = Signal()
     draft_generated = Signal(str, list)  # (markdown, attached_source_paths)
     draft_append_requested = Signal(str, list)  # (markdown, attached_source_paths)
+    work_type_changed = Signal(str)  # обратная синхронизация ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ
 
     def __init__(
         self,
@@ -133,68 +137,92 @@ class PromptTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter, 1)
 
-        # Левая колонка: параметры и методичка
+        # Левая колонка: параметры и методичка (внутри QScrollArea, чтобы ничего не сжималось)
+        self.left_scroll = QScrollArea()
+        self.left_scroll.setWidgetResizable(True)
+        self.left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(10)
 
         params_group = QGroupBox("Параметры работы для промта")
+        params_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         form = QFormLayout(params_group)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setSpacing(8)
 
         self.mode_badge_label = QLabel("Режим: Экспресс (1-шаговый промт)")
+        self.mode_badge_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         set_badge_style(self.mode_badge_label, "neutral")
         form.addRow("Активный режим:", self.mode_badge_label)
 
         self.project_submode_label = QLabel("Подрежим:")
         self.project_submode_combo = QComboBox()
+        self.project_submode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.project_submode_combo.addItem("По главам (для ИИ-чата)", "chapter")
         self.project_submode_combo.addItem("Промт для IDE-агента (Antigravity / Cursor)", "ide_agent")
         form.addRow(self.project_submode_label, self.project_submode_combo)
 
         self.target_section_label = QLabel("Целевой раздел:")
         self.target_section_combo = QComboBox()
+        self.target_section_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.target_section_combo.setEditable(True)
         form.addRow(self.target_section_label, self.target_section_combo)
 
-        self.type_row_label = QLabel("Тип и номер:")
+        self.type_row_label = QLabel("Номер работы:")
         type_row = QHBoxLayout()
         type_row.setSpacing(8)
         type_row.setContentsMargins(0, 0, 0, 0)
         self.work_type_combo = QComboBox()
         self.work_type_combo.addItems(list(WORK_TYPES))
+        self.work_type_combo.setVisible(False)
         self.work_number_edit = QLineEdit("1")
         self.work_number_edit.setMaximumWidth(80)
-        type_row.addWidget(self.work_type_combo, 1)
+        self.work_number_edit.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        type_row.addWidget(self.work_type_combo)
         type_row.addWidget(QLabel("№"))
         type_row.addWidget(self.work_number_edit)
+        type_row.addStretch(1)
         self.type_row_widget = QWidget()
+        self.type_row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.type_row_widget.setLayout(type_row)
         form.addRow(self.type_row_label, self.type_row_widget)
 
         self.discipline_edit = QLineEdit()
+        self.discipline_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.discipline_edit.setPlaceholderText("Название дисциплины")
         form.addRow("Дисциплина:", self.discipline_edit)
 
         self.topic_edit = QLineEdit()
+        self.topic_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.topic_edit.setPlaceholderText("Тема лабораторной / практической работы")
         form.addRow("Тема работы:", self.topic_edit)
 
         self.variant_edit = QLineEdit()
+        self.variant_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.variant_edit.setPlaceholderText("Например: 5 (необязательно)")
         form.addRow("Вариант:", self.variant_edit)
 
         self.include_refs_check = QCheckBox("Включить «Список использованных источников»")
+        self.include_refs_check.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         form.addRow("", self.include_refs_check)
 
         self.include_code_screenshots_check = QCheckBox(
             "Добавить требования к скриншотам и листингам кода"
         )
+        self.include_code_screenshots_check.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.include_code_screenshots_check.setChecked(True)
         form.addRow("", self.include_code_screenshots_check)
 
         self.include_diagrams_check = QCheckBox("В работе нужны блок-схемы / диаграммы")
+        self.include_diagrams_check.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self.include_diagrams_check.setChecked(False)
         self.include_diagrams_check.setToolTip(
             "Добавить в системный промт правила генерации блок-схем ГОСТ (gost-flow) и UML/ER (mermaid)"
@@ -202,22 +230,28 @@ class PromptTab(QWidget):
         form.addRow("", self.include_diagrams_check)
 
         self.sync_btn = QPushButton("Подтянуть данные из титульного листа")
+        self.sync_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.sync_btn.clicked.connect(self.sync_requested.emit)
         form.addRow("", self.sync_btn)
 
         left_layout.addWidget(params_group)
 
         self.project_context_group = QGroupBox("Контекст проекта / план / что уже написано")
+        self.project_context_group.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
         ctx_layout = QVBoxLayout(self.project_context_group)
         self.project_context_edit = QPlainTextEdit()
         self.project_context_edit.setPlaceholderText(
             "Кратко опишите архитектуру проекта, стек, цель, уже готовые главы или ключевые результаты..."
         )
-        self.project_context_edit.setMaximumHeight(95)
+        self.project_context_edit.setMinimumHeight(85)
+        self.project_context_edit.setMaximumHeight(130)
         ctx_layout.addWidget(self.project_context_edit)
         left_layout.addWidget(self.project_context_group)
 
         req_group = QGroupBox("Требования методички / задание")
+        req_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
         req_layout = QVBoxLayout(req_group)
         req_header = QHBoxLayout()
         req_header.setSpacing(8)
@@ -231,6 +265,7 @@ class PromptTab(QWidget):
         req_header.addWidget(req_hint, 1)
         req_header.addWidget(self.load_pdf_methodology_btn)
         self.requirements_edit = QPlainTextEdit()
+        self.requirements_edit.setMinimumHeight(115)
         self.requirements_edit.setPlaceholderText(
             "1. Реализовать алгоритм...\n"
             "2. Провести замеры времени при N = 100, 500, 1000...\n"
@@ -240,7 +275,8 @@ class PromptTab(QWidget):
         req_layout.addWidget(self.requirements_edit, 1)
         left_layout.addWidget(req_group, 1)
 
-        splitter.addWidget(left_panel)
+        self.left_scroll.setWidget(left_panel)
+        splitter.addWidget(self.left_scroll)
 
         # Правая колонка: живое превью, копирование и опциональная генерация через API
         right_panel = QWidget()
@@ -347,7 +383,7 @@ class PromptTab(QWidget):
         self.project_submode_combo.currentIndexChanged.connect(self._on_project_submode_changed)
         self.target_section_combo.currentTextChanged.connect(self.refresh_preview)
         self.project_context_edit.textChanged.connect(self.refresh_preview)
-        self.work_type_combo.currentTextChanged.connect(self.refresh_preview)
+        self.work_type_combo.currentTextChanged.connect(self._on_work_type_combo_changed)
         self.work_number_edit.textChanged.connect(self.refresh_preview)
         self.discipline_edit.textChanged.connect(self.refresh_preview)
         self.topic_edit.textChanged.connect(self.refresh_preview)
@@ -392,9 +428,15 @@ class PromptTab(QWidget):
         self.project_context_group.setVisible(is_project)
         self.append_to_editor_check.setVisible(is_project)
 
-        self.type_row_label.setVisible(is_classic_lab or spec.show_work_number)
-        self.type_row_widget.setVisible(is_classic_lab or spec.show_work_number)
-        self.work_type_combo.setVisible(is_classic_lab)
+        self.type_row_label.setVisible(spec.show_work_number)
+        self.type_row_widget.setVisible(spec.show_work_number)
+        self.type_row_label.setText("Номер работы:")
+        # Дублирующий комбобокс скрыт визуально; синхронизируется из верхнего doc_type
+        self.work_type_combo.setVisible(False)
+        if spec.id == "lab":
+            self._set_work_type_silent("ЛАБОРАТОРНОЙ")
+        elif spec.id == "practice_work":
+            self._set_work_type_silent("ПРАКТИЧЕСКОЙ")
 
         self.include_code_screenshots_check.setVisible(is_academic_express)
         if is_academic_express:
@@ -421,6 +463,19 @@ class PromptTab(QWidget):
             set_badge_style(self.mode_badge_label, "neutral", f"Режим: {mode_title}")
 
         self.refresh_preview()
+
+    def _set_work_type_silent(self, work_type: str) -> None:
+        idx = self.work_type_combo.findText(work_type)
+        if idx >= 0 and self.work_type_combo.currentIndex() != idx:
+            self.work_type_combo.blockSignals(True)
+            try:
+                self.work_type_combo.setCurrentIndex(idx)
+            finally:
+                self.work_type_combo.blockSignals(False)
+
+    def _on_work_type_combo_changed(self, text: str) -> None:
+        self.refresh_preview()
+        self.work_type_changed.emit(text)
 
     def _update_mode_badge(self) -> None:
         spec = get_doc_type_spec(self._doc_type)

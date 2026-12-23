@@ -590,12 +590,26 @@ class DocExtraMeta:
     practice_start_date: str = ""
     practice_end_date: str = ""
     review_characteristic: str = ""
+    external_org_work_quality: str = ""
+    external_org_personal_qualities: str = ""
     review_performance: str = ""
     review_qualities: str = ""
     review_remarks: str = ""
     review_grade: str = ""
 
+    def __post_init__(self) -> None:
+        if self.external_org_work_quality and not self.review_performance:
+            self.review_performance = self.external_org_work_quality
+        elif self.review_performance and not self.external_org_work_quality:
+            self.external_org_work_quality = self.review_performance
+        if self.external_org_personal_qualities and not self.review_qualities:
+            self.review_qualities = self.external_org_personal_qualities
+        elif self.review_qualities and not self.external_org_personal_qualities:
+            self.external_org_personal_qualities = self.review_qualities
+
     def to_dict(self) -> dict[str, Any]:
+        work_quality = self.external_org_work_quality or self.review_performance
+        personal_qualities = self.external_org_personal_qualities or self.review_qualities
         return {
             "department_mode": self.department_mode if self.department_mode in ("number", "name") else "number",
             "department_name": self.department_name,
@@ -626,8 +640,10 @@ class DocExtraMeta:
             "practice_start_date": self.practice_start_date,
             "practice_end_date": self.practice_end_date,
             "review_characteristic": self.review_characteristic,
-            "review_performance": self.review_performance,
-            "review_qualities": self.review_qualities,
+            "external_org_work_quality": work_quality,
+            "external_org_personal_qualities": personal_qualities,
+            "review_performance": work_quality,
+            "review_qualities": personal_qualities,
             "review_remarks": self.review_remarks,
             "review_grade": self.review_grade,
         }
@@ -687,8 +703,18 @@ class DocExtraMeta:
             practice_start_date=str(data.get("practice_start_date", "")),
             practice_end_date=str(data.get("practice_end_date", "")),
             review_characteristic=str(data.get("review_characteristic", "")),
-            review_performance=str(data.get("review_performance", "")),
-            review_qualities=str(data.get("review_qualities", "")),
+            external_org_work_quality=str(
+                data.get("external_org_work_quality") or data.get("review_performance") or ""
+            ),
+            external_org_personal_qualities=str(
+                data.get("external_org_personal_qualities") or data.get("review_qualities") or ""
+            ),
+            review_performance=str(
+                data.get("external_org_work_quality") or data.get("review_performance") or ""
+            ),
+            review_qualities=str(
+                data.get("external_org_personal_qualities") or data.get("review_qualities") or ""
+            ),
             review_remarks=str(data.get("review_remarks", "")),
             review_grade=str(data.get("review_grade", "")),
         )
@@ -732,53 +758,344 @@ def resolve_team_students(
     return [TeamStudent(group=default_group.strip(), name=default_name.strip())]
 
 
-def suggest_student_cases(name: str) -> tuple[str, str]:
-    """Простая офлайн-подсказка (родительный, творительный падеж) для редактируемых полей.
+_MALE_A_NAMES: frozenset[str] = frozenset(
+    {
+        "никита",
+        "илья",
+        "данила",
+        "кузьма",
+        "фома",
+        "лука",
+        "савва",
+        "даниила",
+        "добрыня",
+        "гаврила",
+        "вавила",
+        "мустафа",
+        "муса",
+        "иса",
+    }
+)
+_MALE_NAME_EXCEPTIONS: dict[str, tuple[str, str]] = {
+    "павел": ("павла", "павлом"),
+    "лев": ("льва", "львом"),
+    "пётр": ("петра", "петром"),
+    "петр": ("петра", "петром"),
+}
+_FEMALE_NAME_EXCEPTIONS: dict[str, tuple[str, str]] = {
+    "любовь": ("любви", "любовью"),
+}
+_CONSONANTS = frozenset("бвгджзклмнпрстфхцчшщ")
+_GKH_SIBILANTS = frozenset("гкхжшчщ")
+_SIBILANTS = frozenset("жшчщ")
+_SIBILANTS_TS = frozenset("жшчщц")
+_IMMUTABLE_SURNAME_SUFFIXES = (
+    "ых",
+    "их",
+    "аго",
+    "яго",
+    "ово",
+    "ко",
+    "енко",
+    "о",
+    "е",
+    "и",
+    "у",
+    "ю",
+    "э",
+)
+_INITIAL_RE = re.compile(r"^(?:[А-ЯЁA-Z]\.){1,2}$|^[А-ЯЁA-Z]$")
 
-    Обрабатывает распространённые окончания русских ФИО без внешних библиотек;
-    результат пользователь всегда может скорректировать вручную.
+
+def _match_case(original: str, transformed: str) -> str:
+    if not original:
+        return transformed
+    if original.isupper():
+        return transformed.upper()
+    if original[0].isupper():
+        return transformed[0].upper() + transformed[1:]
+    return transformed
+
+
+def _is_patronymic(tok: str) -> str | None:
+    low = tok.lower()
+    if len(low) >= 5 and low.endswith(("ович", "евич", "ьич", "ич")):
+        return "male"
+    if len(low) >= 5 and low.endswith(("овна", "евна", "ична")):
+        return "female"
+    return None
+
+
+def _looks_like_surname(tok: str) -> bool:
+    low = tok.lower()
+    return low.endswith(
+        (
+            "ов",
+            "ев",
+            "ёв",
+            "ин",
+            "ын",
+            "ова",
+            "ева",
+            "ёва",
+            "ина",
+            "ына",
+            "ский",
+            "цкий",
+            "ская",
+            "цкая",
+            "енко",
+            "ых",
+            "их",
+        )
+    )
+
+
+def _decline_patronymic(tok: str) -> tuple[str, str]:
+    low = tok.lower()
+    if low.endswith(("овна", "евна", "ична")):
+        return (tok[:-1] + "ы", tok[:-1] + "ой")
+    if low.endswith("ьич") or low in ("ильич", "кузьмич", "фомич", "лукич", "саввич"):
+        return (tok + "а", tok + "ом")
+    if low.endswith("ич"):
+        return (tok + "а", tok + "ем")
+    return (tok, tok)
+
+
+def _decline_surname(tok: str, gender: str) -> tuple[str, str]:
+    low = tok.lower()
+    if len(low) <= 2 or low.endswith(_IMMUTABLE_SURNAME_SUFFIXES):
+        return (tok, tok)
+
+    if gender == "female":
+        if low.endswith(("ова", "ева", "ёва", "ина", "ына")):
+            return (tok[:-1] + "ой", tok[:-1] + "ой")
+        if low.endswith(("ская", "цкая")):
+            return (tok[:-2] + "ой", tok[:-2] + "ой")
+        if low.endswith("яя"):
+            return (tok[:-2] + "ей", tok[:-2] + "ей")
+        if low.endswith("ая"):
+            stem = tok[:-2]
+            end = "ей" if stem and stem[-1].lower() in _SIBILANTS else "ой"
+            return (stem + end, stem + end)
+        if low.endswith("а"):
+            prev = low[-2]
+            gen_end = "и" if prev in _GKH_SIBILANTS else "ы"
+            ins_end = "ей" if prev in _SIBILANTS_TS else "ой"
+            return (tok[:-1] + gen_end, tok[:-1] + ins_end)
+        if low.endswith("я"):
+            return (tok[:-1] + "и", tok[:-1] + "ей")
+        # Женские фамилии на согласную / -ь / -й не склоняются
+        return (tok, tok)
+
+    # Мужские фамилии
+    if low.endswith(("ов", "ев", "ёв", "ин", "ын")):
+        return (tok + "а", tok + "ым")
+    if low.endswith(("ский", "цкий")):
+        return (tok[:-2] + "ого", tok[:-2] + "им")
+    if low.endswith(("ой", "ый")):
+        return (tok[:-2] + "ого", tok[:-2] + "ым")
+    if low.endswith("ий"):
+        stem = tok[:-2]
+        if stem and stem[-1].lower() in ("г", "к", "х"):
+            return (stem + "ого", stem + "им")
+        if stem and stem[-1].lower() in _SIBILANTS:
+            return (stem + "его", stem + "им")
+        return (stem + "его", stem + "им")
+    if low.endswith(("ей", "ай", "уй", "яй")):
+        return (tok[:-1] + "я", tok[:-1] + "ем")
+    if low.endswith("ь"):
+        return (tok[:-1] + "я", tok[:-1] + "ем")
+    if low.endswith("а"):
+        prev = low[-2]
+        gen_end = "и" if prev in _GKH_SIBILANTS else "ы"
+        ins_end = "ей" if prev in _SIBILANTS_TS else "ой"
+        return (tok[:-1] + gen_end, tok[:-1] + ins_end)
+    if low.endswith("я"):
+        return (tok[:-1] + "и", tok[:-1] + "ей")
+    if low[-1] in _CONSONANTS:
+        ins_end = "ем" if low[-1] in _SIBILANTS else "ом"
+        return (tok + "а", tok + ins_end)
+    return (tok, tok)
+
+
+def _decline_first_name(tok: str, gender: str) -> tuple[str, str]:
+    low = tok.lower()
+    if gender == "male":
+        if low in _MALE_NAME_EXCEPTIONS:
+            g, i = _MALE_NAME_EXCEPTIONS[low]
+            return (_match_case(tok, g), _match_case(tok, i))
+        if low.endswith("ья"):
+            return (tok[:-1] + "и", tok[:-1] + "ёй")
+        if low.endswith("ий"):
+            return (tok[:-1] + "я", tok[:-1] + "ем")
+        if low.endswith("й"):
+            return (tok[:-1] + "я", tok[:-1] + "ем")
+        if low.endswith("ь"):
+            return (tok[:-1] + "я", tok[:-1] + "ем")
+        if low.endswith("а"):
+            prev = low[-2] if len(low) >= 2 else ""
+            gen_end = "и" if prev in _GKH_SIBILANTS else "ы"
+            ins_end = "ей" if prev in _SIBILANTS_TS else "ой"
+            return (tok[:-1] + gen_end, tok[:-1] + ins_end)
+        if low.endswith("я"):
+            return (tok[:-1] + "и", tok[:-1] + "ей")
+        if low[-1] in _CONSONANTS:
+            ins_end = "ем" if low[-1] in _SIBILANTS else "ом"
+            return (tok + "а", tok + ins_end)
+        return (tok, tok)
+
+    # Женские имена
+    if low in _FEMALE_NAME_EXCEPTIONS:
+        g, i = _FEMALE_NAME_EXCEPTIONS[low]
+        return (_match_case(tok, g), _match_case(tok, i))
+    if low.endswith(("ия", "ья")):
+        return (tok[:-1] + "и", tok[:-1] + "ей")
+    if low.endswith("я"):
+        return (tok[:-1] + "и", tok[:-1] + "ей")
+    if low.endswith("а"):
+        prev = low[-2] if len(low) >= 2 else ""
+        gen_end = "и" if prev in _GKH_SIBILANTS else "ы"
+        ins_end = "ей" if prev in _SIBILANTS_TS else "ой"
+        return (tok[:-1] + gen_end, tok[:-1] + ins_end)
+    if low.endswith("ь"):
+        return (tok[:-1] + "и", tok + "ю")
+    return (tok, tok)
+
+
+def decline_fem_adj_gen(phrase: str) -> str:
+    """Просклонять прилагательное (или словосочетание) жен. рода в родительный падеж.
+
+    Примеры: ``учебная`` -> ``учебной``, ``ознакомительная`` -> ``ознакомительной``,
+    ``технологическая`` -> ``технологической``,
+    ``научно-исследовательская работа`` -> ``научно-исследовательской работы``.
+    """
+    clean = " ".join((phrase or "").strip().split())
+    if not clean:
+        return ""
+
+    def _decline_word(word: str) -> str:
+        if "-" in word:
+            parts = word.split("-")
+            parts[-1] = _decline_word(parts[-1])
+            return "-".join(parts)
+        low = word.lower()
+        if low == "работа":
+            return _match_case(word, "работы")
+        if low.endswith("яя") and len(low) >= 4:
+            return word[:-2] + "ей"
+        if low.endswith("ая") and len(low) >= 4:
+            stem = word[:-2]
+            end = "ей" if stem and stem[-1].lower() in _SIBILANTS else "ой"
+            return stem + end
+        return word
+
+    return " ".join(_decline_word(w) for w in clean.split())
+
+
+def suggest_student_cases(name: str) -> tuple[str, str]:
+    """Офлайн-склонение ФИО (родительный, творительный падеж) без внешних библиотек.
+
+    Корректно различает фамилию, имя, отчество и род; поддерживает полные ФИО
+    (``Авдошин Егор Владимирович``), инициалы (``Е. В. Авдошин``), мужские и
+    женские имена/фамилии, а также неизменяемые фамилии (``-о/-е/-и/-у/-ых/-их``).
     """
     clean = " ".join((name or "").strip().split())
     if not clean:
         return ("", "")
 
-    # Если переданы инициалы вида «Е. В. Авдошин» — склоняем только фамилию
     tokens = clean.split()
+    word_indices = [i for i, t in enumerate(tokens) if not _INITIAL_RE.fullmatch(t)]
+    if not word_indices:
+        return (clean, clean)
+
+    # 1. Определяем роли слов: surname / first / patronymic
+    roles: dict[int, str] = {}
+    pat_pos: int | None = None
+    gender: str | None = None
+
+    for pos, idx in enumerate(word_indices):
+        pg = _is_patronymic(tokens[idx])
+        if pg is not None:
+            roles[idx] = "patronymic"
+            pat_pos = pos
+            gender = pg
+            break
+
+    n_words = len(word_indices)
+    if n_words == 1:
+        idx0 = word_indices[0]
+        if idx0 not in roles:
+            roles[idx0] = "surname"
+    elif n_words == 2:
+        i0, i1 = word_indices[0], word_indices[1]
+        if pat_pos == 1:
+            roles[i0] = "first"
+        elif pat_pos == 0:
+            roles[i1] = "surname"
+        elif _looks_like_surname(tokens[i0]) and not _looks_like_surname(tokens[i1]):
+            roles[i0] = "surname"
+            roles[i1] = "first"
+        elif _looks_like_surname(tokens[i1]) and not _looks_like_surname(tokens[i0]):
+            roles[i0] = "first"
+            roles[i1] = "surname"
+        else:
+            roles[i0] = "surname"
+            roles[i1] = "first"
+    else:
+        i0, i1, i2 = word_indices[0], word_indices[1], word_indices[2]
+        if pat_pos == 2:
+            roles[i0] = "surname"
+            roles[i1] = "first"
+        elif pat_pos == 1:
+            roles[i0] = "first"
+            roles[i2] = "surname"
+        else:
+            roles[i0] = "surname"
+            roles[i1] = "first"
+            roles[i2] = "patronymic"
+
+    # 2. Определяем род, если нет отчества
+    if gender is None:
+        surname_idx = next((i for i, r in roles.items() if r == "surname"), None)
+        first_idx = next((i for i, r in roles.items() if r == "first"), None)
+        if surname_idx is not None:
+            sl = tokens[surname_idx].lower()
+            if sl.endswith(("ова", "ева", "ёва", "ина", "ына", "ская", "цкая", "ая")):
+                gender = "female"
+            elif sl.endswith(("ов", "ев", "ёв", "ин", "ын", "ский", "цкий")):
+                gender = "male"
+        if gender is None and first_idx is not None:
+            fl = tokens[first_idx].lower()
+            if fl in _MALE_A_NAMES:
+                gender = "male"
+            elif fl.endswith(("а", "я")):
+                gender = "female"
+            else:
+                gender = "male"
+        if gender is None:
+            gender = "male"
+
+    # 3. Склоняем каждый токен в соответствии с его ролью
     gen_tokens: list[str] = []
     ins_tokens: list[str] = []
-    for tok in tokens:
-        if re.fullmatch(r"[А-ЯЁA-Z]\.?", tok):
+    for i, tok in enumerate(tokens):
+        role = roles.get(i)
+        if role is None:
             gen_tokens.append(tok)
             ins_tokens.append(tok)
-            continue
-        low = tok.lower()
-        if low.endswith(("ов", "ев", "ёв", "ин", "ын")):
-            gen_tokens.append(tok + "а")
-            ins_tokens.append(tok + "ым")
-        elif low.endswith(("ова", "ева", "ёва", "ина", "ына")):
-            gen_tokens.append(tok[:-1] + "ой")
-            ins_tokens.append(tok[:-1] + "ой")
-        elif low.endswith("ич"):
-            gen_tokens.append(tok + "а")
-            ins_tokens.append(tok + "ем")
-        elif low.endswith("на"):
-            gen_tokens.append(tok[:-1] + "ы")
-            ins_tokens.append(tok[:-1] + "ой")
-        elif low.endswith("ий"):
-            gen_tokens.append(tok[:-2] + "ого")
-            ins_tokens.append(tok[:-2] + "им")
-        elif low.endswith("ой"):
-            gen_tokens.append(tok[:-2] + "ого")
-            ins_tokens.append(tok[:-2] + "ым")
-        elif low.endswith("ая"):
-            gen_tokens.append(tok[:-2] + "ой")
-            ins_tokens.append(tok[:-2] + "ой")
-        elif low.endswith("р") or low.endswith("н") or low.endswith("м") or low.endswith("л") or low.endswith("д") or low.endswith("т") or low.endswith("в") or low.endswith("с") or low.endswith("к"):
-            gen_tokens.append(tok + "а")
-            ins_tokens.append(tok + "ом")
+        elif role == "patronymic":
+            g, ins = _decline_patronymic(tok)
+            gen_tokens.append(g)
+            ins_tokens.append(ins)
+        elif role == "first":
+            g, ins = _decline_first_name(tok, gender)
+            gen_tokens.append(g)
+            ins_tokens.append(ins)
         else:
-            gen_tokens.append(tok)
-            ins_tokens.append(tok)
+            g, ins = _decline_surname(tok, gender)
+            gen_tokens.append(g)
+            ins_tokens.append(ins)
 
     return (" ".join(gen_tokens), " ".join(ins_tokens))
 

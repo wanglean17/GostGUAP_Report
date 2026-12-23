@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 from docx import Document
+from docx.enum.table import WD_ALIGN_VERTICAL
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 import pytest
 
@@ -22,6 +24,7 @@ from core.doc_types import (
     CalendarPlanRow,
     DocExtraMeta,
     TeamStudent,
+    decline_fem_adj_gen,
     get_doc_type_spec,
     list_doc_types,
     parse_extra_meta,
@@ -95,13 +98,72 @@ def test_doc_types_registry_and_skeletons() -> None:
     assert DOC_TYPES["essay"].prompt_mode == "express"
 
 
-def test_suggest_student_cases_basic() -> None:
-    gen, ins = suggest_student_cases("Е. В. Авдошин")
-    assert "Авдошина" in gen
-    assert "Авдошиным" in ins
-    gen2, ins2 = suggest_student_cases("Иванова Анна Сергеевна")
-    assert "Ивановой" in gen2
-    assert "Ивановой" in ins2
+def test_suggest_student_cases_and_practice_declensions() -> None:
+    # Полные мужские ФИО
+    assert suggest_student_cases("Авдошин Егор Владимирович") == (
+        "Авдошина Егора Владимировича",
+        "Авдошиным Егором Владимировичем",
+    )
+    assert suggest_student_cases("Кузнецов Дмитрий Андреевич") == (
+        "Кузнецова Дмитрия Андреевича",
+        "Кузнецовым Дмитрием Андреевичем",
+    )
+    assert suggest_student_cases("Петров Сергей Алексеевич") == (
+        "Петрова Сергея Алексеевича",
+        "Петровым Сергеем Алексеевичем",
+    )
+    assert suggest_student_cases("Лебедев Игорь Васильевич") == (
+        "Лебедева Игоря Васильевича",
+        "Лебедевым Игорем Васильевичем",
+    )
+    assert suggest_student_cases("Соколов Илья Дмитриевич") == (
+        "Соколова Ильи Дмитриевича",
+        "Соколовым Ильёй Дмитриевичем",
+    )
+    assert suggest_student_cases("Смирнов Никита Олегович") == (
+        "Смирнова Никиты Олеговича",
+        "Смирновым Никитой Олеговичем",
+    )
+    assert suggest_student_cases("Козловский Олег Павлович") == (
+        "Козловского Олега Павловича",
+        "Козловским Олегом Павловичем",
+    )
+    # Инициалы
+    assert suggest_student_cases("Е. В. Авдошин") == ("Е. В. Авдошина", "Е. В. Авдошиным")
+    # Женские ФИО
+    assert suggest_student_cases("Иванова Анна Сергеевна") == (
+        "Ивановой Анны Сергеевны",
+        "Ивановой Анной Сергеевной",
+    )
+    assert suggest_student_cases("Волкова Мария Игоревна") == (
+        "Волковой Марии Игоревны",
+        "Волковой Марией Игоревной",
+    )
+    assert suggest_student_cases("Сидорова Ольга Дмитриевна") == (
+        "Сидоровой Ольги Дмитриевны",
+        "Сидоровой Ольгой Дмитриевной",
+    )
+    assert suggest_student_cases("Соколова Дарья Ильинична") == (
+        "Соколовой Дарьи Ильиничны",
+        "Соколовой Дарьей Ильиничной",
+    )
+    # Неизменяемые фамилии
+    assert suggest_student_cases("Шевченко Тарас Григорьевич") == (
+        "Шевченко Тараса Григорьевича",
+        "Шевченко Тарасом Григорьевичем",
+    )
+    assert suggest_student_cases("Черных Максим Викторович") == (
+        "Черных Максима Викторовича",
+        "Черных Максимом Викторовичем",
+    )
+
+    # Склонение вида/типа практики (жен. род, род. падеж)
+    assert decline_fem_adj_gen("учебная") == "учебной"
+    assert decline_fem_adj_gen("ознакомительная") == "ознакомительной"
+    assert decline_fem_adj_gen("производственная") == "производственной"
+    assert decline_fem_adj_gen("технологическая") == "технологической"
+    assert decline_fem_adj_gen("преддипломная") == "преддипломной"
+    assert decline_fem_adj_gen("научно-исследовательская работа") == "научно-исследовательской работы"
 
 
 @pytest.mark.parametrize(
@@ -160,6 +222,15 @@ def test_title_generation_all_six_types(doc_type: str) -> None:
 
     if doc_type in ("coursework", "control_work", "essay"):
         assert "КАФЕДРА ВЫЧИСЛИТЕЛЬНЫХ СИСТЕМ И СЕТЕЙ" in text
+        # Все 3 строки шапки строго по центру, без JUSTIFY
+        for hi in range(3):
+            p_hdr = doc.paragraphs[hi]
+            assert p_hdr.alignment == WD_ALIGN_PARAGRAPH.CENTER
+            assert p_hdr.alignment != WD_ALIGN_PARAGRAPH.JUSTIFY
+        # Заголовок, тема и строка «по дисциплине» строго по центру
+        work_tbl = doc.tables[1]
+        for ri in range(3):
+            assert work_tbl.rows[ri].cells[0].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
     if doc_type == "coursework":
         assert "К КУРСОВОМУ ПРОЕКТУ" in text
         assert "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА" in text
@@ -172,6 +243,10 @@ def test_title_generation_all_six_types(doc_type: str) -> None:
         assert "ОТЧЁТ ПО ПРАКТИКЕ" in text
         assert "09.03.03" in text
         assert "Авдошиным Егором Владимировичем" in text
+        # Код направленности (Table 4, Row 4, Col 1) строго по центру и по нижнему краю
+        prof_code_cell = doc.tables[4].rows[4].cells[1]
+        assert prof_code_cell.paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
+        assert prof_code_cell.vertical_alignment == WD_ALIGN_VERTICAL.BOTTOM
 
 
 def test_coursework_team_title_three_students() -> None:
@@ -206,6 +281,25 @@ def test_coursework_team_title_three_students() -> None:
     # 3 студента -> 6 строк (значение + подпись на каждого)
     assert len(doc.tables[2].rows) == 6
 
+    # Компактный бланк задания для команды из 3 студентов: 1 общий заголовок + 1 таблица студентов
+    blank = build_coursework_assignment_document(title, extra)
+    blank_text = _collect_all_text(blank)
+    assert "УНИВЕРСИТЕТАЭРОКОСМИЧЕСКОГО" not in blank_text
+    assert "Задание приняли к исполнению:" in blank_text
+    assert "Исполнитель:" not in blank_text
+    # Таблица руководителя + 1 общая таблица студентов (6 строк на 3 студентов)
+    assert len(blank.tables) == 2
+    assert len(blank.tables[1].rows) == 6
+    # Санкт-Петербург прижат к низу через w:framePr
+    blank_framed = [
+        p
+        for p in blank.paragraphs
+        if "санкт-петербург" in p.text.lower()
+        and p._p.find(qn("w:pPr")) is not None
+        and p._p.find(qn("w:pPr")).find(qn("w:framePr")) is not None
+    ]
+    assert len(blank_framed) == 1
+
 
 def test_practice_assignment_calendar_and_agreed_variants() -> None:
     title = TitleData(
@@ -216,30 +310,38 @@ def test_practice_assignment_calendar_and_agreed_variants() -> None:
         student_name="Е. В. Авдошин",
         year="2026",
     )
-    # 1. Без календарного плана и без внешней организации
+    # 1. Без календарного плана и без внешней организации (issued_date пуста -> дата в подписи пустая, НЕ due_date)
     extra_basic = DocExtraMeta(
         practice_kind="учебная",
         practice_type="ознакомительная",
         student_name_gen="Авдошина Егора Владимировича",
         direction_code="09.03.03",
         direction_name="Прикладная информатика",
+        issued_date="",
         due_date="01.06.2026",
         use_calendar_plan=False,
         has_external_org=False,
     )
     doc_basic = build_practice_assignment_document(title, extra_basic)
     text_basic = _collect_all_text(doc_basic)
+    assert "учебной (ознакомительной) практики" in text_basic
     assert "Авдошина Егора Владимировича" in text_basic
     assert "СОГЛАСОВАНО" not in text_basic
-    assert len(doc_basic.tables) == 0
+    # 2 табличных блока подписей (руководитель + обучающийся), никаких сырых табуляций
+    assert len(doc_basic.tables) == 2
+    student_sig_tbl = doc_basic.tables[1]
+    assert student_sig_tbl.rows[0].cells[0].text.strip() == ""  # due_date не подставляется!
+    assert student_sig_tbl.rows[0].cells[4].text.strip() == "Е. В. Авдошин"
+    assert not any("\t\t" in p.text for p in doc_basic.paragraphs)
 
-    # 2. С календарным планом и внешней организацией
+    # 2. С календарным планом, внешней организацией и заполненной issued_date
     extra_full = DocExtraMeta(
         practice_kind="производственная",
         practice_type="технологическая",
         student_name_gen="Авдошина Егора Владимировича",
         direction_code="09.03.03",
         direction_name="Прикладная информатика",
+        issued_date="02.06.2026",
         due_date="01.07.2026",
         use_calendar_plan=True,
         calendar_plan=[
@@ -253,15 +355,21 @@ def test_practice_assignment_calendar_and_agreed_variants() -> None:
     )
     doc_full = build_practice_assignment_document(title, extra_full)
     text_full = _collect_all_text(doc_full)
+    assert "производственной (технологической) практики" in text_full
     assert "СОГЛАСОВАНО" in text_full
     assert "П. П. Петров" in text_full
-    assert len(doc_full.tables) == 1
+    # 1 таблица календарного плана + 3 табличных блока подписей
+    assert len(doc_full.tables) == 4
     cal_tbl = doc_full.tables[0]
     assert len(cal_tbl.rows) == 4  # 2 строки шапки + 2 этапа
     assert "Срок выполнения" in cal_tbl.cell(0, 2).text
     assert "по плану" in cal_tbl.cell(1, 2).text
     assert "фактически" in cal_tbl.cell(1, 3).text
     assert "Реализация модуля" in text_full
+    # В подписи обучающегося стоит issued_date, а не due_date
+    student_sig_full = doc_full.tables[-1]
+    assert student_sig_full.rows[0].cells[0].text.strip() == "02.06.2026"
+    assert "01.07.2026" not in student_sig_full.rows[0].cells[0].text
 
 
 def test_coursework_embed_order_and_separate_export(tmp_path: Path) -> None:
@@ -310,11 +418,23 @@ def test_coursework_embed_order_and_separate_export(tmp_path: Path) -> None:
     pos_intro = all_text.find("ВВЕДЕНИЕ")
     assert 0 <= pos_title < pos_task < pos_abstract < pos_toc < pos_intro
 
-    # Проверяем, что только один w:framePr остался (на титульнике)
+    # Проверяем, что оба Санкт-Петербург (титульник и встроенное задание) прижаты через w:framePr
+    # и нет отдельного абзаца с явным <w:br w:type="page"/> между титульником и заданием
     frame_count = len(doc.element.body.findall(".//" + qn("w:framePr")))
-    assert frame_count == 1
+    assert frame_count == 2
+    explicit_page_breaks = [
+        br
+        for br in doc.element.body.findall(".//" + qn("w:br"))
+        if br.get(qn("w:type")) == "page"
+    ]
+    assert len(explicit_page_breaks) == 0
+    # Первый абзац встроенного задания начинается через page_break_before
+    first_blank_p = next(
+        p for p in doc.paragraphs if "МИНИСТЕРСТВО НАУКИ" in p.text and p._p.find(qn("w:pPr")) is not None and p._p.find(qn("w:pPr")).find(qn("w:pageBreakBefore")) is not None
+    )
+    assert first_blank_p is not None
 
-    # Режим separate + внешний отзыв для практики
+    # Режим separate + внешний отзыв для практики (все поля заполнены -> нет висящих _____)
     report_out = tmp_path / "Отчёт_Практика.docx"
     extra_sep = DocExtraMeta(
         include_assignment_blank=True,
@@ -325,6 +445,10 @@ def test_coursework_embed_order_and_separate_export(tmp_path: Path) -> None:
         org_supervisor_name="С. С. Сидоров",
         practice_start_date="01.02.2026",
         practice_end_date="01.06.2026",
+        review_characteristic="успешно освоил стек и разработал сервис аналитики",
+        external_org_work_quality="добросовестно, аккуратно и в установленные сроки",
+        external_org_personal_qualities="дисциплинированным, ответственным и исполнительным работником",
+        review_remarks="отсутствуют",
         review_grade="отлично",
     )
     created = export_companion_blanks("internship", title, extra_sep, report_out)
@@ -336,8 +460,23 @@ def test_coursework_embed_order_and_separate_export(tmp_path: Path) -> None:
     rev_text = _collect_all_text(rev_doc)
     assert "АО «АэроПрибор»" in rev_text
     assert "С. С. Сидоров" in rev_text
-    assert "отлично" in rev_text
+    assert "добросовестно, аккуратно и в установленные сроки" in rev_text
+    assert "дисциплинированным, ответственным и исполнительным работником" in rev_text
+    assert "В целом работу обучающегося Е. В. Авдошина можно оценить на отлично." in rev_text
     assert "М.П." in rev_text
+    # Никаких висящих линий подчёркивания при заполненных полях и никаких сырых табуляций
+    assert "_____" not in rev_text
+    assert not any("\t\t" in p.text for p in rev_doc.paragraphs)
+    assert len(rev_doc.tables) == 1
+    assert rev_doc.tables[0].rows[0].cells[0].text.strip() == "Начальник отдела"
+    assert rev_doc.tables[0].rows[0].cells[4].text.strip() == "С. С. Сидоров"
+
+    # Обратная совместимость ключей review_performance / review_qualities
+    compat_meta = parse_extra_meta(
+        {"review_performance": "в срок", "review_qualities": "инициативным"}
+    )
+    assert compat_meta.external_org_work_quality == "в срок"
+    assert compat_meta.external_org_personal_qualities == "инициативным"
 
 
 def test_gostrep_roundtrip_and_legacy_compatibility(tmp_path: Path) -> None:
@@ -481,3 +620,14 @@ def test_validator_contextual_rules_by_doc_type() -> None:
         doc_type="essay",
     )
     assert any("не менее 3" in i.message for i in essay_issues)
+
+    # Для internship с ВВЕДЕНИЕ и ЗАКЛЮЧЕНИЕ (или Выводы) — нет ложных предупреждений
+    for ending in ("## ЗАКЛЮЧЕНИЕ", "## Выводы"):
+        intern_md = f"## ВВЕДЕНИЕ\n\nЦель практики.\n\n## 1 Этап 1\n\nХод работы.\n\n{ending}\n\nИтоги.\n"
+        parsed_intern = parse_markdown(intern_md)
+        intern_issues = validate_report(
+            parsed_intern.document,
+            options=ReportOptions(include_toc=False, include_references=False),
+            doc_type="internship",
+        )
+        assert not any("ВВЕДЕНИЕ" in i.message or "ЗАКЛЮЧЕНИЕ" in i.message for i in intern_issues)

@@ -510,6 +510,7 @@ class MainWindow(QMainWindow):
         )
         self.title_form.presets_updated.connect(self._on_presets_updated)
         self.title_form.data_changed.connect(self._on_title_or_options_changed)
+        self.title_form.work_type_changed.connect(self._on_external_work_type_changed)
         layout.addWidget(self.title_form)
 
         self.profile_hint_bar = QFrame()
@@ -902,6 +903,7 @@ class MainWindow(QMainWindow):
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
         self.prompt_tab.draft_generated.connect(self._on_ai_draft_generated)
         self.prompt_tab.draft_append_requested.connect(self._on_ai_draft_append_requested)
+        self.prompt_tab.work_type_changed.connect(self._on_external_work_type_changed)
         return self.prompt_tab
 
     # ------------------------------------------------------------------
@@ -929,6 +931,20 @@ class MainWindow(QMainWindow):
         new_type = str(self.doc_type_combo.currentData() or "lab")
         self.set_doc_type(new_type, auto_apply_profile=True)
 
+    def _on_external_work_type_changed(self, work_type: str) -> None:
+        """Обратная синхронизация скрытых комбобоксов ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ -> doc_type."""
+        if self._syncing_doc_type:
+            return
+        wt = (work_type or "").strip().upper()
+        if wt.startswith("ПРАКТ"):
+            target = "practice_work"
+        elif wt.startswith("ЛАБ"):
+            target = "lab"
+        else:
+            return
+        if target != self._doc_type:
+            self.set_doc_type(target, auto_apply_profile=True)
+
     def _apply_recommended_profile(self) -> None:
         if not self._recommended_profile_id:
             return
@@ -945,6 +961,7 @@ class MainWindow(QMainWindow):
         auto_apply_profile: bool = True,
     ) -> None:
         spec = get_doc_type_spec(doc_type)
+        prev_type = self._doc_type
         self._doc_type = spec.id
         self._syncing_doc_type = True
         try:
@@ -952,23 +969,27 @@ class MainWindow(QMainWindow):
                 idx = self.doc_type_combo.findData(spec.id)
                 if idx >= 0 and self.doc_type_combo.currentIndex() != idx:
                     self.doc_type_combo.setCurrentIndex(idx)
+
+            if hasattr(self, "title_form"):
+                self.title_form.set_doc_type(spec.id)
+                extra = parse_extra_meta(self.title_form.get_extra_meta())
+                self._extra_meta = extra.to_dict()
+            else:
+                extra = parse_extra_meta(self._extra_meta)
+
+            if hasattr(self, "prompt_tab"):
+                self.prompt_tab.set_doc_type(
+                    spec.id,
+                    coursework_kind=extra.coursework_kind,
+                    practice_kind=extra.practice_kind,
+                    practice_type=extra.practice_type,
+                )
         finally:
             self._syncing_doc_type = False
 
-        if hasattr(self, "title_form"):
-            self.title_form.set_doc_type(spec.id)
-            extra = parse_extra_meta(self.title_form.get_extra_meta())
-            self._extra_meta = extra.to_dict()
-        else:
-            extra = parse_extra_meta(self._extra_meta)
-
-        if hasattr(self, "prompt_tab"):
-            self.prompt_tab.set_doc_type(
-                spec.id,
-                coursework_kind=extra.coursework_kind,
-                practice_kind=extra.practice_kind,
-                practice_type=extra.practice_type,
-            )
+        if prev_type != spec.id and hasattr(self, "build_result_label"):
+            self.build_result_label.clear()
+            self.build_result_label.setVisible(False)
 
         if auto_apply_profile and hasattr(self, "options_widget"):
             opts = self.get_report_options()

@@ -732,16 +732,22 @@ def validate_report(
 
     # Контекстные проверки по типу работы (doc_type)
     if spec.require_intro_and_conclusion:
+        def _heading_norm(b: DocBlock) -> str:
+            return re.sub(r"^[\d.\s]+", "", (b.text or "").strip()).upper()
+
         has_intro = any(
             (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "introduction")
-            or (b.block_type in _HEADINGS and b.text.strip().upper().startswith("ВВЕДЕНИЕ"))
+            or (
+                b.block_type in _HEADINGS
+                and _heading_norm(b).startswith("ВВЕДЕНИЕ")
+            )
             for b in doc.blocks
         )
         has_conclusion = any(
             (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "conclusions")
             or (
                 b.block_type in _HEADINGS
-                and b.text.strip().upper().startswith(("ЗАКЛЮЧЕНИЕ", "ВЫВОДЫ"))
+                and _heading_norm(b).startswith(("ЗАКЛЮЧЕНИЕ", "ВЫВОДЫ", "ВЫВОД"))
             )
             for b in doc.blocks
         )

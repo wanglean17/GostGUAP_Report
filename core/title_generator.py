@@ -7,10 +7,11 @@ from typing import Any, Mapping
 
 from docx import Document
 from docx.document import Document as DocxDocument
+from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Pt, RGBColor
+from docx.shared import Cm, Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
 from core.doc_types import (
@@ -221,6 +222,64 @@ def _unique_row_cells(row) -> list:
     return result
 
 
+def _center_paragraph_clean(paragraph: Paragraph) -> None:
+    """Strictly center a paragraph with zero left/right/first-line indents."""
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    pf = paragraph.paragraph_format
+    pf.left_indent = Cm(0)
+    pf.right_indent = Cm(0)
+    pf.first_line_indent = Cm(0)
+
+
+def _normalize_single_col_work_table(table, width_cm: float = 16.5) -> None:
+    """Align a single-column work title table to the exact text area width (16.5 cm)."""
+    width_twips = str(int(round(width_cm / 2.54 * 1440)))
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tbl_pr = table._tbl.tblPr
+    tbl_w = tbl_pr.find(qn("w:tblW"))
+    if tbl_w is None:
+        tbl_w = OxmlElement("w:tblW")
+        tbl_pr.append(tbl_w)
+    tbl_w.set(qn("w:w"), width_twips)
+    tbl_w.set(qn("w:type"), "dxa")
+
+    tbl_ind = tbl_pr.find(qn("w:tblInd"))
+    if tbl_ind is None:
+        tbl_ind = OxmlElement("w:tblInd")
+        tbl_pr.append(tbl_ind)
+    tbl_ind.set(qn("w:w"), "0")
+    tbl_ind.set(qn("w:type"), "dxa")
+
+    tbl_layout = tbl_pr.find(qn("w:tblLayout"))
+    if tbl_layout is None:
+        tbl_layout = OxmlElement("w:tblLayout")
+        tbl_pr.append(tbl_layout)
+    tbl_layout.set(qn("w:type"), "fixed")
+
+    tbl_grid = table._tbl.find(qn("w:tblGrid"))
+    if tbl_grid is not None:
+        for ch in list(tbl_grid):
+            tbl_grid.remove(ch)
+        gc = OxmlElement("w:gridCol")
+        gc.set(qn("w:w"), width_twips)
+        tbl_grid.append(gc)
+
+    for row in table.rows:
+        for cell in _unique_row_cells(row):
+            tc_pr = cell._tc.get_or_add_tcPr()
+            tc_w = tc_pr.find(qn("w:tcW"))
+            if tc_w is None:
+                tc_w = OxmlElement("w:tcW")
+                tc_pr.append(tc_w)
+            tc_w.set(qn("w:w"), width_twips)
+            tc_w.set(qn("w:type"), "dxa")
+            tc_mar = tc_pr.find(qn("w:tcMar"))
+            if tc_mar is not None:
+                tc_pr.remove(tc_mar)
+            for p in cell.paragraphs:
+                _center_paragraph_clean(p)
+
+
 def _fill_guap_classic_extended_title(
     doc: DocxDocument,
     title: TitleData,
@@ -230,6 +289,18 @@ def _fill_guap_classic_extended_title(
     """Заполнить очищенные шаблоны ``kurs_title.docx``, ``kontr_title.docx``, ``ref_title.docx``."""
     _remove_leading_empty_paragraphs(doc)
 
+    # 0. Выравнивание всех 3 строк официальной шапки ГУАП строго по центру без JUSTIFY/склеек
+    header_texts = (
+        "МИНИСТЕРСТВО НАУКИ И ВЫСШЕГО ОБРАЗОВАНИЯ РОССИЙСКОЙ ФЕДЕРАЦИИ",
+        "федеральное государственное автономное образовательное учреждение высшего образования",
+        "«САНКТ-ПЕТЕРБУРГСКИЙ ГОСУДАРСТВЕННЫЙ УНИВЕРСИТЕТ \nАЭРОКОСМИЧЕСКОГО ПРИБОРОСТРОЕНИЯ»",
+    )
+    for idx, h_text in enumerate(header_texts):
+        if idx < len(doc.paragraphs):
+            p_hdr = doc.paragraphs[idx]
+            _set_paragraph_text_preserving_style(p_hdr, h_text)
+            _center_paragraph_clean(p_hdr)
+
     # 1. Кафедра (гибкая: номер или полное текстовое название)
     dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 3)
     if dept_para is not None:
@@ -237,6 +308,7 @@ def _fill_guap_classic_extended_title(
             dept_para,
             format_department_heading(title.department, extra),
         )
+        _center_paragraph_clean(dept_para)
 
     # 2. Руководитель / преподаватель (Table 0)
     if doc.tables:
@@ -247,12 +319,13 @@ def _fill_guap_classic_extended_title(
     # 3. Заголовок работы, тема и дисциплина (Table 1)
     if len(doc.tables) > 1:
         work_tbl = doc.tables[1]
+        _normalize_single_col_work_table(work_tbl, width_cm=16.5)
         if doc_type_id == "coursework":
             is_project = extra.coursework_kind == "project"
             work_hdr = (
-                "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА\nК КУРСОВОМУ ПРОЕКТУ"
+                "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА \nК КУРСОВОМУ ПРОЕКТУ"
                 if is_project
-                else "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА\nК КУРСОВОЙ РАБОТЕ"
+                else "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА \nК КУРСОВОЙ РАБОТЕ"
             )
             _set_cell_text_preserving_style(work_tbl.rows[0].cells[0], work_hdr)
         elif doc_type_id == "control_work":
@@ -267,6 +340,10 @@ def _fill_guap_classic_extended_title(
         course_name = title.course_name.strip()
         course_text = f"{course_label} {course_name}" if course_name else course_label
         _set_cell_text_preserving_style(work_tbl.rows[2].cells[0], course_text)
+
+        for ri in range(min(3, len(work_tbl.rows))):
+            for p in work_tbl.rows[ri].cells[0].paragraphs:
+                _center_paragraph_clean(p)
 
     # 4. Студент (одиночный) или команда студентов (2+ человек для курсовой)
     if len(doc.tables) > 2:
@@ -356,10 +433,22 @@ def _fill_practice_title(
     # Направление и направленность (Table 4)
     if len(doc.tables) > 4:
         t4 = doc.tables[4]
-        _set_cell_text_preserving_style(t4.rows[0].cells[1], extra.direction_code.strip())
-        _set_cell_text_preserving_style(t4.rows[0].cells[3], extra.direction_name.strip())
-        _set_cell_text_preserving_style(t4.rows[4].cells[1], extra.profile_code.strip())
-        _set_cell_text_preserving_style(t4.rows[4].cells[3], extra.profile_name.strip())
+        dir_code_cell = t4.rows[0].cells[1]
+        dir_name_cell = t4.rows[0].cells[3]
+        prof_code_cell = t4.rows[4].cells[1]
+        prof_name_cell = t4.rows[4].cells[3]
+
+        _set_cell_text_preserving_style(dir_code_cell, extra.direction_code.strip())
+        _set_cell_text_preserving_style(dir_name_cell, extra.direction_name.strip())
+        _set_cell_text_preserving_style(prof_code_cell, extra.profile_code.strip())
+        _set_cell_text_preserving_style(prof_name_cell, extra.profile_name.strip())
+
+        for code_cell in (dir_code_cell, prof_code_cell):
+            code_cell.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+            for p in code_cell.paragraphs:
+                _center_paragraph_clean(p)
+        for name_cell in (dir_name_cell, prof_name_cell):
+            name_cell.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
 
     # Обучающийся группы № (Table 5)
     if len(doc.tables) > 5:
