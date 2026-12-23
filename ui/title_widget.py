@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -33,10 +34,13 @@ from core.doc_types import (
     CalendarPlanRow,
     DocExtraMeta,
     TeamStudent,
+    VkrConsultant,
     default_calendar_plan_rows,
     get_doc_type_spec,
     parse_extra_meta,
+    resolve_vkr_reviewer_enabled,
     suggest_student_cases,
+    suggest_student_cases_dict,
 )
 
 from core.models import (
@@ -61,6 +65,13 @@ from core.profiles import ProfileManager
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore, load_presets, save_presets
 
 
+def _mark_transparent(widget: QWidget) -> QWidget:
+    """Точечно пометить вложенный контейнер внутри QGroupBox как прозрачный (без чёрной подложки)."""
+    widget.setProperty("transparentContainer", True)
+    widget.setAutoFillBackground(False)
+    return widget
+
+
 class TitleFormWidget(QWidget):
     """Форма редактирования всех полей титульного листа (AGENTS.md §3.10)."""
 
@@ -72,6 +83,7 @@ class TitleFormWidget(QWidget):
         self,
         presets: PresetsStore | None = None,
         presets_path: Path | str = DEFAULT_PRESETS_PATH,
+        title_only_mode: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -79,6 +91,8 @@ class TitleFormWidget(QWidget):
         self._presets = presets if presets is not None else load_presets(self._presets_path)
         self._title_hints: dict[str, str] = {}
         self._doc_type: str = "lab"
+        self._title_only_mode: bool = bool(title_only_mode)
+        self._vkr_reviewer_override: bool | None = None
         self._updating = False
 
         self._build_ui()
@@ -129,7 +143,7 @@ class TitleFormWidget(QWidget):
         self.work_number_edit.setFixedWidth(80)
         type_num_row.addWidget(self.work_number_edit)
         type_num_row.addStretch(1)
-        self.work_type_row_widget = QWidget()
+        self.work_type_row_widget = _mark_transparent(QWidget())
         self.work_type_row_widget.setLayout(type_num_row)
         work_form.addRow(self.work_type_num_label, self.work_type_row_widget)
 
@@ -154,7 +168,7 @@ class TitleFormWidget(QWidget):
         self.save_course_btn.clicked.connect(self._save_course_preset)
         course_preset_row.addWidget(self.course_preset_combo, 1)
         course_preset_row.addWidget(self.save_course_btn)
-        self.course_preset_row_widget = QWidget()
+        self.course_preset_row_widget = _mark_transparent(QWidget())
         self.course_preset_row_widget.setLayout(course_preset_row)
         self.course_preset_label = QLabel("Пресет дисциплины:")
         work_form.addRow(self.course_preset_label, self.course_preset_row_widget)
@@ -169,7 +183,7 @@ class TitleFormWidget(QWidget):
         self.course_name_edit.setPlaceholderText("Название дисциплины (без кавычек «»)")
         course_row.addWidget(self.course_label_combo)
         course_row.addWidget(self.course_name_edit, 1)
-        self.course_row_widget = QWidget()
+        self.course_row_widget = _mark_transparent(QWidget())
         self.course_row_widget.setLayout(course_row)
         self.course_row_label = QLabel("Дисциплина / курс:")
         work_form.addRow(self.course_row_label, self.course_row_widget)
@@ -192,7 +206,7 @@ class TitleFormWidget(QWidget):
         self.department_edit = QLineEdit("41")
         self.department_edit.setPlaceholderText("41")
         self.department_edit.setFixedWidth(80)
-        self._dept_spacer = QWidget()
+        self._dept_spacer = _mark_transparent(QWidget())
         self._dept_spacer.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Preferred,
@@ -292,13 +306,15 @@ class TitleFormWidget(QWidget):
         team_layout.addLayout(team_btns)
         root.addWidget(self.team_group)
 
-        # 5. Реквизиты отчёта по практике (только для internship)
+        # 5. Реквизиты отчёта по практике / направления и падежей ФИО (internship + VKR)
         self.practice_group = QGroupBox("Параметры практики и направления подготовки")
         prac_form = QFormLayout(self.practice_group)
+        self._prac_form = prac_form
         prac_form.setSpacing(8)
 
         prac_kind_row = QHBoxLayout()
         prac_kind_row.setSpacing(8)
+        prac_kind_row.setContentsMargins(0, 0, 0, 0)
         self.practice_kind_combo = QComboBox()
         self.practice_kind_combo.setEditable(True)
         self.practice_kind_combo.addItems(list(PRACTICE_KINDS))
@@ -308,7 +324,10 @@ class TitleFormWidget(QWidget):
         prac_kind_row.addWidget(self.practice_kind_combo, 1)
         prac_kind_row.addWidget(QLabel("Тип:"))
         prac_kind_row.addWidget(self.practice_type_combo, 1)
-        prac_form.addRow("Вид практики:", prac_kind_row)
+        self.practice_kind_row_widget = _mark_transparent(QWidget())
+        self.practice_kind_row_widget.setLayout(prac_kind_row)
+        self.practice_kind_label = QLabel("Вид практики:")
+        prac_form.addRow(self.practice_kind_label, self.practice_kind_row_widget)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
@@ -319,7 +338,8 @@ class TitleFormWidget(QWidget):
         self.direction_name_edit.setPlaceholderText("Прикладная информатика")
         dir_row.addWidget(self.direction_code_edit)
         dir_row.addWidget(self.direction_name_edit, 1)
-        prac_form.addRow("Направление подготовки:", dir_row)
+        self.direction_row_label = QLabel("Направление подготовки:")
+        prac_form.addRow(self.direction_row_label, dir_row)
 
         prof_row = QHBoxLayout()
         prof_row.setSpacing(6)
@@ -332,9 +352,15 @@ class TitleFormWidget(QWidget):
         prof_row.addWidget(self.profile_name_edit, 1)
         prac_form.addRow("Направленность:", prof_row)
 
+        self.student_name_gen_label = QLabel("ФИО (род. падеж):")
         self.student_name_gen_edit = QLineEdit()
         self.student_name_gen_edit.setPlaceholderText("Иванова Ивана Ивановича (для индивидуального задания)")
-        prac_form.addRow("ФИО (род. падеж):", self.student_name_gen_edit)
+        prac_form.addRow(self.student_name_gen_label, self.student_name_gen_edit)
+
+        self.student_fio_dative_label = QLabel("ФИО (дат. падеж):")
+        self.student_fio_dative_edit = QLineEdit()
+        self.student_fio_dative_edit.setPlaceholderText("Иванову Ивану Ивановичу (для задания на ВКР)")
+        prac_form.addRow(self.student_fio_dative_label, self.student_fio_dative_edit)
 
         ins_row = QHBoxLayout()
         ins_row.setSpacing(6)
@@ -346,6 +372,62 @@ class TitleFormWidget(QWidget):
         ins_row.addWidget(self.suggest_cases_btn)
         prac_form.addRow("ФИО (твор. падеж):", ins_row)
         root.addWidget(self.practice_group)
+
+        # 5B. Зав. кафедрой и приказ ГУАП (только для ВКР)
+        self.vkr_header_group = QGroupBox("Зав. кафедрой и приказ ГУАП (ВКР)")
+        vh_form = QFormLayout(self.vkr_header_group)
+        self._vkr_header_form = vh_form
+        vh_form.setSpacing(8)
+        self.head_of_dept_pos_edit = QLineEdit()
+        self.head_of_dept_pos_edit.setPlaceholderText("проф., д-р техн. наук")
+        vh_form.addRow("Должность зав. кафедрой:", self.head_of_dept_pos_edit)
+        self.head_of_dept_name_edit = QLineEdit()
+        self.head_of_dept_name_edit.setPlaceholderText("И. О. Фамилия")
+        vh_form.addRow("ФИО зав. кафедрой:", self.head_of_dept_name_edit)
+
+        order_row = QHBoxLayout()
+        order_row.setSpacing(8)
+        order_row.setContentsMargins(0, 0, 0, 0)
+        self.order_date_edit = QLineEdit()
+        self.order_date_edit.setPlaceholderText("15 мая 2026 г.")
+        self.order_number_edit = QLineEdit()
+        self.order_number_edit.setPlaceholderText("05-123/26")
+        self.order_number_edit.setMaximumWidth(150)
+        order_row.addWidget(self.order_date_edit, 1)
+        order_row.addWidget(QLabel("№"))
+        order_row.addWidget(self.order_number_edit)
+        self.vkr_order_row_widget = _mark_transparent(QWidget())
+        self.vkr_order_row_widget.setLayout(order_row)
+        self.vkr_order_row_label = QLabel("Приказ ГУАП от:")
+        vh_form.addRow(self.vkr_order_row_label, self.vkr_order_row_widget)
+        root.addWidget(self.vkr_header_group)
+
+        # 5C. Консультанты (только для ДР/ДП специалиста)
+        self.vkr_consultants_group = QGroupBox("Консультанты ВКР (специалитет)")
+        cons_layout = QVBoxLayout(self.vkr_consultants_group)
+        cons_layout.setSpacing(6)
+        self.vkr_consultants_table = QTableWidget(0, 3)
+        self.vkr_consultants_table.setHorizontalHeaderLabels(["Раздел / роль", "Должность, ст., звание", "И. О. Фамилия"])
+        chdr = self.vkr_consultants_table.horizontalHeader()
+        chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.vkr_consultants_table.verticalHeader().setVisible(False)
+        self.vkr_consultants_table.setMinimumHeight(105)
+        self.vkr_consultants_table.setMaximumHeight(150)
+        self.vkr_consultants_table.itemChanged.connect(self._emit_changed)
+        cons_layout.addWidget(self.vkr_consultants_table)
+
+        cons_btns = QHBoxLayout()
+        self.add_cons_btn = QPushButton("+ Добавить консультанта")
+        self.add_cons_btn.clicked.connect(self._add_consultant_row)
+        self.remove_cons_btn = QPushButton("− Удалить выбранного")
+        self.remove_cons_btn.clicked.connect(self._remove_consultant_row)
+        cons_btns.addWidget(self.add_cons_btn)
+        cons_btns.addWidget(self.remove_cons_btn)
+        cons_btns.addStretch(1)
+        cons_layout.addLayout(cons_btns)
+        root.addWidget(self.vkr_consultants_group)
 
         # 6. Бланк задания (для coursework и internship)
         self.assignment_group = QGroupBox("Бланк задания")
@@ -373,20 +455,81 @@ class TitleFormWidget(QWidget):
         self.due_date_edit.setPlaceholderText("Например: «01» июня 2026 г.")
         asg_form.addRow("Срок сдачи:", self.due_date_edit)
 
+        self.initial_data_label = QLabel("Исходные данные:")
         self.initial_data_edit = QPlainTextEdit()
         self.initial_data_edit.setPlaceholderText("Исходные данные к заданию...")
         self.initial_data_edit.setMaximumHeight(64)
-        asg_form.addRow("Исходные данные:", self.initial_data_edit)
+        asg_form.addRow(self.initial_data_label, self.initial_data_edit)
 
         self.task_sections_label = QLabel("Перечень разделов:")
         self.task_sections_edit = QPlainTextEdit()
         self.task_sections_edit.setPlaceholderText("1) Введение;\n2) Анализ предметной области;\n...")
         self.task_sections_edit.setMaximumHeight(68)
         asg_form.addRow(self.task_sections_label, self.task_sections_edit)
+        self._asg_form = asg_form
         asg_layout.addLayout(asg_form)
 
+        # Поля задания ВКР (bak / mag)
+        self.vkr_simple_asg_widget = _mark_transparent(QWidget())
+        vsa_form = QFormLayout(self.vkr_simple_asg_widget)
+        vsa_form.setContentsMargins(0, 4, 0, 0)
+        vsa_form.setSpacing(6)
+        self.vkr_goal_edit = QPlainTextEdit()
+        self.vkr_goal_edit.setPlaceholderText("Цель работы / исследования...")
+        self.vkr_goal_edit.setMaximumHeight(56)
+        vsa_form.addRow("Цель:", self.vkr_goal_edit)
+        self.vkr_tasks_edit = QPlainTextEdit()
+        self.vkr_tasks_edit.setPlaceholderText("Задачи, подлежащие решению...")
+        self.vkr_tasks_edit.setMaximumHeight(64)
+        vsa_form.addRow("Задачи:", self.vkr_tasks_edit)
+        self.vkr_contents_edit = QPlainTextEdit()
+        self.vkr_contents_edit.setPlaceholderText("Основные разделы пояснительной записки...")
+        self.vkr_contents_edit.setMaximumHeight(68)
+        vsa_form.addRow("Содержание:", self.vkr_contents_edit)
+        asg_layout.addWidget(self.vkr_simple_asg_widget)
+
+        # Поля задания ВКР (spec_dr / spec_dp)
+        self.vkr_spec_asg_widget = _mark_transparent(QWidget())
+        vsp_form = QFormLayout(self.vkr_spec_asg_widget)
+        self._vkr_spec_form = vsp_form
+        vsp_form.setContentsMargins(0, 4, 0, 0)
+        vsp_form.setSpacing(6)
+        self.vkr_spec_initial_data_edit = QPlainTextEdit()
+        self.vkr_spec_initial_data_edit.setPlaceholderText("1. Основные исходные данные...")
+        self.vkr_spec_initial_data_edit.setMaximumHeight(52)
+        vsp_form.addRow("1. Исходные данные:", self.vkr_spec_initial_data_edit)
+        self.vkr_spec_sections_edit = QPlainTextEdit()
+        self.vkr_spec_sections_edit.setPlaceholderText("2. Перечень и содержание обязательных разделов...")
+        self.vkr_spec_sections_edit.setMaximumHeight(52)
+        vsp_form.addRow("2. Разделы:", self.vkr_spec_sections_edit)
+        self.vkr_spec_bib_search_edit = QPlainTextEdit()
+        self.vkr_spec_bib_search_edit.setPlaceholderText("3. Задание на научно-библиографический поиск...")
+        self.vkr_spec_bib_search_edit.setMaximumHeight(48)
+        vsp_form.addRow("3. Библ. поиск:", self.vkr_spec_bib_search_edit)
+        self.vkr_spec_design_tech_label = QLabel("4. Конструир. и техн.:")
+        self.vkr_spec_design_tech_edit = QPlainTextEdit()
+        self.vkr_spec_design_tech_edit.setPlaceholderText("4. Задачи конструирования и технологии (для ДП)...")
+        self.vkr_spec_design_tech_edit.setMaximumHeight(48)
+        vsp_form.addRow(self.vkr_spec_design_tech_label, self.vkr_spec_design_tech_edit)
+        self.vkr_spec_economics_label = QLabel("Экономика:")
+        self.vkr_spec_economics_edit = QPlainTextEdit()
+        self.vkr_spec_economics_edit.setPlaceholderText("Задачи по разделу экономики и организации производства...")
+        self.vkr_spec_economics_edit.setMaximumHeight(48)
+        vsp_form.addRow(self.vkr_spec_economics_label, self.vkr_spec_economics_edit)
+        self.vkr_spec_safety_label = QLabel("Охрана труда:")
+        self.vkr_spec_safety_edit = QPlainTextEdit()
+        self.vkr_spec_safety_edit.setPlaceholderText("Задачи по разделу охраны труда и окружающей среды...")
+        self.vkr_spec_safety_edit.setMaximumHeight(48)
+        vsp_form.addRow(self.vkr_spec_safety_label, self.vkr_spec_safety_edit)
+        self.vkr_spec_drawings_label = QLabel("Чертежи и плакаты:")
+        self.vkr_spec_drawings_edit = QPlainTextEdit()
+        self.vkr_spec_drawings_edit.setPlaceholderText("Перечень обязательных чертежей и плакатов...")
+        self.vkr_spec_drawings_edit.setMaximumHeight(48)
+        vsp_form.addRow(self.vkr_spec_drawings_label, self.vkr_spec_drawings_edit)
+        asg_layout.addWidget(self.vkr_spec_asg_widget)
+
         # Календарный план (только для internship)
-        self.calendar_section = QWidget()
+        self.calendar_section = _mark_transparent(QWidget())
         cal_layout = QVBoxLayout(self.calendar_section)
         cal_layout.setContentsMargins(0, 4, 0, 0)
         cal_layout.setSpacing(6)
@@ -433,7 +576,7 @@ class TitleFormWidget(QWidget):
         )
         ext_layout.addWidget(self.has_external_org_check)
 
-        self.external_org_fields = QWidget()
+        self.external_org_fields = _mark_transparent(QWidget())
         ext_form = QFormLayout(self.external_org_fields)
         ext_form.setContentsMargins(4, 8, 4, 4)
         ext_form.setHorizontalSpacing(12)
@@ -495,6 +638,109 @@ class TitleFormWidget(QWidget):
         ext_layout.addWidget(self.external_org_fields)
         root.addWidget(self.external_org_group)
 
+        # 8. Сопроводительные документы ВКР (Отзыв руководителя + Рецензия) — компактные мини-вкладки
+        self.vkr_companions_group = QGroupBox("Сопроводительные документы ВКР (Отзыв и Рецензия)")
+        vc_layout = QVBoxLayout(self.vkr_companions_group)
+        vc_layout.setContentsMargins(10, 12, 10, 10)
+        self.vkr_companions_tabs = QTabWidget()
+
+        # Вкладка 1: Отзыв руководителя (otz_2.docx)
+        sup_tab = _mark_transparent(QWidget())
+        sup_layout = QVBoxLayout(sup_tab)
+        sup_layout.setContentsMargins(8, 8, 8, 8)
+        sup_layout.setSpacing(6)
+        self.include_vkr_sup_review_check = QCheckBox("Формировать Отзыв руководителя (_Отзыв_руководителя.docx)")
+        self.include_vkr_sup_review_check.setChecked(True)
+        sup_layout.addWidget(self.include_vkr_sup_review_check)
+
+        sup_form = QFormLayout()
+        sup_form.setSpacing(6)
+        anti_row = QHBoxLayout()
+        anti_row.setSpacing(6)
+        anti_row.setContentsMargins(0, 0, 0, 0)
+        self.antiplagiat_system_edit = QLineEdit("Антиплагиат.ВУЗ")
+        self.antiplagiat_system_edit.setPlaceholderText("Антиплагиат.ВУЗ")
+        self.antiplagiat_date_edit = QLineEdit()
+        self.antiplagiat_date_edit.setPlaceholderText("«10» июня 2026 г.")
+        self.antiplagiat_date_edit.setMaximumWidth(155)
+        self.antiplagiat_percent_edit = QLineEdit()
+        self.antiplagiat_percent_edit.setPlaceholderText("84")
+        self.antiplagiat_percent_edit.setMaximumWidth(64)
+        anti_row.addWidget(self.antiplagiat_system_edit, 1)
+        anti_row.addWidget(QLabel("Дата:"))
+        anti_row.addWidget(self.antiplagiat_date_edit)
+        anti_row.addWidget(QLabel("Ориг. %:"))
+        anti_row.addWidget(self.antiplagiat_percent_edit)
+        anti_wrap = _mark_transparent(QWidget())
+        anti_wrap.setLayout(anti_row)
+        sup_form.addRow("Антиплагиат:", anti_wrap)
+
+        def _pte(ph: str, h: int = 46) -> QPlainTextEdit:
+            w = QPlainTextEdit()
+            w.setPlaceholderText(ph)
+            w.setMaximumHeight(h)
+            return w
+
+        self.vkr_sup_actuality_edit = _pte("Оставьте пустым для чистого бланка под заполнение...")
+        sup_form.addRow("1. Актуальность и новизна:", self.vkr_sup_actuality_edit)
+        self.vkr_sup_goal_tasks_edit = _pte("Оценка формулировки цели и задач работы...")
+        sup_form.addRow("2. Цель и задачи:", self.vkr_sup_goal_tasks_edit)
+        self.vkr_sup_overall_eval_edit = _pte("Общая оценка, основные достоинства и недостатки...")
+        sup_form.addRow("3. Общая оценка:", self.vkr_sup_overall_eval_edit)
+        self.vkr_sup_independence_edit = _pte("Степень самостоятельности и способности к исследованию...")
+        sup_form.addRow("4. Самостоятельность:", self.vkr_sup_independence_edit)
+        self.vkr_sup_literacy_edit = _pte("Грамотность изложения и соответствие ГОСТ...")
+        sup_form.addRow("5. Грамотность / ГОСТ:", self.vkr_sup_literacy_edit)
+        self.vkr_sup_activity_edit = _pte("Добросовестность, ответственность, аккуратность...")
+        sup_form.addRow("6. Деятельность студента:", self.vkr_sup_activity_edit)
+        self.vkr_sup_conclusion_edit = _pte("Рекомендуемая оценка и допуск к защите...")
+        sup_form.addRow("7. Общий вывод:", self.vkr_sup_conclusion_edit)
+        sup_layout.addLayout(sup_form)
+        self.vkr_companions_tabs.addTab(sup_tab, "Отзыв руководителя")
+
+        # Вкладка 2: Рецензия (rec.docx)
+        rec_tab = _mark_transparent(QWidget())
+        rec_layout = QVBoxLayout(rec_tab)
+        rec_layout.setContentsMargins(8, 8, 8, 8)
+        rec_layout.setSpacing(6)
+        self.include_vkr_reviewer_check = QCheckBox("Формировать Рецензию (_Рецензия.docx)")
+        self.include_vkr_reviewer_check.setChecked(False)
+        rec_layout.addWidget(self.include_vkr_reviewer_check)
+
+        rec_form = QFormLayout()
+        rec_form.setSpacing(6)
+        rev_row = QHBoxLayout()
+        rev_row.setSpacing(6)
+        rev_row.setContentsMargins(0, 0, 0, 0)
+        self.reviewer_pos_edit = QLineEdit()
+        self.reviewer_pos_edit.setPlaceholderText("Должность, уч. степень, звание, место работы")
+        self.reviewer_name_edit = QLineEdit()
+        self.reviewer_name_edit.setPlaceholderText("И. О. Фамилия")
+        self.reviewer_name_edit.setMaximumWidth(180)
+        rev_row.addWidget(self.reviewer_pos_edit, 1)
+        rev_row.addWidget(self.reviewer_name_edit)
+        rev_wrap = _mark_transparent(QWidget())
+        rev_wrap.setLayout(rev_row)
+        rec_form.addRow("Рецензент:", rev_wrap)
+
+        self.vkr_rec_actuality_edit = _pte("Актуальность темы исследования (пусто — под ручное заполнение)...")
+        rec_form.addRow("1. Актуальность:", self.vkr_rec_actuality_edit)
+        self.vkr_rec_structure_edit = _pte("Краткая характеристика структуры работы и разделов...")
+        rec_form.addRow("2. Структура работы:", self.vkr_rec_structure_edit)
+        self.vkr_rec_strengths_edit = _pte("Достоинства работы...")
+        rec_form.addRow("3. Достоинства:", self.vkr_rec_strengths_edit)
+        self.vkr_rec_weaknesses_edit = _pte("Недостатки по содержанию и оформлению...")
+        rec_form.addRow("4. Недостатки:", self.vkr_rec_weaknesses_edit)
+        self.vkr_rec_conclusion_edit = _pte("Общий вывод о соответствии требованиям...")
+        rec_form.addRow("5. Общий вывод:", self.vkr_rec_conclusion_edit)
+        self.vkr_rec_grade_edit = _pte("Мнение рецензента об оценке работы...", h=40)
+        rec_form.addRow("6. Мнение об оценке:", self.vkr_rec_grade_edit)
+        rec_layout.addLayout(rec_form)
+        self.vkr_companions_tabs.addTab(rec_tab, "Рецензия")
+
+        vc_layout.addWidget(self.vkr_companions_tabs)
+        root.addWidget(self.vkr_companions_group)
+
         # Подключение сигналов изменения
         for edit in (
             self.work_number_edit,
@@ -522,10 +768,47 @@ class TitleFormWidget(QWidget):
             self.external_org_work_quality_edit,
             self.external_org_personal_qualities_edit,
             self.review_remarks_edit,
+            self.student_fio_dative_edit,
+            self.head_of_dept_pos_edit,
+            self.head_of_dept_name_edit,
+            self.order_date_edit,
+            self.order_number_edit,
+            self.antiplagiat_system_edit,
+            self.antiplagiat_date_edit,
+            self.antiplagiat_percent_edit,
+            self.reviewer_pos_edit,
+            self.reviewer_name_edit,
         ):
             edit.textChanged.connect(self._emit_changed)
 
-        for pte in (self.initial_data_edit, self.task_sections_edit, self.review_characteristic_edit):
+        for pte in (
+            self.initial_data_edit,
+            self.task_sections_edit,
+            self.review_characteristic_edit,
+            self.vkr_goal_edit,
+            self.vkr_tasks_edit,
+            self.vkr_contents_edit,
+            self.vkr_spec_initial_data_edit,
+            self.vkr_spec_sections_edit,
+            self.vkr_spec_bib_search_edit,
+            self.vkr_spec_design_tech_edit,
+            self.vkr_spec_economics_edit,
+            self.vkr_spec_safety_edit,
+            self.vkr_spec_drawings_edit,
+            self.vkr_sup_actuality_edit,
+            self.vkr_sup_goal_tasks_edit,
+            self.vkr_sup_overall_eval_edit,
+            self.vkr_sup_independence_edit,
+            self.vkr_sup_literacy_edit,
+            self.vkr_sup_activity_edit,
+            self.vkr_sup_conclusion_edit,
+            self.vkr_rec_actuality_edit,
+            self.vkr_rec_structure_edit,
+            self.vkr_rec_strengths_edit,
+            self.vkr_rec_weaknesses_edit,
+            self.vkr_rec_conclusion_edit,
+            self.vkr_rec_grade_edit,
+        ):
             pte.textChanged.connect(self._emit_changed)
 
         self.work_type_combo.currentTextChanged.connect(self._on_work_type_combo_changed)
@@ -542,9 +825,13 @@ class TitleFormWidget(QWidget):
         self.include_assignment_check.toggled.connect(self._sync_assignment_controls)
         self.use_calendar_plan_check.toggled.connect(self._sync_calendar_controls)
         self.has_external_org_check.toggled.connect(self._sync_external_org_controls)
+        self.include_vkr_sup_review_check.toggled.connect(self._sync_vkr_sup_controls)
+        self.include_vkr_reviewer_check.toggled.connect(self._on_vkr_reviewer_toggled)
         self._sync_assignment_controls(True)
         self._sync_calendar_controls(False)
         self._sync_external_org_controls(False)
+        self._sync_vkr_sup_controls(True)
+        self._sync_vkr_rev_controls(False)
 
     def _emit_changed(self) -> None:
         if not self._updating:
@@ -809,6 +1096,8 @@ class TitleFormWidget(QWidget):
             self.work_title_label.setText("Тема индивидуального задания:")
         elif spec.id == "essay":
             self.work_title_label.setText("Тема реферата:")
+        elif spec.is_vkr:
+            self.work_title_label.setText("Тема ВКР:")
         else:
             self.work_title_label.setText("Название работы:")
 
@@ -817,15 +1106,96 @@ class TitleFormWidget(QWidget):
         self.department_mode_combo.setVisible(spec.show_flexible_department)
         self._sync_department_mode_widgets()
 
-        self.team_group.setVisible(spec.supports_team_authors)
-        self.practice_group.setVisible(spec.show_practice_fields)
-        self.assignment_group.setVisible(spec.has_assignment_blank)
-        self.issued_date_label.setVisible(spec.has_assignment_blank)
-        self.issued_date_edit.setVisible(spec.has_assignment_blank)
+        # Командный состав скрыт для всех 4 типов ВКР
+        self.team_group.setVisible(spec.supports_team_authors and not spec.is_vkr)
+
+        # Общий блок направления / специальности и падежей ФИО (internship + VKR)
+        show_dir_block = spec.show_practice_fields or spec.is_vkr
+        self.practice_group.setVisible(show_dir_block)
+        if spec.is_vkr:
+            self.practice_group.setTitle(
+                "Специальность, направленность и падежи ФИО (ВКР)"
+                if spec.vkr_degree_level == "specialist"
+                else "Направление подготовки, направленность и падежи ФИО (ВКР)"
+            )
+            self.direction_row_label.setText(
+                "Специальность:" if spec.vkr_degree_level == "specialist" else "Направление подготовки:"
+            )
+        else:
+            self.practice_group.setTitle("Параметры практики и направления подготовки")
+            self.direction_row_label.setText("Направление подготовки:")
+
+        self._prac_form.setRowVisible(self.practice_kind_row_widget, spec.show_practice_fields)
+        self.practice_kind_label.setVisible(spec.show_practice_fields)
+        self.practice_kind_row_widget.setVisible(spec.show_practice_fields)
+        self._prac_form.setRowVisible(self.student_name_gen_edit, spec.show_practice_fields)
+        self.student_name_gen_label.setVisible(spec.show_practice_fields)
+        self.student_name_gen_edit.setVisible(spec.show_practice_fields)
+        show_dat = spec.is_vkr and not self._title_only_mode
+        self._prac_form.setRowVisible(self.student_fio_dative_edit, show_dat)
+        self.student_fio_dative_label.setVisible(show_dat)
+        self.student_fio_dative_edit.setVisible(show_dat)
+
+        # Зав. кафедрой и приказ ГУАП (только ВКР; строка приказа скрыта в окне отдельного титульника)
+        self.vkr_header_group.setVisible(spec.is_vkr)
+        show_order = spec.is_vkr and not self._title_only_mode
+        self._vkr_header_form.setRowVisible(self.vkr_order_row_widget, show_order)
+        self.vkr_order_row_label.setVisible(show_order)
+        self.vkr_order_row_widget.setVisible(show_order)
+
+        # Консультанты (только ДР / ДП специалиста)
+        self.vkr_consultants_group.setVisible(spec.has_consultants)
+        if spec.has_consultants and self.vkr_consultants_table.rowCount() < spec.vkr_consultants_default_count:
+            all_blank_people = all(
+                not (
+                    (self.vkr_consultants_table.item(r, 1).text().strip() if self.vkr_consultants_table.item(r, 1) else "")
+                    or (self.vkr_consultants_table.item(r, 2).text().strip() if self.vkr_consultants_table.item(r, 2) else "")
+                )
+                for r in range(self.vkr_consultants_table.rowCount())
+            )
+            if self.vkr_consultants_table.rowCount() == 0 or all_blank_people:
+                self._ensure_default_consultant_rows(spec.vkr_consultants_default_count)
+
+        # В режиме «Отдельный титульный лист» скрываем все бланки задания, отзыва и рецензии
+        hide_non_title = self._title_only_mode
+        self.assignment_group.setVisible(spec.has_assignment_blank and not hide_non_title)
+        self.assignment_group.setTitle("Бланк задания на ВКР" if spec.is_vkr else "Бланк задания")
+        self._asg_form.setRowVisible(self.issued_date_edit, spec.has_assignment_blank and not spec.is_vkr)
+        self.issued_date_label.setVisible(spec.has_assignment_blank and not spec.is_vkr)
+        self.issued_date_edit.setVisible(spec.has_assignment_blank and not spec.is_vkr)
+        self._asg_form.setRowVisible(self.initial_data_edit, not spec.is_vkr)
+        self.initial_data_label.setVisible(not spec.is_vkr)
+        self.initial_data_edit.setVisible(not spec.is_vkr)
+        self._asg_form.setRowVisible(self.task_sections_edit, spec.id == "coursework")
         self.task_sections_label.setVisible(spec.id == "coursework")
         self.task_sections_edit.setVisible(spec.id == "coursework")
         self.calendar_section.setVisible(spec.id == "internship")
-        self.external_org_group.setVisible(spec.has_external_review)
+
+        is_vkr_simple = spec.is_vkr and spec.id in ("vkr_bachelor", "vkr_master")
+        is_vkr_spec = spec.is_vkr and spec.id in ("vkr_spec_work", "vkr_spec_project")
+        self.vkr_simple_asg_widget.setVisible(is_vkr_simple and not hide_non_title)
+        self.vkr_spec_asg_widget.setVisible(is_vkr_spec and not hide_non_title)
+        if is_vkr_spec:
+            is_dp = spec.id == "vkr_spec_project"
+            self._vkr_spec_form.setRowVisible(self.vkr_spec_design_tech_edit, is_dp)
+            self.vkr_spec_design_tech_label.setVisible(is_dp)
+            self.vkr_spec_design_tech_edit.setVisible(is_dp)
+            self.vkr_spec_economics_label.setText("5. Экономика:" if is_dp else "4. Экономика:")
+            self.vkr_spec_safety_label.setText("6. Охрана труда:" if is_dp else "5. Охрана труда:")
+            self.vkr_spec_drawings_label.setText("7. Чертежи и плакаты:" if is_dp else "6. Чертежи и плакаты:")
+
+        self.external_org_group.setVisible(spec.has_external_review and not hide_non_title)
+        self.vkr_companions_group.setVisible(spec.is_vkr and not hide_non_title)
+
+        # Обновляем дефолт чекбокса «Рецензия» при переключении типа ВКР, если не было явного override
+        if spec.is_vkr and self._vkr_reviewer_override is None:
+            prev_u = self._updating
+            self._updating = True
+            try:
+                self.include_vkr_reviewer_check.setChecked(spec.vkr_default_reviewer_report)
+                self._sync_vkr_rev_controls(spec.vkr_default_reviewer_report)
+            finally:
+                self._updating = prev_u
 
     def _on_department_mode_changed(self) -> None:
         self._sync_department_mode_widgets()
@@ -845,9 +1215,79 @@ class TitleFormWidget(QWidget):
         self.due_date_edit.setEnabled(checked)
         self.initial_data_edit.setEnabled(checked)
         self.task_sections_edit.setEnabled(checked)
+        self.vkr_simple_asg_widget.setEnabled(checked)
+        self.vkr_spec_asg_widget.setEnabled(checked)
         self.use_calendar_plan_check.setEnabled(checked)
         self._sync_calendar_controls(checked and self.use_calendar_plan_check.isChecked())
         self._emit_changed()
+
+    def _sync_vkr_sup_controls(self, checked: bool) -> None:
+        for w in (
+            self.antiplagiat_system_edit,
+            self.antiplagiat_date_edit,
+            self.antiplagiat_percent_edit,
+            self.vkr_sup_actuality_edit,
+            self.vkr_sup_goal_tasks_edit,
+            self.vkr_sup_overall_eval_edit,
+            self.vkr_sup_independence_edit,
+            self.vkr_sup_literacy_edit,
+            self.vkr_sup_activity_edit,
+            self.vkr_sup_conclusion_edit,
+        ):
+            w.setEnabled(checked)
+        self._emit_changed()
+
+    def _sync_vkr_rev_controls(self, checked: bool) -> None:
+        for w in (
+            self.reviewer_pos_edit,
+            self.reviewer_name_edit,
+            self.vkr_rec_actuality_edit,
+            self.vkr_rec_structure_edit,
+            self.vkr_rec_strengths_edit,
+            self.vkr_rec_weaknesses_edit,
+            self.vkr_rec_conclusion_edit,
+            self.vkr_rec_grade_edit,
+        ):
+            w.setEnabled(checked)
+
+    def _on_vkr_reviewer_toggled(self, checked: bool) -> None:
+        if not self._updating:
+            self._vkr_reviewer_override = bool(checked)
+        self._sync_vkr_rev_controls(checked)
+        self._emit_changed()
+
+    def _ensure_default_consultant_rows(self, count: int) -> None:
+        prev = self._updating
+        self._updating = True
+        try:
+            defaults = ["Экономика", "Охрана труда", "Конструкторско-технологическая часть"]
+            while self.vkr_consultants_table.rowCount() < count:
+                r = self.vkr_consultants_table.rowCount()
+                self.vkr_consultants_table.insertRow(r)
+                role = defaults[r] if r < len(defaults) else ""
+                self.vkr_consultants_table.setItem(r, 0, QTableWidgetItem(role))
+                self.vkr_consultants_table.setItem(r, 1, QTableWidgetItem(""))
+                self.vkr_consultants_table.setItem(r, 2, QTableWidgetItem(""))
+        finally:
+            self._updating = prev
+
+    def _add_consultant_row(self) -> None:
+        prev = self._updating
+        self._updating = True
+        try:
+            r = self.vkr_consultants_table.rowCount()
+            self.vkr_consultants_table.insertRow(r)
+            for c in range(3):
+                self.vkr_consultants_table.setItem(r, c, QTableWidgetItem(""))
+        finally:
+            self._updating = prev
+        self._emit_changed()
+
+    def _remove_consultant_row(self) -> None:
+        row = self.vkr_consultants_table.currentRow()
+        if row >= 0:
+            self.vkr_consultants_table.removeRow(row)
+            self._emit_changed()
 
     def _sync_calendar_controls(self, checked: bool) -> None:
         self.calendar_table.setEnabled(checked)
@@ -912,11 +1352,13 @@ class TitleFormWidget(QWidget):
             self._add_calendar_row(item)
 
     def _on_suggest_cases(self) -> None:
-        gen, ins = suggest_student_cases(self.student_name_edit.text().strip())
-        if gen:
-            self.student_name_gen_edit.setText(gen)
-        if ins:
-            self.student_name_ins_edit.setText(ins)
+        cases = suggest_student_cases_dict(self.student_name_edit.text().strip())
+        if cases["genitive"]:
+            self.student_name_gen_edit.setText(cases["genitive"])
+        if cases["dative"]:
+            self.student_fio_dative_edit.setText(cases["dative"])
+        if cases["instrumental"]:
+            self.student_name_ins_edit.setText(cases["instrumental"])
 
     def get_extra_meta(self) -> dict[str, object]:
         team: list[TeamStudent] = []
@@ -937,6 +1379,17 @@ class TitleFormWidget(QWidget):
             if any(vals):
                 cal_rows.append(CalendarPlanRow(*vals))
 
+        consultants: list[VkrConsultant] = []
+        for r in range(self.vkr_consultants_table.rowCount()):
+            vals = [
+                self.vkr_consultants_table.item(r, c).text().strip()
+                if self.vkr_consultants_table.item(r, c)
+                else ""
+                for c in range(3)
+            ]
+            if any(vals):
+                consultants.append(VkrConsultant(role_or_section=vals[0], position=vals[1], name=vals[2]))
+
         meta = DocExtraMeta(
             department_mode=str(self.department_mode_combo.currentData() or "number"),
             department_name=self.department_name_edit.text().strip(),
@@ -952,6 +1405,8 @@ class TitleFormWidget(QWidget):
             practice_type=self.practice_type_combo.currentText().strip() or "ознакомительная",
             student_name_gen=self.student_name_gen_edit.text().strip(),
             student_name_ins=self.student_name_ins_edit.text().strip(),
+            student_fio_dative=self.student_fio_dative_edit.text().strip(),
+            student_fio_instrumental=self.student_name_ins_edit.text().strip(),
             direction_code=self.direction_code_edit.text().strip(),
             direction_name=self.direction_name_edit.text().strip(),
             profile_code=self.profile_code_edit.text().strip(),
@@ -969,6 +1424,41 @@ class TitleFormWidget(QWidget):
             external_org_personal_qualities=self.external_org_personal_qualities_edit.text().strip(),
             review_remarks=self.review_remarks_edit.text().strip(),
             review_grade=self.review_grade_combo.currentText().strip(),
+            head_of_dept_position=self.head_of_dept_pos_edit.text().strip(),
+            head_of_dept_name=self.head_of_dept_name_edit.text().strip(),
+            order_date=self.order_date_edit.text().strip(),
+            order_number=self.order_number_edit.text().strip(),
+            vkr_goal=self.vkr_goal_edit.toPlainText().strip(),
+            vkr_tasks=self.vkr_tasks_edit.toPlainText().strip(),
+            vkr_contents=self.vkr_contents_edit.toPlainText().strip(),
+            vkr_consultants=consultants,
+            vkr_spec_initial_data=self.vkr_spec_initial_data_edit.toPlainText().strip(),
+            vkr_spec_sections=self.vkr_spec_sections_edit.toPlainText().strip(),
+            vkr_spec_bib_search=self.vkr_spec_bib_search_edit.toPlainText().strip(),
+            vkr_spec_design_tech=self.vkr_spec_design_tech_edit.toPlainText().strip(),
+            vkr_spec_economics=self.vkr_spec_economics_edit.toPlainText().strip(),
+            vkr_spec_safety=self.vkr_spec_safety_edit.toPlainText().strip(),
+            vkr_spec_drawings=self.vkr_spec_drawings_edit.toPlainText().strip(),
+            include_vkr_supervisor_review=self.include_vkr_sup_review_check.isChecked(),
+            vkr_sup_actuality=self.vkr_sup_actuality_edit.toPlainText().strip(),
+            vkr_sup_goal_tasks=self.vkr_sup_goal_tasks_edit.toPlainText().strip(),
+            vkr_sup_overall_eval=self.vkr_sup_overall_eval_edit.toPlainText().strip(),
+            vkr_sup_independence=self.vkr_sup_independence_edit.toPlainText().strip(),
+            vkr_sup_literacy=self.vkr_sup_literacy_edit.toPlainText().strip(),
+            vkr_sup_activity=self.vkr_sup_activity_edit.toPlainText().strip(),
+            vkr_sup_conclusion=self.vkr_sup_conclusion_edit.toPlainText().strip(),
+            antiplagiat_system=self.antiplagiat_system_edit.text().strip(),
+            antiplagiat_date=self.antiplagiat_date_edit.text().strip(),
+            antiplagiat_percent=self.antiplagiat_percent_edit.text().strip(),
+            include_vkr_reviewer_report=self._vkr_reviewer_override,
+            reviewer_position=self.reviewer_pos_edit.text().strip(),
+            reviewer_name=self.reviewer_name_edit.text().strip(),
+            vkr_rec_actuality=self.vkr_rec_actuality_edit.toPlainText().strip(),
+            vkr_rec_structure=self.vkr_rec_structure_edit.toPlainText().strip(),
+            vkr_rec_strengths=self.vkr_rec_strengths_edit.toPlainText().strip(),
+            vkr_rec_weaknesses=self.vkr_rec_weaknesses_edit.toPlainText().strip(),
+            vkr_rec_conclusion=self.vkr_rec_conclusion_edit.toPlainText().strip(),
+            vkr_rec_grade=self.vkr_rec_grade_edit.toPlainText().strip(),
         )
         return meta.to_dict()
 
@@ -1005,6 +1495,7 @@ class TitleFormWidget(QWidget):
             self.practice_type_combo.setCurrentText(meta.practice_type)
             self.student_name_gen_edit.setText(meta.student_name_gen)
             self.student_name_ins_edit.setText(meta.student_name_ins)
+            self.student_fio_dative_edit.setText(meta.student_fio_dative)
             self.direction_code_edit.setText(meta.direction_code)
             self.direction_name_edit.setText(meta.direction_name)
             self.profile_code_edit.setText(meta.profile_code)
@@ -1036,10 +1527,58 @@ class TitleFormWidget(QWidget):
             self.review_remarks_edit.setText(meta.review_remarks)
             self.review_grade_combo.setCurrentText(meta.review_grade)
 
+            self.head_of_dept_pos_edit.setText(meta.head_of_dept_position)
+            self.head_of_dept_name_edit.setText(meta.head_of_dept_name)
+            self.order_date_edit.setText(meta.order_date)
+            self.order_number_edit.setText(meta.order_number)
+            self.vkr_goal_edit.setPlainText(meta.vkr_goal)
+            self.vkr_tasks_edit.setPlainText(meta.vkr_tasks)
+            self.vkr_contents_edit.setPlainText(meta.vkr_contents)
+            self.vkr_consultants_table.setRowCount(0)
+            for c in meta.vkr_consultants:
+                r = self.vkr_consultants_table.rowCount()
+                self.vkr_consultants_table.insertRow(r)
+                self.vkr_consultants_table.setItem(r, 0, QTableWidgetItem(c.role_or_section))
+                self.vkr_consultants_table.setItem(r, 1, QTableWidgetItem(c.position))
+                self.vkr_consultants_table.setItem(r, 2, QTableWidgetItem(c.name))
+            self.vkr_spec_initial_data_edit.setPlainText(meta.vkr_spec_initial_data)
+            self.vkr_spec_sections_edit.setPlainText(meta.vkr_spec_sections)
+            self.vkr_spec_bib_search_edit.setPlainText(meta.vkr_spec_bib_search)
+            self.vkr_spec_design_tech_edit.setPlainText(meta.vkr_spec_design_tech)
+            self.vkr_spec_economics_edit.setPlainText(meta.vkr_spec_economics)
+            self.vkr_spec_safety_edit.setPlainText(meta.vkr_spec_safety)
+            self.vkr_spec_drawings_edit.setPlainText(meta.vkr_spec_drawings)
+
+            self.include_vkr_sup_review_check.setChecked(meta.include_vkr_supervisor_review)
+            self.antiplagiat_system_edit.setText(meta.antiplagiat_system)
+            self.antiplagiat_date_edit.setText(meta.antiplagiat_date)
+            self.antiplagiat_percent_edit.setText(meta.antiplagiat_percent)
+            self.vkr_sup_actuality_edit.setPlainText(meta.vkr_sup_actuality)
+            self.vkr_sup_goal_tasks_edit.setPlainText(meta.vkr_sup_goal_tasks)
+            self.vkr_sup_overall_eval_edit.setPlainText(meta.vkr_sup_overall_eval)
+            self.vkr_sup_independence_edit.setPlainText(meta.vkr_sup_independence)
+            self.vkr_sup_literacy_edit.setPlainText(meta.vkr_sup_literacy)
+            self.vkr_sup_activity_edit.setPlainText(meta.vkr_sup_activity)
+            self.vkr_sup_conclusion_edit.setPlainText(meta.vkr_sup_conclusion)
+
+            self._vkr_reviewer_override = meta.include_vkr_reviewer_report
+            rev_checked = resolve_vkr_reviewer_enabled(self._doc_type, meta)
+            self.include_vkr_reviewer_check.setChecked(rev_checked)
+            self.reviewer_pos_edit.setText(meta.reviewer_position)
+            self.reviewer_name_edit.setText(meta.reviewer_name)
+            self.vkr_rec_actuality_edit.setPlainText(meta.vkr_rec_actuality)
+            self.vkr_rec_structure_edit.setPlainText(meta.vkr_rec_structure)
+            self.vkr_rec_strengths_edit.setPlainText(meta.vkr_rec_strengths)
+            self.vkr_rec_weaknesses_edit.setPlainText(meta.vkr_rec_weaknesses)
+            self.vkr_rec_conclusion_edit.setPlainText(meta.vkr_rec_conclusion)
+            self.vkr_rec_grade_edit.setPlainText(meta.vkr_rec_grade)
+
             self._sync_department_mode_widgets()
             self._sync_assignment_controls(meta.include_assignment_blank)
             self._sync_calendar_controls(meta.include_assignment_blank and meta.use_calendar_plan)
             self._sync_external_org_controls(meta.has_external_org)
+            self._sync_vkr_sup_controls(meta.include_vkr_supervisor_review)
+            self._sync_vkr_rev_controls(rev_checked)
         finally:
             self._updating = False
         self.data_changed.emit()

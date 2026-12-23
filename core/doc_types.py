@@ -53,6 +53,29 @@ INTERNSHIP_PROMPT_SECTIONS: tuple[str, ...] = (
     "Приложения",
 )
 
+VKR_PROMPT_SECTIONS_COMMON: tuple[str, ...] = (
+    "Реферат (черновик по ГОСТ 7.32)",
+    "Термины и сокращения",
+    "Введение (актуальность, цель, задачи, объект, предмет, практическая значимость)",
+    "Глава 1: Аналитическая часть",
+    "Глава 2: Проектная / исследовательская часть",
+    "Глава 3: Реализация и экспериментальная проверка",
+    "Заключение",
+    "Приложения",
+)
+
+VKR_PROMPT_SECTIONS_SPEC: tuple[str, ...] = (
+    "Реферат (черновик по ГОСТ 7.32)",
+    "Термины и сокращения",
+    "Введение (актуальность, цель, задачи, объект, предмет, практическая значимость)",
+    "Глава 1: Аналитическая часть",
+    "Глава 2: Проектная / исследовательская часть",
+    "Глава 3: Реализация и экспериментальная проверка",
+    "Экономика и охрана труда",
+    "Заключение",
+    "Приложения",
+)
+
 
 # ---------------------------------------------------------------------------
 # Стартовые каркасы Markdown (синтаксис GostGUAP Report v2.0.0)
@@ -334,6 +357,159 @@ _ESSAY_SKELETON = """## ВВЕДЕНИЕ
 """
 
 
+def _make_vkr_skeleton(
+    *,
+    work_label: str,
+    research_focus: str,
+    extra_spec_chapter: bool = False,
+    min_refs: int = 15,
+) -> str:
+    spec_block = ""
+    if extra_spec_chapter:
+        spec_block = """
+## 4 Экономика и охрана труда
+
+### 4.1 Технико-экономическое обоснование
+
+Приведите оценку трудоёмкости, затрат и экономической эффективности предлагаемых решений.
+
+### 4.2 Охрана труда и безопасность жизнедеятельности
+
+Опишите требования безопасности, эргономики и охраны окружающей среды при разработке и эксплуатации.
+"""
+    refs_lines = [
+        "1. ГОСТ 7.32-2017. Система стандартов по информации, библиотечному и издательскому делу. Отчёт о научно-исследовательской работе. Структура и правила оформления. – Введ. 2018-07-01. – М. : Стандартинформ, 2017. – 28 с.",
+        "2. ГОСТ Р 7.0.100-2018. Библиографическая запись. Библиографическое описание. Общие требования и правила составления. – М. : Стандартинформ, 2018. – 124 с.",
+        "3. Фамилия, И. О. Название монографии / И. О. Фамилия. – М. : Наука, 2023. – 280 с.",
+        "4. Фамилия, И. О. Название учебного пособия / И. О. Фамилия. – СПб. : ГУАП, 2024. – 164 с.",
+        "5. Фамилия, И. О. Название статьи / И. О. Фамилия // Вестник науки. – 2025. – № 2. – С. 15–26.",
+    ]
+    return f"""## РЕФЕРАТ
+
+[АВТОСТАТИСТИКА РЕФЕРАТА]
+
+КЛЮЧЕВЫЕ СЛОВА: АЛГОРИТМ, АРХИТЕКТУРА, ПРОЕКТИРОВАНИЕ, ЭКСПЕРИМЕНТ, ОЦЕНКА ЭФФЕКТИВНОСТИ.
+
+Объектом исследования является ...
+
+Цель {work_label} — ...
+
+{research_focus}
+
+## ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ
+
+- API — программный интерфейс приложения.
+- БД — база данных.
+
+## ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ
+
+- ВКР — выпускная квалификационная работа.
+- ГОСТ — государственный стандарт.
+- ПО — программное обеспечение.
+
+## ВВЕДЕНИЕ
+
+Обоснуйте актуальность темы, сформулируйте цель и задачи, определите объект и предмет исследования, применяемые методы, практическую значимость и структуру пояснительной записки.
+
+## 1 Аналитическая часть
+
+### 1.1 Обзор предметной области и существующих решений
+
+Проанализируйте современные подходы и аналоги по профилю темы [1], [2]. В таблице 1.1 приведено сравнительное сопоставление аналогов.
+
+Таблица 1.1 – Сравнительная характеристика аналогов
+| Решение | Преимущества | Недостатки |
+|---|---|---|
+| Аналог 1 | Простота внедрения | Ограниченная масштабируемость |
+| Предлагаемое решение | Комплексная автоматизация | Требует этапа настройки |
+
+### 1.2 Постановка задачи
+
+#### 1.2.1 Требования к разрабатываемому решению
+
+Сформулируйте функциональные и нефункциональные требования, ограничения и критерии успешности [3].
+
+#### 1.2.2 Обоснование выбора методов и технологий
+
+Обоснуйте выбор математического аппарата, архитектуры и стека разработки [4].
+
+## 2 Проектная и исследовательская часть
+
+### 2.1 Архитектура и модель решения
+
+Опишите структуру подсистем, потоки данных, интерфейсы и принятые проектные решения.
+
+### 2.2 Алгоритмическое и методическое обеспечение
+
+#### 2.2.1 Описание ключевых алгоритмов
+
+Представьте математическое и алгоритмическое описание основных модулей [5].
+
+## 3 Реализация и экспериментальная проверка
+
+### 3.1 Программная реализация
+
+Опишите структуру исходного кода и приведите ключевой фрагмент в листинге 3.1.
+
+Листинг 3.1 – Пример реализации ключевого алгоритма
+```python
+def evaluate(values):
+    return sum(values) / len(values) if values else 0.0
+```
+
+### 3.2 Методика и результаты экспериментов
+
+#### 3.2.1 Конфигурация стенда и входные данные
+
+Укажите аппаратно-программную среду тестирования и параметры наборов данных.
+
+#### 3.2.2 Анализ результатов
+
+Обобщите результаты проведённых испытаний, сформулируйте количественные выводы и дайте ссылку на приложение А.
+{spec_block}
+## ЗАКЛЮЧЕНИЕ
+
+Подведите итоги по каждой задаче, поставленной во введении, отразите научную/практическую ценность и перспективы дальнейшего развития.
+
+## СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ
+
+""" + "\n".join(refs_lines) + f"""
+(Рекомендуется дополнить список минимум до {min_refs} актуальных источников по ГОСТ Р 7.0.100-2018.)
+
+## ПРИЛОЖЕНИЕ А
+*Вспомогательные материалы и листинги*
+
+Разместите здесь объёмные листинги исходного кода, расширенные таблицы измерений или иллюстративные материалы.
+"""
+
+
+_VKR_BACHELOR_SKELETON = _make_vkr_skeleton(
+    work_label="бакалаврской работы",
+    research_focus="В процессе выполнения работы выполнен анализ предметной области, спроектировано и программно реализовано решение, проведена экспериментальная оценка.",
+    min_refs=15,
+)
+
+_VKR_MASTER_SKELETON = _make_vkr_skeleton(
+    work_label="магистерской диссертации",
+    research_focus="В ходе исследования предложена математическая/алгоритмическая модель, разработана методика экспериментальной проверки, получены результаты с оценкой научной новизны и практической значимости.",
+    min_refs=20,
+)
+
+_VKR_SPEC_WORK_SKELETON = _make_vkr_skeleton(
+    work_label="дипломной работы",
+    research_focus="В процессе выполнения работы проведён научно-библиографический поиск, разработаны и проверены решения, выполнены разделы экономики и охраны труда.",
+    extra_spec_chapter=True,
+    min_refs=15,
+)
+
+_VKR_SPEC_PROJECT_SKELETON = _make_vkr_skeleton(
+    work_label="дипломного проекта",
+    research_focus="В ходе проектирования разработаны конструкторско-технологические решения, выполнена программно-аппаратная реализация и проработаны разделы экономики и охраны труда.",
+    extra_spec_chapter=True,
+    min_refs=15,
+)
+
+
 # ---------------------------------------------------------------------------
 # Декларативная спецификация типов документов
 # ---------------------------------------------------------------------------
@@ -357,7 +533,16 @@ class DocTypeSpec:
     has_assignment_blank: bool = False
     has_external_review: bool = False
     show_practice_fields: bool = False
+    is_vkr: bool = False
+    has_consultants: bool = False
+    vkr_degree_level: str = ""  # "bachelor" | "master" | "specialist"
+    vkr_is_project: bool = False
+    vkr_default_reviewer_report: bool = False
+    vkr_direction_label: str = "по направлению подготовки"
+    vkr_consultants_default_count: int = 0
+    vkr_assignment_template_rel_path: str = ""
     recommend_toc: bool = False
+    recommend_abstract: bool = False
     min_references: int = 0
     require_intro_and_conclusion: bool = False
     require_references_section: bool = False
@@ -478,6 +663,128 @@ DOC_TYPES: dict[str, DocTypeSpec] = {
         default_teacher_role_label="Руководитель:",
         markdown_skeleton=_ESSAY_SKELETON,
     ),
+    "vkr_bachelor": DocTypeSpec(
+        id="vkr_bachelor",
+        name="ВКР: Бакалаврская работа",
+        short_name="ВКР (бак.)",
+        prompt_mode="project",
+        default_profile_id="guap_gost_14",
+        template_rel_path="templates/vkr/bak_title.docx",
+        vkr_assignment_template_rel_path="templates/vkr/bak_assignment.docx",
+        category="vkr",
+        show_work_number=False,
+        show_discipline=False,
+        supports_team_authors=False,
+        show_flexible_department=True,
+        has_assignment_blank=True,
+        is_vkr=True,
+        has_consultants=False,
+        vkr_degree_level="bachelor",
+        vkr_is_project=False,
+        vkr_default_reviewer_report=False,
+        vkr_direction_label="по направлению подготовки",
+        recommend_toc=True,
+        recommend_abstract=True,
+        min_references=15,
+        require_intro_and_conclusion=True,
+        require_references_section=True,
+        default_include_code_and_screenshots=True,
+        default_teacher_role_label="Руководитель:",
+        markdown_skeleton=_VKR_BACHELOR_SKELETON,
+        prompt_sections=VKR_PROMPT_SECTIONS_COMMON,
+    ),
+    "vkr_master": DocTypeSpec(
+        id="vkr_master",
+        name="ВКР: Магистерская диссертация",
+        short_name="ВКР (маг.)",
+        prompt_mode="project",
+        default_profile_id="guap_gost_14",
+        template_rel_path="templates/vkr/mag_title.docx",
+        vkr_assignment_template_rel_path="templates/vkr/mag_assignment.docx",
+        category="vkr",
+        show_work_number=False,
+        show_discipline=False,
+        supports_team_authors=False,
+        show_flexible_department=True,
+        has_assignment_blank=True,
+        is_vkr=True,
+        has_consultants=False,
+        vkr_degree_level="master",
+        vkr_is_project=False,
+        vkr_default_reviewer_report=True,
+        vkr_direction_label="по направлению подготовки",
+        recommend_toc=True,
+        recommend_abstract=True,
+        min_references=20,
+        require_intro_and_conclusion=True,
+        require_references_section=True,
+        default_include_code_and_screenshots=True,
+        default_teacher_role_label="Руководитель:",
+        markdown_skeleton=_VKR_MASTER_SKELETON,
+        prompt_sections=VKR_PROMPT_SECTIONS_COMMON,
+    ),
+    "vkr_spec_work": DocTypeSpec(
+        id="vkr_spec_work",
+        name="ВКР: Дипломная работа (специалист)",
+        short_name="ДР (спец.)",
+        prompt_mode="project",
+        default_profile_id="guap_gost_14",
+        template_rel_path="templates/vkr/spec_dr_title.docx",
+        vkr_assignment_template_rel_path="templates/vkr/spec_dr_assignment.docx",
+        category="vkr",
+        show_work_number=False,
+        show_discipline=False,
+        supports_team_authors=False,
+        show_flexible_department=True,
+        has_assignment_blank=True,
+        is_vkr=True,
+        has_consultants=True,
+        vkr_degree_level="specialist",
+        vkr_is_project=False,
+        vkr_default_reviewer_report=True,
+        vkr_direction_label="по специальности",
+        vkr_consultants_default_count=2,
+        recommend_toc=True,
+        recommend_abstract=True,
+        min_references=15,
+        require_intro_and_conclusion=True,
+        require_references_section=True,
+        default_include_code_and_screenshots=True,
+        default_teacher_role_label="Руководитель:",
+        markdown_skeleton=_VKR_SPEC_WORK_SKELETON,
+        prompt_sections=VKR_PROMPT_SECTIONS_SPEC,
+    ),
+    "vkr_spec_project": DocTypeSpec(
+        id="vkr_spec_project",
+        name="ВКР: Дипломный проект (специалист)",
+        short_name="ДП (спец.)",
+        prompt_mode="project",
+        default_profile_id="guap_gost_14",
+        template_rel_path="templates/vkr/spec_dp_title.docx",
+        vkr_assignment_template_rel_path="templates/vkr/spec_dp_assignment.docx",
+        category="vkr",
+        show_work_number=False,
+        show_discipline=False,
+        supports_team_authors=False,
+        show_flexible_department=True,
+        has_assignment_blank=True,
+        is_vkr=True,
+        has_consultants=True,
+        vkr_degree_level="specialist",
+        vkr_is_project=True,
+        vkr_default_reviewer_report=True,
+        vkr_direction_label="по специальности",
+        vkr_consultants_default_count=3,
+        recommend_toc=True,
+        recommend_abstract=True,
+        min_references=15,
+        require_intro_and_conclusion=True,
+        require_references_section=True,
+        default_include_code_and_screenshots=True,
+        default_teacher_role_label="Руководитель:",
+        markdown_skeleton=_VKR_SPEC_PROJECT_SKELETON,
+        prompt_sections=VKR_PROMPT_SECTIONS_SPEC,
+    ),
 }
 
 
@@ -551,6 +858,53 @@ class CalendarPlanRow:
 
 
 @dataclass
+class VkrConsultant:
+    """Консультант дипломной работы / дипломного проекта специалиста."""
+
+    role_or_section: str = ""
+    position: str = ""
+    name: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "role_or_section": self.role_or_section.strip(),
+            "position": self.position.strip(),
+            "name": self.name.strip(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any] | None) -> VkrConsultant:
+        if not isinstance(data, Mapping):
+            return cls()
+        return cls(
+            role_or_section=str(data.get("role_or_section", "")).strip(),
+            position=str(data.get("position", "")).strip(),
+            name=str(data.get("name", "")).strip(),
+        )
+
+
+def strip_outer_quotes(text: str | None) -> str:
+    """Снять парные внешние кавычки («...», "...", '...', “…”) для защиты от ««...»»."""
+    s = " ".join(str(text or "").strip().split())
+    quote_pairs = (("«", "»"), ('"', '"'), ("'", "'"), ("“", "”"), ("„", "“"))
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        for left, right in quote_pairs:
+            if s.startswith(left) and s.endswith(right):
+                inner = s[len(left) : len(s) - len(right)].strip()
+                # Не снимать, если внутри есть непарная закрывающая/открывающая кавычка
+                if left != right and (inner.count(left) != inner.count(right)):
+                    continue
+                if left == right and inner.count(left) % 2 != 0:
+                    continue
+                s = inner
+                changed = True
+                break
+    return s
+
+
+@dataclass
 class DocExtraMeta:
     """Расширенные реквизиты типов работ, хранимые в ``extra_meta``."""
 
@@ -597,6 +951,53 @@ class DocExtraMeta:
     review_remarks: str = ""
     review_grade: str = ""
 
+    # ВКР (бакалавр / магистр / специалист) — реквизиты кафедры, приказа и падежей
+    head_of_dept_position: str = ""
+    head_of_dept_name: str = ""
+    order_date: str = ""
+    order_number: str = ""
+    student_fio_dative: str = ""  # дательный падеж (для задания ВКР: «студенту группы № ...»)
+    student_fio_instrumental: str = ""  # алиас/синхронизация с student_name_ins
+
+    # Задание ВКР (bak / mag)
+    vkr_goal: str = ""
+    vkr_tasks: str = ""
+    vkr_contents: str = ""
+
+    # Задание ВКР (spec_dr / spec_dp) + консультанты
+    vkr_consultants: list[VkrConsultant] = field(default_factory=list)
+    vkr_spec_initial_data: str = ""
+    vkr_spec_sections: str = ""
+    vkr_spec_bib_search: str = ""
+    vkr_spec_design_tech: str = ""
+    vkr_spec_economics: str = ""
+    vkr_spec_safety: str = ""
+    vkr_spec_drawings: str = ""
+
+    # Отзыв руководителя на ВКР (otz_2.docx)
+    include_vkr_supervisor_review: bool = True
+    vkr_sup_actuality: str = ""
+    vkr_sup_goal_tasks: str = ""
+    vkr_sup_overall_eval: str = ""
+    vkr_sup_independence: str = ""
+    vkr_sup_literacy: str = ""
+    vkr_sup_activity: str = ""
+    vkr_sup_conclusion: str = ""
+    antiplagiat_system: str = "Антиплагиат.ВУЗ"
+    antiplagiat_date: str = ""
+    antiplagiat_percent: str = ""
+
+    # Рецензия на ВКР (rec.docx)
+    include_vkr_reviewer_report: bool | None = None  # None -> дефолт по doc_type
+    reviewer_position: str = ""
+    reviewer_name: str = ""
+    vkr_rec_actuality: str = ""
+    vkr_rec_structure: str = ""
+    vkr_rec_strengths: str = ""
+    vkr_rec_weaknesses: str = ""
+    vkr_rec_conclusion: str = ""
+    vkr_rec_grade: str = ""
+
     def __post_init__(self) -> None:
         if self.external_org_work_quality and not self.review_performance:
             self.review_performance = self.external_org_work_quality
@@ -606,10 +1007,15 @@ class DocExtraMeta:
             self.review_qualities = self.external_org_personal_qualities
         elif self.review_qualities and not self.external_org_personal_qualities:
             self.external_org_personal_qualities = self.review_qualities
+        if self.student_fio_instrumental and not self.student_name_ins:
+            self.student_name_ins = self.student_fio_instrumental
+        elif self.student_name_ins and not self.student_fio_instrumental:
+            self.student_fio_instrumental = self.student_name_ins
 
     def to_dict(self) -> dict[str, Any]:
         work_quality = self.external_org_work_quality or self.review_performance
         personal_qualities = self.external_org_personal_qualities or self.review_qualities
+        fio_ins = self.student_name_ins or self.student_fio_instrumental
         return {
             "department_mode": self.department_mode if self.department_mode in ("number", "name") else "number",
             "department_name": self.department_name,
@@ -626,7 +1032,9 @@ class DocExtraMeta:
             "practice_kind": self.practice_kind,
             "practice_type": self.practice_type,
             "student_name_gen": self.student_name_gen,
-            "student_name_ins": self.student_name_ins,
+            "student_name_ins": fio_ins,
+            "student_fio_dative": self.student_fio_dative,
+            "student_fio_instrumental": fio_ins,
             "direction_code": self.direction_code,
             "direction_name": self.direction_name,
             "profile_code": self.profile_code,
@@ -646,6 +1054,41 @@ class DocExtraMeta:
             "review_qualities": personal_qualities,
             "review_remarks": self.review_remarks,
             "review_grade": self.review_grade,
+            "head_of_dept_position": self.head_of_dept_position,
+            "head_of_dept_name": self.head_of_dept_name,
+            "order_date": self.order_date,
+            "order_number": self.order_number,
+            "vkr_goal": self.vkr_goal,
+            "vkr_tasks": self.vkr_tasks,
+            "vkr_contents": self.vkr_contents,
+            "vkr_consultants": [c.to_dict() for c in self.vkr_consultants],
+            "vkr_spec_initial_data": self.vkr_spec_initial_data,
+            "vkr_spec_sections": self.vkr_spec_sections,
+            "vkr_spec_bib_search": self.vkr_spec_bib_search,
+            "vkr_spec_design_tech": self.vkr_spec_design_tech,
+            "vkr_spec_economics": self.vkr_spec_economics,
+            "vkr_spec_safety": self.vkr_spec_safety,
+            "vkr_spec_drawings": self.vkr_spec_drawings,
+            "include_vkr_supervisor_review": bool(self.include_vkr_supervisor_review),
+            "vkr_sup_actuality": self.vkr_sup_actuality,
+            "vkr_sup_goal_tasks": self.vkr_sup_goal_tasks,
+            "vkr_sup_overall_eval": self.vkr_sup_overall_eval,
+            "vkr_sup_independence": self.vkr_sup_independence,
+            "vkr_sup_literacy": self.vkr_sup_literacy,
+            "vkr_sup_activity": self.vkr_sup_activity,
+            "vkr_sup_conclusion": self.vkr_sup_conclusion,
+            "antiplagiat_system": self.antiplagiat_system,
+            "antiplagiat_date": self.antiplagiat_date,
+            "antiplagiat_percent": self.antiplagiat_percent,
+            "include_vkr_reviewer_report": self.include_vkr_reviewer_report,
+            "reviewer_position": self.reviewer_position,
+            "reviewer_name": self.reviewer_name,
+            "vkr_rec_actuality": self.vkr_rec_actuality,
+            "vkr_rec_structure": self.vkr_rec_structure,
+            "vkr_rec_strengths": self.vkr_rec_strengths,
+            "vkr_rec_weaknesses": self.vkr_rec_weaknesses,
+            "vkr_rec_conclusion": self.vkr_rec_conclusion,
+            "vkr_rec_grade": self.vkr_rec_grade,
         }
 
     @classmethod
@@ -675,6 +1118,20 @@ class DocExtraMeta:
                 if isinstance(item, Mapping):
                     plan.append(CalendarPlanRow.from_dict(item))
 
+        cons_raw = data.get("vkr_consultants")
+        consultants: list[VkrConsultant] = []
+        if isinstance(cons_raw, list):
+            for item in cons_raw:
+                if isinstance(item, Mapping):
+                    consultants.append(VkrConsultant.from_dict(item))
+
+        raw_rev_flag = data.get("include_vkr_reviewer_report", None)
+        if raw_rev_flag is None:
+            rev_flag: bool | None = None
+        else:
+            rev_flag = bool(raw_rev_flag)
+
+        fio_ins = str(data.get("student_name_ins") or data.get("student_fio_instrumental") or "")
         return cls(
             department_mode=dept_mode,
             department_name=str(data.get("department_name", "")),
@@ -689,7 +1146,9 @@ class DocExtraMeta:
             practice_kind=str(data.get("practice_kind", "учебная") or "учебная"),
             practice_type=str(data.get("practice_type", "ознакомительная") or "ознакомительная"),
             student_name_gen=str(data.get("student_name_gen", "")),
-            student_name_ins=str(data.get("student_name_ins", "")),
+            student_name_ins=fio_ins,
+            student_fio_dative=str(data.get("student_fio_dative", "")),
+            student_fio_instrumental=fio_ins,
             direction_code=str(data.get("direction_code", "")),
             direction_name=str(data.get("direction_name", "")),
             profile_code=str(data.get("profile_code", "")),
@@ -717,7 +1176,52 @@ class DocExtraMeta:
             ),
             review_remarks=str(data.get("review_remarks", "")),
             review_grade=str(data.get("review_grade", "")),
+            head_of_dept_position=str(data.get("head_of_dept_position", "")),
+            head_of_dept_name=str(data.get("head_of_dept_name", "")),
+            order_date=str(data.get("order_date", "")),
+            order_number=str(data.get("order_number", "")),
+            vkr_goal=str(data.get("vkr_goal", "")),
+            vkr_tasks=str(data.get("vkr_tasks", "")),
+            vkr_contents=str(data.get("vkr_contents", "")),
+            vkr_consultants=consultants,
+            vkr_spec_initial_data=str(data.get("vkr_spec_initial_data", "")),
+            vkr_spec_sections=str(data.get("vkr_spec_sections", "")),
+            vkr_spec_bib_search=str(data.get("vkr_spec_bib_search", "")),
+            vkr_spec_design_tech=str(data.get("vkr_spec_design_tech", "")),
+            vkr_spec_economics=str(data.get("vkr_spec_economics", "")),
+            vkr_spec_safety=str(data.get("vkr_spec_safety", "")),
+            vkr_spec_drawings=str(data.get("vkr_spec_drawings", "")),
+            include_vkr_supervisor_review=bool(data.get("include_vkr_supervisor_review", True)),
+            vkr_sup_actuality=str(data.get("vkr_sup_actuality", "")),
+            vkr_sup_goal_tasks=str(data.get("vkr_sup_goal_tasks", "")),
+            vkr_sup_overall_eval=str(data.get("vkr_sup_overall_eval", "")),
+            vkr_sup_independence=str(data.get("vkr_sup_independence", "")),
+            vkr_sup_literacy=str(data.get("vkr_sup_literacy", "")),
+            vkr_sup_activity=str(data.get("vkr_sup_activity", "")),
+            vkr_sup_conclusion=str(data.get("vkr_sup_conclusion", "")),
+            antiplagiat_system=str(data.get("antiplagiat_system", "Антиплагиат.ВУЗ")),
+            antiplagiat_date=str(data.get("antiplagiat_date", "")),
+            antiplagiat_percent=str(data.get("antiplagiat_percent", "")),
+            include_vkr_reviewer_report=rev_flag,
+            reviewer_position=str(data.get("reviewer_position", "")),
+            reviewer_name=str(data.get("reviewer_name", "")),
+            vkr_rec_actuality=str(data.get("vkr_rec_actuality", "")),
+            vkr_rec_structure=str(data.get("vkr_rec_structure", "")),
+            vkr_rec_strengths=str(data.get("vkr_rec_strengths", "")),
+            vkr_rec_weaknesses=str(data.get("vkr_rec_weaknesses", "")),
+            vkr_rec_conclusion=str(data.get("vkr_rec_conclusion", "")),
+            vkr_rec_grade=str(data.get("vkr_rec_grade", "")),
         )
+
+
+def resolve_vkr_reviewer_enabled(doc_type: str | None, extra: DocExtraMeta | None) -> bool:
+    """Определить, включена ли Рецензия для данного типа ВКР с учётом явного флага."""
+    spec = get_doc_type_spec(doc_type)
+    if not spec.is_vkr:
+        return False
+    if extra is not None and extra.include_vkr_reviewer_report is not None:
+        return bool(extra.include_vkr_reviewer_report)
+    return bool(spec.vkr_default_reviewer_report)
 
 
 def parse_extra_meta(raw: Mapping[str, Any] | DocExtraMeta | None) -> DocExtraMeta:
@@ -1100,6 +1604,183 @@ def suggest_student_cases(name: str) -> tuple[str, str]:
     return (" ".join(gen_tokens), " ".join(ins_tokens))
 
 
+_MALE_NAME_DAT_EXCEPTIONS: dict[str, str] = {
+    "павел": "павлу",
+    "лев": "льву",
+    "пётр": "петру",
+    "петр": "петру",
+}
+_FEMALE_NAME_DAT_EXCEPTIONS: dict[str, str] = {
+    "любовь": "любви",
+}
+
+
+def _decline_patronymic_dative(tok: str) -> str:
+    low = tok.lower()
+    if low.endswith(("овна", "евна", "ична")):
+        return tok[:-1] + "е"
+    if low.endswith("ич"):
+        return tok + "у"
+    return tok
+
+
+def _decline_surname_dative(tok: str, gender: str) -> str:
+    low = tok.lower()
+    if len(low) <= 2 or low.endswith(_IMMUTABLE_SURNAME_SUFFIXES):
+        return tok
+    if gender == "female":
+        if low.endswith(("ова", "ева", "ёва", "ина", "ына")):
+            return tok[:-1] + "ой"
+        if low.endswith(("ская", "цкая")):
+            return tok[:-2] + "ой"
+        if low.endswith("яя"):
+            return tok[:-2] + "ей"
+        if low.endswith("ая"):
+            stem = tok[:-2]
+            end = "ей" if stem and stem[-1].lower() in _SIBILANTS else "ой"
+            return stem + end
+        if low.endswith(("а", "я")):
+            return tok[:-1] + "е"
+        return tok
+    # Мужские фамилии
+    if low.endswith(("ов", "ев", "ёв", "ин", "ын")):
+        return tok + "у"
+    if low.endswith(("ский", "цкий")):
+        return tok[:-2] + "ому"
+    if low.endswith(("ой", "ый")):
+        return tok[:-2] + "ому"
+    if low.endswith("ий"):
+        stem = tok[:-2]
+        if stem and stem[-1].lower() in ("г", "к", "х"):
+            return stem + "ому"
+        return stem + "ему"
+    if low.endswith(("ей", "ай", "уй", "яй", "ь")):
+        return tok[:-1] + "ю"
+    if low.endswith(("а", "я")):
+        return tok[:-1] + "е"
+    if low[-1] in _CONSONANTS:
+        return tok + "у"
+    return tok
+
+
+def _decline_first_name_dative(tok: str, gender: str) -> str:
+    low = tok.lower()
+    if gender == "male":
+        if low in _MALE_NAME_DAT_EXCEPTIONS:
+            return _match_case(tok, _MALE_NAME_DAT_EXCEPTIONS[low])
+        if low.endswith("ья"):
+            return tok[:-1] + "е"
+        if low.endswith(("ий", "й", "ь")):
+            return tok[:-1] + "ю"
+        if low.endswith(("а", "я")):
+            return tok[:-1] + "е"
+        if low[-1] in _CONSONANTS:
+            return tok + "у"
+        return tok
+    if low in _FEMALE_NAME_DAT_EXCEPTIONS:
+        return _match_case(tok, _FEMALE_NAME_DAT_EXCEPTIONS[low])
+    if low.endswith("ия"):
+        return tok[:-1] + "и"
+    if low.endswith(("а", "я")):
+        return tok[:-1] + "е"
+    if low.endswith("ь"):
+        return tok[:-1] + "и"
+    return tok
+
+
+def suggest_student_dative(name: str) -> str:
+    """Офлайн-склонение ФИО в дательный падеж (для «студенту группы № ...»)."""
+    clean = " ".join((name or "").strip().split())
+    if not clean:
+        return ""
+
+    tokens = clean.split()
+    word_indices = [i for i, t in enumerate(tokens) if not _INITIAL_RE.fullmatch(t)]
+    if not word_indices:
+        return clean
+
+    roles: dict[int, str] = {}
+    pat_pos: int | None = None
+    gender: str | None = None
+    for pos, idx in enumerate(word_indices):
+        pg = _is_patronymic(tokens[idx])
+        if pg is not None:
+            roles[idx] = "patronymic"
+            pat_pos = pos
+            gender = pg
+            break
+
+    n_words = len(word_indices)
+    if n_words == 1:
+        idx0 = word_indices[0]
+        if idx0 not in roles:
+            roles[idx0] = "surname"
+    elif n_words == 2:
+        i0, i1 = word_indices[0], word_indices[1]
+        if pat_pos == 1:
+            roles[i0] = "first"
+        elif pat_pos == 0:
+            roles[i1] = "surname"
+        elif _looks_like_surname(tokens[i0]) and not _looks_like_surname(tokens[i1]):
+            roles[i0], roles[i1] = "surname", "first"
+        elif _looks_like_surname(tokens[i1]) and not _looks_like_surname(tokens[i0]):
+            roles[i0], roles[i1] = "first", "surname"
+        else:
+            roles[i0], roles[i1] = "surname", "first"
+    else:
+        i0, i1, i2 = word_indices[0], word_indices[1], word_indices[2]
+        if pat_pos == 2:
+            roles[i0], roles[i1] = "surname", "first"
+        elif pat_pos == 1:
+            roles[i0], roles[i2] = "first", "surname"
+        else:
+            roles[i0], roles[i1], roles[i2] = "surname", "first", "patronymic"
+
+    if gender is None:
+        surname_idx = next((i for i, r in roles.items() if r == "surname"), None)
+        first_idx = next((i for i, r in roles.items() if r == "first"), None)
+        if surname_idx is not None:
+            sl = tokens[surname_idx].lower()
+            if sl.endswith(("ова", "ева", "ёва", "ина", "ына", "ская", "цкая", "ая")):
+                gender = "female"
+            elif sl.endswith(("ов", "ев", "ёв", "ин", "ын", "ский", "цкий")):
+                gender = "male"
+        if gender is None and first_idx is not None:
+            fl = tokens[first_idx].lower()
+            if fl in _MALE_A_NAMES:
+                gender = "male"
+            elif fl.endswith(("а", "я")):
+                gender = "female"
+            else:
+                gender = "male"
+        if gender is None:
+            gender = "male"
+
+    out: list[str] = []
+    for i, tok in enumerate(tokens):
+        role = roles.get(i)
+        if role is None:
+            out.append(tok)
+        elif role == "patronymic":
+            out.append(_decline_patronymic_dative(tok))
+        elif role == "first":
+            out.append(_decline_first_name_dative(tok, gender))
+        else:
+            out.append(_decline_surname_dative(tok, gender))
+    return " ".join(out)
+
+
+def suggest_student_cases_dict(name: str) -> dict[str, str]:
+    """Полный набор падежей ФИО: ``{"genitive", "dative", "instrumental"}``."""
+    gen, ins = suggest_student_cases(name)
+    dat = suggest_student_dative(name)
+    return {
+        "genitive": gen,
+        "dative": dat,
+        "instrumental": ins,
+    }
+
+
 def default_calendar_plan_rows() -> list[CalendarPlanRow]:
     """Базовый пример строк календарного плана для удобства пользователя."""
     return [
@@ -1182,6 +1863,22 @@ def suggest_output_filename(
         if standalone_title:
             parts.append("Титульник")
         parts.append("Реферат")
+    elif spec.id == "vkr_bachelor":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("ВКР_Бакалавр")
+    elif spec.id == "vkr_master":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("ВКР_Магистр")
+    elif spec.id == "vkr_spec_work":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("Дипломная_работа")
+    elif spec.id == "vkr_spec_project":
+        if standalone_title:
+            parts.append("Титульник")
+        parts.append("Дипломный_проект")
     else:
         prefix = "Титульник" if standalone_title else "Отчет"
         parts.extend([prefix, _sanitize_filename_part(spec.short_name) or "Документ"])

@@ -745,10 +745,25 @@ def validate_report(
         )
 
     # Контекстные проверки по типу работы (doc_type)
-    if spec.require_intro_and_conclusion:
-        def _heading_norm(b: DocBlock) -> str:
-            return re.sub(r"^[\d.\s]+", "", (b.text or "").strip()).upper()
+    def _heading_norm(b: DocBlock) -> str:
+        return re.sub(r"^[\d.\s]+", "", (b.text or "").strip()).upper()
 
+    if spec.recommend_abstract:
+        has_abstract = any(
+            (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "abstract")
+            or (b.block_type in _HEADINGS and _heading_norm(b).startswith("РЕФЕРАТ"))
+            for b in doc.blocks
+        )
+        if not has_abstract:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Для типа работы «{spec.name}» рекомендуется раздел «РЕФЕРАТ» (ГОСТ 7.32-2017).",
+                    target_tab="text",
+                )
+            )
+
+    if spec.require_intro_and_conclusion:
         has_intro = any(
             (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "introduction")
             or (

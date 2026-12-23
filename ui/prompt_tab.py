@@ -43,7 +43,11 @@ from core.ai_client import (
 )
 from core.doc_types import get_doc_type_spec
 from core.models import WORK_TYPES, ReportOptions, TitleData
-from core.prompt_builder import PromptParams, build_prompt
+from core.prompt_builder import (
+    PromptParams,
+    build_prompt,
+    extract_report_context_for_abstract,
+)
 from ui.ai_settings_dialog import AISettingsDialog
 from ui.theme import set_badge_style
 
@@ -107,6 +111,7 @@ class PromptTab(QWidget):
         parent: QWidget | None = None,
         ai_config_store: AIConfigStore | None = None,
         code_sources_provider: Callable[[], list[str]] | None = None,
+        report_text_provider: Callable[[], str] | None = None,
     ) -> None:
         super().__init__(parent)
         self._doc_type: str = "lab"
@@ -120,6 +125,7 @@ class PromptTab(QWidget):
         self._ai_store: AIConfigStore = ai_config_store or AIConfigStore()
         self._ai_config: AIConfig = self._ai_store.load()
         self._code_sources_provider = code_sources_provider
+        self._report_text_provider = report_text_provider
         self._attached_sources: list[str] = []
         self._gen_worker: AIGenerationWorker | None = None
         self._cancel_event: threading.Event | None = None
@@ -216,6 +222,8 @@ class PromptTab(QWidget):
         type_row.addWidget(self.work_number_edit)
         type_row.addStretch(1)
         self.type_row_widget = QWidget()
+        self.type_row_widget.setProperty("transparentContainer", True)
+        self.type_row_widget.setAutoFillBackground(False)
         self.type_row_widget.setMinimumWidth(0)
         self.type_row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.type_row_widget.setLayout(type_row)
@@ -287,6 +295,18 @@ class PromptTab(QWidget):
         self.project_context_edit.setMinimumHeight(85)
         self.project_context_edit.setMaximumHeight(130)
         ctx_layout.addWidget(self.project_context_edit)
+        self.pull_abstract_context_btn = QPushButton("Подтянуть контекст из текущего текста отчёта")
+        self.pull_abstract_context_btn.setMinimumWidth(0)
+        self.pull_abstract_context_btn.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.pull_abstract_context_btn.setToolTip(
+            "Извлечь структуру глав, статистику блоков и фрагменты Введения/Заключения "
+            "из вкладки 2 для подготовки черновика «РЕФЕРАТ»"
+        )
+        self.pull_abstract_context_btn.clicked.connect(self.pull_context_from_report)
+        self.pull_abstract_context_btn.setVisible(False)
+        ctx_layout.addWidget(self.pull_abstract_context_btn)
         left_layout.addWidget(self.project_context_group)
 
         req_group = QGroupBox("Требования методички / задание")
@@ -536,6 +556,27 @@ class PromptTab(QWidget):
             set_badge_style(self.mode_badge_label, "ok", f"Проектный / IDE-агент ({spec.short_name})")
         else:
             set_badge_style(self.mode_badge_label, "ok", f"Проектный / По главам ({spec.short_name})")
+        self._sync_abstract_context_button()
+
+    def _sync_abstract_context_button(self) -> None:
+        spec = get_doc_type_spec(self._doc_type)
+        sec_low = self.target_section_combo.currentText().strip().lower()
+        show = (spec.prompt_mode == "project") and ("реферат" in sec_low)
+        self.pull_abstract_context_btn.setVisible(show)
+
+    def pull_context_from_report(self) -> str:
+        """Вызвать чистую core-функцию извлечения контекста из текущего текста отчёта."""
+        raw_md = ""
+        if self._report_text_provider is not None:
+            raw_md = self._report_text_provider() or ""
+        extracted = extract_report_context_for_abstract(raw_md)
+        if not extracted:
+            set_badge_style(self.copy_status, "warning", "Текст отчёта пуст")
+            return ""
+        self.project_context_edit.setPlainText(extracted)
+        set_badge_style(self.copy_status, "ok", "Контекст подтянут из текста")
+        self.refresh_preview()
+        return extracted
 
     def _on_project_submode_changed(self) -> None:
         self._update_mode_badge()
@@ -609,6 +650,7 @@ class PromptTab(QWidget):
         self.refresh_preview()
 
     def refresh_preview(self) -> None:
+        self._sync_abstract_context_button()
         prompt = build_prompt(self.get_params())
         self.preview_edit.setPlainText(prompt)
 

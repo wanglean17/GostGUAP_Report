@@ -62,7 +62,7 @@ from core.doc_types import (
     parse_extra_meta,
     suggest_output_filename,
 )
-from core.docx_builder import ReportBuildError, build_report
+from core.docx_builder import ReportBuildError, VkrBundleResult, build_report, export_vkr_bundle
 from core.linter import (
     LintIssue,
     apply_safe_typography_fixes,
@@ -286,6 +286,50 @@ class BuildReportWorker(QThread):
             self.failed.emit(f"Непредвиденная ошибка сборки: {exc}")
 
 
+class VkrBundleWorker(QThread):
+    """Фоновый поток пакетного экспорта комплекта ВКР в выбранную папку."""
+
+    progress_text = Signal(str)
+    finished_ok = Signal(object)  # VkrBundleResult
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        report: ReportDocument,
+        output_dir: Path,
+        assets: Mapping[str, Sequence[str]],
+        base_dir: Path | None = None,
+        office_status: OfficeBackendStatus | None = None,
+        update_fields: bool = False,
+        extra_mermaid_cache_dirs: Sequence[Path] = (),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._report = report
+        self._output_dir = output_dir
+        self._assets = {k: list(v) for k, v in assets.items()}
+        self._base_dir = base_dir
+        self._office_status = office_status or OfficeBackendStatus()
+        self._update_fields = update_fields
+        self._extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
+
+    def run(self) -> None:
+        try:
+            result = export_vkr_bundle(
+                self._report,
+                self._output_dir,
+                assets=self._assets,
+                base_dir=self._base_dir,
+                extra_mermaid_cache_dirs=self._extra_mermaid_cache_dirs,
+                update_fields=self._update_fields,
+                progress_callback=self.progress_text.emit,
+                backend_status=self._office_status,
+            )
+            self.finished_ok.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     """Главное окно GostGUAP Report (5 вкладок + верхняя панель)."""
 
@@ -346,6 +390,7 @@ class MainWindow(QMainWindow):
         self._pdf_renderer: PdfPreviewRenderer | None = None
         self._syncing_table_align = False
         self._build_worker: BuildReportWorker | None = None
+        self._vkr_bundle_worker: VkrBundleWorker | None = None
         self._update_worker: UpdateCheckWorker | None = None
         self._last_build_used_external_engine: bool = False
         self._tray_icon: QSystemTrayIcon | None = None
@@ -473,7 +518,7 @@ class MainWindow(QMainWindow):
         for spec in list_doc_types():
             self.doc_type_combo.addItem(spec.name, spec.id)
         if self.doc_type_combo.view() is not None:
-            self.doc_type_combo.view().setMinimumWidth(290)
+            self.doc_type_combo.view().setMinimumWidth(340)
         self.doc_type_combo.currentIndexChanged.connect(self._on_doc_type_combo_changed)
         row1.addWidget(doc_type_lbl)
         row1.addWidget(self.doc_type_combo)
@@ -885,6 +930,14 @@ class MainWindow(QMainWindow):
         self.build_docx_btn.setProperty("variant", "primary")
         self.build_docx_btn.clicked.connect(self._on_build_docx)
 
+        self.build_vkr_bundle_btn = QPushButton("Собрать пакет ВКР в папку...")
+        self.build_vkr_bundle_btn.setProperty("variant", "primary")
+        self.build_vkr_bundle_btn.setToolTip(
+            "Собрать полный комплект ВКР (ПЗ, задание при режиме separate, отзыв руководителя, рецензию) в выбранную папку"
+        )
+        self.build_vkr_bundle_btn.setVisible(False)
+        self.build_vkr_bundle_btn.clicked.connect(self._on_build_vkr_bundle)
+
         self.save_pdf_btn = QPushButton("Сохранить PDF...")
         self.save_pdf_btn.setEnabled(False)
         self.save_pdf_btn.clicked.connect(self._on_save_pdf)
@@ -898,6 +951,7 @@ class MainWindow(QMainWindow):
         self.open_folder_btn.clicked.connect(self._open_last_folder)
 
         actions.addWidget(self.build_docx_btn)
+        actions.addWidget(self.build_vkr_bundle_btn)
         actions.addWidget(self.save_pdf_btn)
         actions.addWidget(self.open_docx_btn)
         actions.addWidget(self.open_folder_btn)
@@ -919,6 +973,9 @@ class MainWindow(QMainWindow):
             parent=self,
             ai_config_store=self._ai_config_store,
             code_sources_provider=self._get_attached_code_files,
+            report_text_provider=lambda: self.markdown_edit.toPlainText()
+            if hasattr(self, "markdown_edit")
+            else "",
         )
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
@@ -1007,6 +1064,9 @@ class MainWindow(QMainWindow):
                 )
         finally:
             self._syncing_doc_type = False
+
+        if hasattr(self, "build_vkr_bundle_btn"):
+            self.build_vkr_bundle_btn.setVisible(spec.is_vkr)
 
         if prev_type != spec.id and hasattr(self, "build_result_label"):
             self.build_result_label.clear()
@@ -2366,6 +2426,130 @@ class MainWindow(QMainWindow):
             is_warning=True,
         )
         QMessageBox.critical(self, "Ошибка сборки DOCX", error_text)
+
+    def _on_build_vkr_bundle(self) -> None:
+        if self._build_worker is not None and self._build_worker.isRunning():
+            return
+        if self._vkr_bundle_worker is not None and self._vkr_bundle_worker.isRunning():
+            return
+
+        self.ensure_markdown_parsed()
+        if self._parse_result is None:
+            QMessageBox.warning(
+                self,
+                "Нет текста отчёта",
+                "Сначала вставьте текст ВКР на вкладке «Текст отчёта» и нажмите «Разобрать текст».",
+            )
+            return
+
+        doc = self.current_document()
+        if doc is None or not doc.blocks:
+            QMessageBox.warning(
+                self,
+                "Пустой отчёт",
+                "В разобранном тексте нет ни одного блока документа.",
+            )
+            return
+
+        issues = self._refresh_validation()
+        if has_errors(issues):
+            err_lines = [f"• {i.message}" for i in issues if i.level == IssueLevel.ERROR]
+            QMessageBox.warning(
+                self,
+                "Сборка заблокирована",
+                "Устраните ошибки перед сборкой пакета ВКР:\n\n" + "\n".join(err_lines[:10]),
+            )
+            return
+
+        default_dir = str(self._last_docx_path.parent) if self._last_docx_path else ""
+        chosen_dir = QFileDialog.getExistingDirectory(
+            self,
+            "Выберите папку для сохранения пакета ВКР",
+            default_dir,
+        )
+        if not chosen_dir:
+            return
+
+        self.start_vkr_bundle_export(doc, Path(chosen_dir))
+
+    def start_vkr_bundle_export(
+        self,
+        doc: ReportDocument,
+        output_dir: Path,
+        *,
+        update_fields: bool | None = None,
+    ) -> None:
+        """Запустить фоновый экспорт комплекта ВКР в ``output_dir``."""
+        if self._vkr_bundle_worker is not None and self._vkr_bundle_worker.isRunning():
+            return
+
+        base_dir = self._project_path.parent if self._project_path else None
+        if update_fields is None:
+            update_fields = bool(
+                self.use_word_postprocess_check.isChecked() and self._office_status.word_available
+            )
+
+        self.build_docx_btn.setEnabled(False)
+        self.build_vkr_bundle_btn.setEnabled(False)
+        self.build_progress.setVisible(True)
+        self.build_result_label.setVisible(True)
+        set_badge_style(self.build_result_label, "neutral", "Идёт сборка пакета ВКР...")
+
+        worker = VkrBundleWorker(
+            report=doc,
+            output_dir=output_dir,
+            assets=self.assets_panel.get_assets(),
+            base_dir=base_dir,
+            office_status=self._office_status,
+            update_fields=update_fields,
+            extra_mermaid_cache_dirs=(
+                [self._project_mermaid_cache_dir]
+                if self._project_mermaid_cache_dir is not None
+                else []
+            ),
+            parent=self,
+        )
+        worker.progress_text.connect(self._on_build_progress_text)
+        worker.finished_ok.connect(self._on_vkr_bundle_finished)
+        worker.failed.connect(self._on_vkr_bundle_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._vkr_bundle_worker = worker
+        worker.start()
+
+    def _on_vkr_bundle_finished(self, result: VkrBundleResult) -> None:
+        self._vkr_bundle_worker = None
+        self.build_docx_btn.setEnabled(True)
+        self.build_vkr_bundle_btn.setEnabled(True)
+        self.build_progress.setVisible(False)
+        self._last_docx_path = result.main_docx_path
+        self.open_docx_btn.setEnabled(True)
+        self.open_folder_btn.setEnabled(True)
+
+        lines = [f"Пакет ВКР собран в папку: {result.output_dir}"]
+        for path, desc in result.created_files:
+            lines.append(f"• {desc}: {path.name}")
+        if result.fields_updated:
+            lines.append("Поля и содержание основного .docx обновлены в MS Word.")
+        if result.warnings:
+            lines.append("Предупреждения:")
+            lines.extend(f"• {w}" for w in result.warnings)
+            set_badge_style(self.build_result_label, "warning", "\n".join(lines))
+        else:
+            set_badge_style(self.build_result_label, "ok", "\n".join(lines))
+        self.build_result_label.setVisible(True)
+        self.statusBar().showMessage(
+            f"Пакет ВКР готов: {len(result.created_files)} файл(ов)", 8000
+        )
+
+    def _on_vkr_bundle_failed(self, error_text: str) -> None:
+        self._vkr_bundle_worker = None
+        self.build_docx_btn.setEnabled(True)
+        self.build_vkr_bundle_btn.setEnabled(True)
+        self.build_progress.setVisible(False)
+        set_badge_style(self.build_result_label, "error", f"Ошибка сборки пакета ВКР: {error_text}")
+        self.build_result_label.setVisible(True)
+        self.statusBar().showMessage(f"Ошибка сборки пакета ВКР: {error_text}", 8000)
+        QMessageBox.critical(self, "Ошибка сборки пакета ВКР", error_text)
 
     def _ensure_tray_icon(self) -> QSystemTrayIcon | None:
         """Лениво создать QSystemTrayIcon, если системный трей доступен."""

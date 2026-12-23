@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import io
 import re
 from pathlib import Path
@@ -24,8 +25,8 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from PIL import Image
 
-from core.blank_generator import build_assignment_document
-from core.doc_types import get_doc_type_spec, parse_extra_meta
+from core.blank_generator import build_assignment_document, export_companion_blanks
+from core.doc_types import get_doc_type_spec, parse_extra_meta, suggest_output_filename
 from core.code_highlighter import (
     count_code_lines,
     fill_cell_with_code,
@@ -2969,3 +2970,129 @@ def build_report(
     out.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out))
     return out
+
+
+@dataclass
+class VkrBundleResult:
+    """Итог пакетного экспорта комплекта ВКР в выбранную папку (без PySide6)."""
+
+    output_dir: Path
+    main_docx_path: Path
+    companion_paths: list[Path]
+    created_files: list[tuple[Path, str]]  # (путь, человекочитаемое описание)
+    fields_updated: bool = False
+    backend_used: str = "none"
+    warnings: list[str] = field(default_factory=list)
+
+
+def _describe_companion_path(path: Path) -> str:
+    name = path.name
+    if name.endswith("_Задание.docx"):
+        return "Бланк задания на ВКР"
+    if name.endswith("_Отзыв_руководителя.docx"):
+        return "Отзыв руководителя на ВКР"
+    if name.endswith("_Рецензия.docx"):
+        return "Рецензия на ВКР"
+    if name.endswith("_Отзыв_организации.docx"):
+        return "Отзыв профильной организации"
+    return "Сопутствующий документ"
+
+
+def export_vkr_bundle(
+    report: ReportDocument,
+    output_dir: str | Path,
+    *,
+    assets: Mapping[str, Iterable[str]] | None = None,
+    base_dir: str | Path | None = None,
+    template_path: str | Path | None = None,
+    mermaid_cache_dir: str | Path | None = None,
+    extra_mermaid_cache_dirs: Sequence[str | Path] = (),
+    update_fields: bool = False,
+    progress_callback=None,
+    backend_status=None,
+) -> VkrBundleResult:
+    """Пакетно собрать комплект ВКР в ``output_dir`` (чистый core/ API, без PySide6).
+
+    Создаёт:
+    1. Основную пояснительную записку (``.docx``).
+    2. При режиме ``separate`` — отдельный лист задания (``_Задание.docx``).
+    3. При включённых флагах — «Отзыв руководителя» и «Рецензию».
+
+    При ``update_fields=True`` обновляет поля (``NUMPAGES`` в ``РЕФЕРАТ`` и
+    ``СОДЕРЖАНИЕ``) строго на основном ``.docx`` ПЗ через ``office_backend``.
+    """
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    extra = parse_extra_meta(getattr(report, "extra_meta", None) or {})
+    main_filename = suggest_output_filename(report.doc_type, report.title, extra)
+    main_path = target_dir / main_filename
+
+    if progress_callback is not None:
+        progress_callback("Сборка пояснительной записки ВКР...")
+
+    build_report(
+        report,
+        main_path,
+        assets=assets,
+        base_dir=base_dir,
+        template_path=template_path,
+        mermaid_cache_dir=mermaid_cache_dir,
+        extra_mermaid_cache_dirs=extra_mermaid_cache_dirs,
+    )
+
+    if progress_callback is not None:
+        progress_callback("Формирование сопутствующих бланков ВКР...")
+
+    companion_paths = export_companion_blanks(
+        report.doc_type,
+        report.title,
+        extra,
+        main_path,
+    )
+
+    fields_updated = False
+    backend_used = "none"
+    warnings: list[str] = []
+
+    if update_fields:
+        from core.office_backend import detect_office_backend, postprocess_docx
+
+        status = backend_status if backend_status is not None else detect_office_backend()
+        if status.word_available:
+            if progress_callback is not None:
+                progress_callback("Обновление полей и содержания в MS Word...")
+            try:
+                pp = postprocess_docx(
+                    main_path,
+                    report.options,
+                    backend_status=status,
+                    use_word_postprocess=True,
+                    export_pdf=False,
+                    status_callback=progress_callback,
+                )
+                backend_used = pp.backend_used
+                fields_updated = bool(pp.toc_updated or pp.backend_used == "word")
+                warnings.extend(pp.warnings)
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"Не удалось обновить поля в MS Word: {exc}")
+        else:
+            warnings.append(
+                "MS Word недоступен — поля и содержание основного .docx нужно обновить вручную (Ctrl+A → F9)."
+            )
+
+    created_files: list[tuple[Path, str]] = [
+        (main_path, "Пояснительная записка (основной .docx)")
+    ]
+    for cp in companion_paths:
+        created_files.append((cp, _describe_companion_path(cp)))
+
+    return VkrBundleResult(
+        output_dir=target_dir,
+        main_docx_path=main_path,
+        companion_paths=companion_paths,
+        created_files=created_files,
+        fields_updated=fields_updated,
+        backend_used=backend_used,
+        warnings=warnings,
+    )

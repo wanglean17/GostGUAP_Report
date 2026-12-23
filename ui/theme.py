@@ -62,6 +62,10 @@ QLabel {
     background-color: transparent;
 }
 
+QWidget[transparentContainer="true"] {
+    background-color: transparent;
+}
+
 QFrame#TopBar {
     background-color: #181C24;
     border-bottom: 1px solid #2A3140;

@@ -1,4 +1,4 @@
-"""Отдельное окно создания только титульного листа (.docx) для всех 6 типов работ."""
+"""Отдельное окно создания только титульного листа (.docx) для всех типов работ."""
 
 from __future__ import annotations
 
@@ -89,6 +89,7 @@ class TitleStandaloneWindow(QDialog):
         self.title_form = TitleFormWidget(
             presets=presets,
             presets_path=presets_path,
+            title_only_mode=True,
             parent=scroll,
         )
         self.title_form.presets_updated.connect(self.presets_updated.emit)

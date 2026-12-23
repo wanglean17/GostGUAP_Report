@@ -22,14 +22,19 @@ from core.doc_types import (
     get_doc_type_spec,
     parse_extra_meta,
     resolve_team_students,
+    resolve_vkr_reviewer_enabled,
+    strip_outer_quotes,
     suggest_student_cases,
+    suggest_student_dative,
 )
 from core.models import TitleData
 from core.paths import get_asset_path
-from core.title_generator import _pin_paragraph_to_bottom_margin
+from core.title_generator import _fill_wrapped_topic_table, _format_vkr_head_dept_line, _pin_paragraph_to_bottom_margin
 
 PRACTICE_ASSIGNMENT_TEMPLATE = get_asset_path("templates", "practice_assignment.docx")
 PRACTICE_REVIEW_TEMPLATE = get_asset_path("templates", "practice_review.docx")
+VKR_SUPERVISOR_REVIEW_TEMPLATE = get_asset_path("templates", "vkr", "vkr_supervisor_review.docx")
+VKR_REVIEW_TEMPLATE = get_asset_path("templates", "vkr", "vkr_review.docx")
 
 _FONT_NAME = "Times New Roman"
 
@@ -1223,6 +1228,459 @@ def build_practice_review_document(
 
 
 # ---------------------------------------------------------------------------
+# 3B. Бланки ВКР: задание, отзыв руководителя (otz_2) и рецензия (rec)
+# ---------------------------------------------------------------------------
+
+
+def _replace_following_lined_table_with_text(
+    doc: DocxDocument,
+    heading_prefix: str,
+    text: str,
+    *,
+    size_pt: float = 11.5,
+    first_line_cm: float = 1.25,
+    align=WD_ALIGN_PARAGRAPH.JUSTIFY,
+    lowercase_if_inline: bool = False,
+) -> bool:
+    """Найти абзац-заголовок по префиксу; если ``text`` непуст — заменить следующую пустую таблицу линий текстом.
+
+    Исключает висящие пустые строки ``__________`` под уже заполненным текстом.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    prefix_low = heading_prefix.strip().lower()
+    body = doc.element.body
+    children = list(body)
+    for idx, ch in enumerate(children):
+        if ch.tag != qn("w:p"):
+            continue
+        p_text = "".join(ch.itertext()).strip().lower()
+        if not p_text.startswith(prefix_low):
+            continue
+        # Нашли заголовок: ищем непосредственно следующую таблицу (пустую разлиновку)
+        tbl_el = None
+        for nxt in children[idx + 1 : idx + 3]:
+            if nxt.tag == qn("w:tbl"):
+                tbl_el = nxt
+                break
+            if nxt.tag == qn("w:p") and "".join(nxt.itertext()).strip():
+                break
+        if tbl_el is None:
+            return False
+
+        raw_lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+        if lowercase_if_inline and raw_lines:
+            raw_lines[0] = _lowercase_mid_sentence(raw_lines[0])
+        insert_after = ch
+        for li, ln in enumerate(raw_lines):
+            new_p_el = OxmlElement("w:p")
+            insert_after.addnext(new_p_el)
+            insert_after = new_p_el
+            p_obj = Paragraph(new_p_el, doc)
+            p_obj.alignment = align
+            pf = p_obj.paragraph_format
+            pf.left_indent = Cm(0)
+            pf.right_indent = Cm(0)
+            pf.first_line_indent = Cm(first_line_cm)
+            pf.space_before = Pt(0.0)
+            pf.space_after = Pt(1.5 if size_pt <= 10.5 else (3.0 if li == len(raw_lines) - 1 else 1.5))
+            pf.line_spacing = 1.05 if size_pt <= 10.5 else 1.15
+            run = p_obj.add_run(ln)
+            _set_run_font(run, size_pt=size_pt)
+
+        body.remove(tbl_el)
+        return True
+    return False
+
+
+def _fill_vkr_review_header_tables(
+    doc: DocxDocument,
+    doc_type: str,
+    title: TitleData,
+    extra: DocExtraMeta,
+) -> None:
+    """Заполнить шапку (тема, студент, направление/специальность) в отзыве и рецензии."""
+    spec = get_doc_type_spec(doc_type)
+
+    # T0: на тему
+    if len(doc.tables) > 0:
+        _fill_wrapped_topic_table(doc.tables[0], title.work_title, max_first_len=60)
+
+    # T1: выполненную студентом группы №
+    if len(doc.tables) > 1:
+        t1 = doc.tables[1]
+        _set_cell_text(
+            t1.rows[0].cells[1],
+            title.student_group.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            t1.rows[0].cells[3],
+            title.student_name.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+
+    # T2: по направлению подготовки / по специальности
+    if len(doc.tables) > 2:
+        t2 = doc.tables[2]
+        _set_cell_text(
+            t2.rows[0].cells[0],
+            spec.vkr_direction_label,
+            align=WD_ALIGN_PARAGRAPH.LEFT,
+            size_pt=11.5,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            t2.rows[0].cells[1],
+            extra.direction_code.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            t2.rows[0].cells[3],
+            extra.direction_name.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+        cap_name = (
+            "(наименование специальности)"
+            if spec.vkr_degree_level == "specialist"
+            else "(наименование направления)"
+        )
+        _set_cell_text(
+            t2.rows[1].cells[3],
+            cap_name,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=8.5,
+            italic=True,
+            valign=WD_ALIGN_VERTICAL.TOP,
+            space_before_pt=1.0,
+            space_after_pt=0.0,
+        )
+
+
+def _fill_vkr_signer_table(table, position: str, name: str) -> None:
+    _set_cell_text(
+        table.rows[0].cells[0],
+        position.strip(),
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        size_pt=11.0,
+        valign=WD_ALIGN_VERTICAL.BOTTOM,
+        space_before_pt=8.0,
+        space_after_pt=1.0,
+    )
+    _set_cell_text(
+        table.rows[0].cells[4],
+        name.strip(),
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        size_pt=11.0,
+        valign=WD_ALIGN_VERTICAL.BOTTOM,
+        space_before_pt=8.0,
+        space_after_pt=1.0,
+    )
+
+
+def _fill_vkr_consultants_table(table, extra: DocExtraMeta) -> None:
+    n_slots = len(table.rows) // 2
+    for idx in range(n_slots):
+        cons = extra.vkr_consultants[idx] if idx < len(extra.vkr_consultants) else None
+        if cons is None:
+            continue
+        pos = cons.position.strip()
+        role = cons.role_or_section.strip()
+        if pos and role:
+            left_txt = f"{pos} ({role})"
+        else:
+            left_txt = pos or role
+        vr = table.rows[2 * idx]
+        sb = 6.0 if idx > 0 else 8.0
+        _set_cell_text(
+            vr.cells[0],
+            left_txt,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=sb,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            vr.cells[4],
+            cons.name.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=sb,
+            space_after_pt=1.0,
+        )
+
+
+def build_vkr_assignment_document(
+    doc_type: str,
+    title: TitleData,
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> DocxDocument:
+    """Сформировать бланк задания на ВКР (bak / mag / spec_dr / spec_dp)."""
+    spec = get_doc_type_spec(doc_type)
+    extra = parse_extra_meta(extra_meta)
+    tpl_path = get_asset_path(*spec.vkr_assignment_template_rel_path.split("/"))
+    if not tpl_path.exists():
+        raise FileNotFoundError(f"VKR assignment template not found: {tpl_path}")
+
+    doc = Document(str(tpl_path))
+
+    # Заведующий кафедрой
+    for p in doc.paragraphs:
+        if "заведующий кафедрой" in p.text.lower():
+            _set_paragraph_text(p, _format_vkr_head_dept_line(title.department, extra), size_pt=12.0)
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(2)
+            break
+
+    # T0: подпись зав. кафедрой
+    if len(doc.tables) > 0:
+        _fill_vkr_signer_table(doc.tables[0], extra.head_of_dept_position, extra.head_of_dept_name)
+
+    # T1: студенту группы № + ФИО в дательном падеже
+    fio_dat = (
+        extra.student_fio_dative.strip()
+        or (suggest_student_dative(title.student_name.strip()) if title.student_name.strip() else "")
+    )
+    if len(doc.tables) > 1:
+        t1 = doc.tables[1]
+        _set_cell_text(
+            t1.rows[0].cells[1],
+            title.student_group.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=4.0,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            t1.rows[0].cells[3],
+            fio_dat,
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=4.0,
+            space_after_pt=1.0,
+        )
+
+    # T2: на тему (без двойных кавычек)
+    if len(doc.tables) > 2:
+        _fill_wrapped_topic_table(doc.tables[2], title.work_title, max_first_len=60)
+
+    # T3: приказ ГУАП
+    if len(doc.tables) > 3:
+        t3 = doc.tables[3]
+        _set_cell_text(
+            t3.rows[0].cells[1],
+            strip_outer_quotes(extra.order_date),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+        _set_cell_text(
+            t3.rows[0].cells[3],
+            extra.order_number.strip(),
+            align=WD_ALIGN_PARAGRAPH.CENTER,
+            size_pt=11.0,
+            valign=WD_ALIGN_VERTICAL.BOTTOM,
+            space_before_pt=6.0,
+            space_after_pt=1.0,
+        )
+
+    # Подписи в конце — найдём по порядку с конца (студент, [консультанты], руководитель)
+    # Сохраняем ссылки на таблицы ДО замены пустых разлиновок текстом!
+    all_tables = list(doc.tables)
+    student_tbl = all_tables[-1]
+    if spec.has_consultants:
+        cons_tbl = all_tables[-2]
+        sup_tbl = all_tables[-3]
+    else:
+        cons_tbl = None
+        sup_tbl = all_tables[-2]
+
+    _fill_vkr_signer_table(sup_tbl, title.teacher_position, title.teacher_name)
+    if cons_tbl is not None:
+        _fill_vkr_consultants_table(cons_tbl, extra)
+
+    _set_cell_text(
+        student_tbl.rows[0].cells[1],
+        title.student_group.strip(),
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        size_pt=11.0,
+        valign=WD_ALIGN_VERTICAL.BOTTOM,
+        space_before_pt=6.0,
+        space_after_pt=1.0,
+    )
+    _set_cell_text(
+        student_tbl.rows[0].cells[5],
+        title.student_name.strip(),
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        size_pt=11.0,
+        valign=WD_ALIGN_VERTICAL.BOTTOM,
+        space_before_pt=6.0,
+        space_after_pt=1.0,
+    )
+
+    # Срок сдачи
+    due_val = extra.due_date.strip()
+    for p in doc.paragraphs:
+        if p.text.strip().lower().startswith("срок сдачи"):
+            if due_val:
+                base_lbl = p.text.split("_")[0].strip()
+                _set_paragraph_text(p, f"{base_lbl} {due_val}", size_pt=12.0)
+            break
+
+    # Заполнение разделов задания (удаляем пустые линии под заполненным текстом!)
+    if spec.id in ("vkr_bachelor", "vkr_master"):
+        if spec.id == "vkr_bachelor":
+            pairs = [
+                ("Цель работы:", extra.vkr_goal),
+                ("Задачи, подлежащие решению:", extra.vkr_tasks),
+                ("Содержание работы", extra.vkr_contents),
+            ]
+        else:
+            pairs = [
+                ("Цель исследования:", extra.vkr_goal),
+                ("Задачи исследования:", extra.vkr_tasks),
+                ("Содержание диссертации", extra.vkr_contents),
+            ]
+        for heading, val in pairs:
+            _replace_following_lined_table_with_text(doc, heading, val, size_pt=11.5)
+    elif spec.id == "vkr_spec_work":
+        pairs = [
+            ("1 Основные исходные данные", extra.vkr_spec_initial_data),
+            ("2 Перечень и примерное содержание", extra.vkr_spec_sections),
+            ("3 Задание на научно-библиографический поиск", extra.vkr_spec_bib_search),
+            ("4 Задачи по разделу экономики", extra.vkr_spec_economics),
+            ("5 Задачи по разделу охраны труда", extra.vkr_spec_safety),
+            ("6 Перечень обязательных чертежей", extra.vkr_spec_drawings),
+        ]
+        for heading, val in pairs:
+            _replace_following_lined_table_with_text(doc, heading, val, size_pt=10.5)
+    elif spec.id == "vkr_spec_project":
+        pairs = [
+            ("1 Основные исходные данные", extra.vkr_spec_initial_data),
+            ("2 Перечень и примерное содержание", extra.vkr_spec_sections),
+            ("3 Задание на научно-библиографический поиск", extra.vkr_spec_bib_search),
+            ("4 Задачи конструирования и технологии", extra.vkr_spec_design_tech),
+            ("5 Задачи по разделу экономики", extra.vkr_spec_economics),
+            ("6 Задачи по разделу охраны труда", extra.vkr_spec_safety),
+            ("7 Перечень обязательных чертежей", extra.vkr_spec_drawings),
+        ]
+        for heading, val in pairs:
+            _replace_following_lined_table_with_text(doc, heading, val, size_pt=10.5)
+
+    _strip_outline_and_headings(doc)
+    return doc
+
+
+def _format_antiplagiat_sentence(extra: DocExtraMeta) -> str:
+    sys_name = extra.antiplagiat_system.strip() or "_____________________________"
+    date_val = extra.antiplagiat_date.strip()
+    pct_raw = extra.antiplagiat_percent.strip().rstrip("%").strip()
+
+    date_part = date_val if date_val else "«___» __________ 20___ г."
+    pct_part = f"{pct_raw}%" if pct_raw else "___%"
+    return (
+        f"Проверка текста выпускной квалификационной работы с использованием системы {sys_name}, "
+        f"проводившаяся {date_part}, показывает оригинальность содержания на уровне {pct_part}."
+    )
+
+
+def build_vkr_supervisor_review_document(
+    doc_type: str,
+    title: TitleData,
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> DocxDocument:
+    """Сформировать «Отзыв руководителя на ВКР» по очищенному шаблону ``vkr_supervisor_review.docx``."""
+    extra = parse_extra_meta(extra_meta)
+    if not VKR_SUPERVISOR_REVIEW_TEMPLATE.exists():
+        raise FileNotFoundError(f"VKR supervisor review template not found: {VKR_SUPERVISOR_REVIEW_TEMPLATE}")
+
+    doc = Document(str(VKR_SUPERVISOR_REVIEW_TEMPLATE))
+    _fill_vkr_review_header_tables(doc, doc_type, title, extra)
+
+    # Сохраняем ссылку на таблицу подписи руководителя ДО удаления пустых таблиц
+    signer_tbl = doc.tables[-1]
+    _fill_vkr_signer_table(signer_tbl, title.teacher_position, title.teacher_name)
+
+    sections = [
+        ("Актуальность и новизна темы работы:", extra.vkr_sup_actuality),
+        ("Цель и задачи работы:", extra.vkr_sup_goal_tasks),
+        ("Общая оценка выполнения поставленной перед студентом задачи", extra.vkr_sup_overall_eval),
+        ("Степень самостоятельности и способности к исследовательской работе", extra.vkr_sup_independence),
+        ("Степень грамотности изложения и оформления материала:", extra.vkr_sup_literacy),
+        ("Оценка деятельности студента в период подготовки", extra.vkr_sup_activity),
+        ("Общий вывод:", extra.vkr_sup_conclusion),
+    ]
+    for heading, val in sections:
+        _replace_following_lined_table_with_text(doc, heading, val, size_pt=11.5)
+
+    anti_text = _format_antiplagiat_sentence(extra)
+    for p in doc.paragraphs:
+        if p.text.strip().lower().startswith("проверка текста выпускной квалификационной работы"):
+            _set_paragraph_text(p, anti_text, size_pt=11.5)
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+            break
+
+    _strip_outline_and_headings(doc)
+    return doc
+
+
+def build_vkr_review_document(
+    doc_type: str,
+    title: TitleData,
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> DocxDocument:
+    """Сформировать «Рецензия на ВКР» по очищенному шаблону ``vkr_review.docx``."""
+    extra = parse_extra_meta(extra_meta)
+    if not VKR_REVIEW_TEMPLATE.exists():
+        raise FileNotFoundError(f"VKR review template not found: {VKR_REVIEW_TEMPLATE}")
+
+    doc = Document(str(VKR_REVIEW_TEMPLATE))
+    _fill_vkr_review_header_tables(doc, doc_type, title, extra)
+
+    signer_tbl = doc.tables[-1]
+    _fill_vkr_signer_table(signer_tbl, extra.reviewer_position, extra.reviewer_name)
+
+    sections = [
+        ("Актуальность темы исследования:", extra.vkr_rec_actuality),
+        ("Краткая характеристика структуры работы", extra.vkr_rec_structure),
+        ("Достоинства работы", extra.vkr_rec_strengths),
+        ("Недостатки работы", extra.vkr_rec_weaknesses),
+        ("Общий вывод о выпускной квалификационной работе", extra.vkr_rec_conclusion),
+        ("Мнение рецензента об оценке работы:", extra.vkr_rec_grade),
+    ]
+    for heading, val in sections:
+        _replace_following_lined_table_with_text(doc, heading, val, size_pt=11.5)
+
+    _strip_outline_and_headings(doc)
+    return doc
+
+
+# ---------------------------------------------------------------------------
 # 4. Диспетчер и экспорт сопутствующих .docx-бланков
 # ---------------------------------------------------------------------------
 
@@ -1236,6 +1694,8 @@ def build_assignment_document(
     spec = get_doc_type_spec(doc_type)
     if not spec.has_assignment_blank:
         return None
+    if spec.is_vkr:
+        return build_vkr_assignment_document(spec.id, title, extra_meta)
     if spec.id == "coursework":
         return build_coursework_assignment_document(title, extra_meta)
     if spec.id == "internship":
@@ -1249,7 +1709,7 @@ def export_companion_blanks(
     extra_meta: Mapping[str, Any] | DocExtraMeta | None,
     report_output_path: str | Path,
 ) -> list[Path]:
-    """Сохранить отдельные сопутствующие бланки рядом с отчётом (``separate`` / отзыв).
+    """Сохранить отдельные сопутствующие бланки рядом с отчётом (``separate`` / отзыв / рецензия).
 
     Возвращает список созданных путей.
     """
@@ -1273,5 +1733,17 @@ def export_companion_blanks(
         review_path = out_dir / f"{stem}_Отзыв_организации.docx"
         review_doc.save(str(review_path))
         created.append(review_path)
+
+    if spec.is_vkr:
+        if extra.include_vkr_supervisor_review:
+            sup_doc = build_vkr_supervisor_review_document(spec.id, title, extra)
+            sup_path = out_dir / f"{stem}_Отзыв_руководителя.docx"
+            sup_doc.save(str(sup_path))
+            created.append(sup_path)
+        if resolve_vkr_reviewer_enabled(spec.id, extra):
+            rev_doc = build_vkr_review_document(spec.id, title, extra)
+            rev_path = out_dir / f"{stem}_Рецензия.docx"
+            rev_doc.save(str(rev_path))
+            created.append(rev_path)
 
     return created

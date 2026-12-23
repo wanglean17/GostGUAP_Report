@@ -217,7 +217,106 @@ def _doc_role_phrase(p: PromptParams) -> str:
         pk_gen = pk[:-2] + "ой" if pk.lower().endswith("ая") else pk
         pt = (p.practice_type or "").strip()
         return f"отчёта по {pk_gen} ({pt}) практике" if pt else f"отчёта по {pk_gen} практике"
+    if spec.id == "vkr_bachelor":
+        return "выпускной квалификационной работы (бакалаврской работы)"
+    if spec.id == "vkr_master":
+        return "выпускной квалификационной работы (магистерской диссертации)"
+    if spec.id == "vkr_spec_work":
+        return "выпускной квалификационной работы специалиста (дипломной работы)"
+    if spec.id == "vkr_spec_project":
+        return "выпускной квалификационной работы специалиста (дипломного проекта)"
     return spec.name.lower()
+
+
+def extract_report_context_for_abstract(markdown_text: str, *, max_snippet_chars: int = 700) -> str:
+    """Извлечь компактный контекст из текущего Markdown отчёта для черновика ``РЕФЕРАТ``.
+
+    Использует штатный парсер ``core.parser.parse_markdown`` (без дублирования разбора
+    и без зависимости от ``PySide6``): возвращает перечень разделов, статистику блоков
+    и фрагменты «Введения» / «Заключения».
+    """
+    from core.models import BlockType
+    from core.parser import parse_markdown
+
+    raw = (markdown_text or "").strip()
+    if not raw:
+        return ""
+
+    doc = parse_markdown(raw).document
+    headings: list[str] = []
+    intro_parts: list[str] = []
+    concl_parts: list[str] = []
+    current_bucket: str | None = None
+
+    n_tables = 0
+    n_figs = 0
+    n_listings = 0
+    n_formulas = 0
+    n_apps = 0
+
+    for b in doc.blocks:
+        bt = b.block_type
+        txt = (b.text or "").strip()
+        low_txt = txt.lower()
+        if bt in (BlockType.SECTION, BlockType.SUBSECTION, BlockType.ITEM_HEADING):
+            if txt:
+                headings.append(txt)
+            norm = low_txt.lstrip("0123456789. \t")
+            if norm.startswith("введение"):
+                current_bucket = "intro"
+            elif norm.startswith(("заключение", "выводы")):
+                current_bucket = "concl"
+            else:
+                current_bucket = None
+        elif bt == BlockType.PAGE_BREAK_SECTION:
+            kind = str(b.meta.get("kind") or "")
+            if kind == "introduction":
+                current_bucket = "intro"
+                headings.append("ВВЕДЕНИЕ")
+            elif kind == "conclusions":
+                current_bucket = "concl"
+                headings.append("ЗАКЛЮЧЕНИЕ")
+            else:
+                current_bucket = None
+        elif bt == BlockType.APPENDIX:
+            current_bucket = None
+            n_apps += 1
+            lbl = str(b.meta.get("label") or "").strip()
+            headings.append(f"ПРИЛОЖЕНИЕ {lbl}".strip())
+        elif bt == BlockType.PARAGRAPH and txt:
+            if current_bucket == "intro" and len(" ".join(intro_parts)) < max_snippet_chars:
+                intro_parts.append(txt)
+            elif current_bucket == "concl" and len(" ".join(concl_parts)) < max_snippet_chars:
+                concl_parts.append(txt)
+        elif bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            n_tables += 1
+        elif bt in (BlockType.FIGURE, BlockType.DIAGRAM):
+            n_figs += 1
+        elif bt == BlockType.FIGURE_GROUP:
+            n_figs += len(b.children) if getattr(b, "children", None) else 1
+        elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+            n_listings += 1
+        elif bt == BlockType.FORMULA_BLOCK:
+            n_formulas += 1
+
+    n_refs = len(doc.references)
+    lines: list[str] = [
+        f"Статистика текущего текста: {n_figs} рис., {n_tables} табл., "
+        f"{n_listings} лист., {n_formulas} форм., {n_apps} прил., {n_refs} источников."
+    ]
+    if headings:
+        lines.append("Структура разделов:")
+        for h in headings[:24]:
+            lines.append(f"- {h}")
+        if len(headings) > 24:
+            lines.append(f"- ... (ещё {len(headings) - 24} разделов)")
+    if intro_parts:
+        intro_clip = " ".join(intro_parts)[:max_snippet_chars].strip()
+        lines.append(f"Фрагмент «Введения»: {intro_clip}")
+    if concl_parts:
+        concl_clip = " ".join(concl_parts)[:max_snippet_chars].strip()
+        lines.append(f"Фрагмент «Заключения»: {concl_clip}")
+    return "\n".join(lines)
 
 
 def _build_project_chapter_prompt(p: PromptParams) -> str:
@@ -258,6 +357,17 @@ def _build_project_chapter_prompt(p: PromptParams) -> str:
     ]
     if p.include_diagrams:
         rules.append(_diagram_rule(dash))
+
+    if "реферат" in target.lower():
+        rules.append(
+            "ТРЕБОВАНИЯ К ЧЕРНОВИКУ «РЕФЕРАТ» (ГОСТ 7.32-2017): "
+            "начни строго с `## РЕФЕРАТ`, на следующей строке вставь токен "
+            "`[АВТОСТАТИСТИКА РЕФЕРАТА]` (он автоматически подставит актуальное число "
+            "страниц Word { NUMPAGES }, рис., табл., прил. и источников при сборке), "
+            "затем строку `КЛЮЧЕВЫЕ СЛОВА: ...` (5–15 терминов ВЕРХНИМ РЕГИСТРОМ через запятую), "
+            "затем кратко (до 1 страницы): объект исследования, цель работы, методы, "
+            "полученные результаты, область применения и практическую значимость."
+        )
 
     out = ["\n".join(head)]
     if p.project_context.strip():
@@ -301,7 +411,7 @@ def _build_project_ide_agent_prompt(p: PromptParams) -> str:
     ]
 
     syntax = [
-        "Структурные элементы (каждый с новой страницы при сборке): `## РЕФЕРАТ` (включая строку статистики `Отчёт XX с., ...` и `КЛЮЧЕВЫЕ СЛОВА: ...`), "
+        "Структурные элементы (каждый с новой страницы при сборке): `## РЕФЕРАТ` (второй строкой строго токен `[АВТОСТАТИСТИКА РЕФЕРАТА]` для автоматического подсчёта страниц Word `{ NUMPAGES }`, рис., табл., прил. и источников, затем `КЛЮЧЕВЫЕ СЛОВА: ...`), "
         "`## ТЕРМИНЫ И ОПРЕДЕЛЕНИЯ`, `## ПЕРЕЧЕНЬ СОКРАЩЕНИЙ И ОБОЗНАЧЕНИЙ`, `## ВВЕДЕНИЕ`, `## ЗАКЛЮЧЕНИЕ`, "
         f"`## {refs_title}`, `## ПРИЛОЖЕНИЕ А` (далее `Б`, `В`… с заголовком `*Название приложения*` строкой ниже).",
         "Основная часть: `## 1 Название`, `### 1.1 Название`, `#### 1.1.1 Название` (без точек в конце).",
@@ -318,6 +428,11 @@ def _build_project_ide_agent_prompt(p: PromptParams) -> str:
     if spec.min_references > 0:
         syntax.append(
             f"Список использованных источников должен содержать не менее {spec.min_references} реальных источников по ГОСТ Р 7.0.100-2018."
+        )
+    if spec.is_vkr and spec.vkr_degree_level == "specialist":
+        syntax.append(
+            "Для ВКР специалиста дополнительно предусмотри раздел экономики и организации производства, "
+            "а также раздел охраны труда и безопасности жизнедеятельности."
         )
 
     out = ["\n".join(head)]

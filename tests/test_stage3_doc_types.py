@@ -73,7 +73,7 @@ def test_no_pyside6_in_core_and_cli() -> None:
 
 
 def test_doc_types_registry_and_skeletons() -> None:
-    assert set(DOC_TYPES.keys()) == {
+    expected_student = {
         "lab",
         "practice_work",
         "coursework",
@@ -81,7 +81,16 @@ def test_doc_types_registry_and_skeletons() -> None:
         "control_work",
         "essay",
     }
-    assert len(list_doc_types()) == 6
+    expected_vkr = {
+        "vkr_bachelor",
+        "vkr_master",
+        "vkr_spec_work",
+        "vkr_spec_project",
+    }
+    assert set(DOC_TYPES.keys()) == expected_student | expected_vkr
+    assert len(list_doc_types(category="student_work")) == 6
+    assert len(list_doc_types(category="vkr")) == 4
+    assert len(list_doc_types()) == 10
     assert get_doc_type_spec("unknown_type").id == "lab"
 
     for spec in list_doc_types():

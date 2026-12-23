@@ -20,6 +20,8 @@ from core.doc_types import (
     get_doc_type_spec,
     parse_extra_meta,
     resolve_team_students,
+    strip_outer_quotes,
+    suggest_student_cases,
 )
 from core.models import TitleData
 from core.paths import get_asset_path
@@ -496,6 +498,187 @@ def _fill_practice_title(
         _pin_paragraph_to_bottom_margin(city_para)
 
 
+def _format_vkr_head_dept_line(department_num: str, extra: DocExtraMeta) -> str:
+    """Сформировать строку «Заведующий кафедрой № ...» (или с полным названием)."""
+    if extra.department_mode == "name" and extra.department_name.strip():
+        dname = extra.department_name.strip()
+        if dname.lower().startswith("кафедра"):
+            dname = dname[len("кафедра") :].strip()
+        return f"Заведующий кафедрой {dname}"
+    num = (department_num or "").strip()
+    return f"Заведующий кафедрой № {num}" if num else "Заведующий кафедрой № ___"
+
+
+def _fill_wrapped_topic_table(table, topic: str, *, max_first_len: int = 58) -> None:
+    """Заполнить таблицу «на тему» без раздувания строк и без двойных кавычек."""
+    clean = strip_outer_quotes(topic)
+    if not clean:
+        return
+    # Разбиваем на строки по границам слов, чтобы длинная тема красиво ложилась на подчёркивания
+    rows = table.rows
+    n_rows = len(rows)
+    if n_rows == 0:
+        return
+    first_cell = rows[0].cells[1] if len(rows[0].cells) > 1 else rows[0].cells[0]
+    if n_rows == 1 or len(clean) <= max_first_len:
+        _set_cell_text_preserving_style(first_cell, clean)
+        for p in first_cell.paragraphs:
+            _center_paragraph_clean(p)
+        return
+
+    words = clean.split()
+    lines: list[str] = []
+    limits = [max_first_len] + [72] * (n_rows - 1)
+    cur = ""
+    row_idx = 0
+    for w in words:
+        lim = limits[row_idx]
+        cand = f"{cur} {w}".strip() if cur else w
+        if len(cand) <= lim or not cur:
+            cur = cand
+        elif row_idx < n_rows - 1:
+            lines.append(cur)
+            row_idx += 1
+            cur = w
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+
+    for idx, line_text in enumerate(lines[:n_rows]):
+        target_cell = (rows[idx].cells[1] if idx == 0 and len(rows[idx].cells) > 1 else rows[idx].cells[0])
+        _set_cell_text_preserving_style(target_cell, line_text)
+        for p in target_cell.paragraphs:
+            _center_paragraph_clean(p)
+
+
+def _fill_vkr_title(
+    doc: DocxDocument,
+    title: TitleData,
+    doc_type_id: str,
+    extra: DocExtraMeta,
+) -> None:
+    """Заполнить очищенные шаблоны титульников ВКР (bak / mag / spec_dr / spec_dp)."""
+    spec = get_doc_type_spec(doc_type_id)
+    _remove_leading_empty_paragraphs(doc)
+
+    # 0. Гарантируем строгий CENTER в 3-строчной шапке ГУАП (по 10 пт, чтобы строки не переносились) и сброс space_before
+    for idx, line in enumerate(OFFICIAL_HEADER_LINES):
+        if idx < len(doc.paragraphs):
+            p_hdr = doc.paragraphs[idx]
+            text = (
+                "«САНКТ-ПЕТЕРБУРГСКИЙ ГОСУДАРСТВЕННЫЙ УНИВЕРСИТЕТ\nАЭРОКОСМИЧЕСКОГО ПРИБОРОСТРОЕНИЯ»"
+                if idx == 2
+                else line
+            )
+            _style_header_paragraph(p_hdr, text, size_pt=10.0)
+            if idx == 2:
+                p_hdr.paragraph_format.space_after = Pt(6 if spec.has_consultants else 10)
+
+    # 1. Заведующий кафедрой
+    dept_para = _find_paragraph_containing(doc, "Заведующий кафедрой")
+    if dept_para is not None:
+        _set_paragraph_text_preserving_style(
+            dept_para,
+            _format_vkr_head_dept_line(title.department, extra),
+        )
+        dept_para.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        dept_para.paragraph_format.space_before = Pt(0)
+        dept_para.paragraph_format.space_after = Pt(2)
+
+    # T0: подпись зав. кафедрой
+    if len(doc.tables) > 0:
+        t0 = doc.tables[0]
+        _set_cell_text_preserving_style(t0.rows[0].cells[0], extra.head_of_dept_position.strip())
+        _set_cell_text_preserving_style(t0.rows[0].cells[4], extra.head_of_dept_name.strip())
+        for ci in (0, 4):
+            for p in t0.rows[0].cells[ci].paragraphs:
+                _center_paragraph_clean(p)
+
+    # T1: на тему (3 строки, без двойных кавычек)
+    if len(doc.tables) > 1:
+        _fill_wrapped_topic_table(doc.tables[1], title.work_title, max_first_len=58)
+
+    # T2: выполнена / выполнен (ФИО в творительном падеже)
+    if len(doc.tables) > 2:
+        t2 = doc.tables[2]
+        fio_ins = (
+            extra.student_name_ins.strip()
+            or extra.student_fio_instrumental.strip()
+            or (suggest_student_cases(title.student_name.strip())[1] if title.student_name.strip() else "")
+        )
+        cell_ins = t2.rows[0].cells[1]
+        _set_cell_text_preserving_style(cell_ins, fio_ins)
+        for p in cell_ins.paragraphs:
+            _center_paragraph_clean(p)
+
+    # T3: направление / специальность и направленность
+    if len(doc.tables) > 3:
+        t3 = doc.tables[3]
+        for row_i, code_val, name_val in (
+            (0, extra.direction_code.strip(), extra.direction_name.strip()),
+            (2, extra.profile_code.strip(), extra.profile_name.strip()),
+        ):
+            if row_i < len(t3.rows):
+                c_code = t3.rows[row_i].cells[1]
+                c_name = t3.rows[row_i].cells[3]
+                _set_cell_text_preserving_style(c_code, code_val)
+                _set_cell_text_preserving_style(c_name, name_val)
+                for cell in (c_code, c_name):
+                    cell.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
+                    for p in cell.paragraphs:
+                        _center_paragraph_clean(p)
+
+    # T4: Студент группы №
+    if len(doc.tables) > 4:
+        t4 = doc.tables[4]
+        _set_cell_text_preserving_style(t4.rows[0].cells[1], title.student_group.strip())
+        _set_cell_text_preserving_style(t4.rows[0].cells[5], title.student_name.strip())
+        for ci in (1, 5):
+            for p in t4.rows[0].cells[ci].paragraphs:
+                _center_paragraph_clean(p)
+
+    # T5: Руководитель
+    if len(doc.tables) > 5:
+        t5 = doc.tables[5]
+        _set_cell_text_preserving_style(t5.rows[0].cells[0], title.teacher_position.strip())
+        _set_cell_text_preserving_style(t5.rows[0].cells[4], title.teacher_name.strip())
+        for ci in (0, 4):
+            for p in t5.rows[0].cells[ci].paragraphs:
+                _center_paragraph_clean(p)
+
+    # T6: Консультанты (spec_dr: 2, spec_dp: 3)
+    if spec.has_consultants and len(doc.tables) > 6:
+        t6 = doc.tables[6]
+        n_slots = len(t6.rows) // 2
+        for idx in range(n_slots):
+            cons = extra.vkr_consultants[idx] if idx < len(extra.vkr_consultants) else None
+            if cons is None:
+                continue
+            left_parts = [p for p in (cons.position.strip(), cons.role_or_section.strip()) if p]
+            left_txt = ", ".join(left_parts) if left_parts else ""
+            if len(left_parts) == 2 and cons.role_or_section.strip():
+                left_txt = f"{cons.position.strip()} ({cons.role_or_section.strip()})"
+            vr = t6.rows[2 * idx]
+            _set_cell_text_preserving_style(vr.cells[0], left_txt)
+            _set_cell_text_preserving_style(vr.cells[4], cons.name.strip())
+            for ci in (0, 4):
+                for p in vr.cells[ci].paragraphs:
+                    _center_paragraph_clean(p)
+
+    # Город и год (строго прижат к нижнему полю страницы 1 через w:framePr)
+    city_para = _find_paragraph_containing(
+        doc,
+        "Санкт",
+        len(doc.paragraphs) - 1,
+        from_end=True,
+    )
+    if city_para is not None:
+        year = title.year.strip() or "20__"
+        _set_paragraph_text_preserving_style(city_para, f"Санкт-Петербург {year}")
+        _pin_paragraph_to_bottom_margin(city_para)
+
+
 def build_title_document(
     title: TitleData,
     template_path: Path | str | None = None,
@@ -527,7 +710,9 @@ def build_title_document(
 
     doc = Document(str(tpl_path))
 
-    if spec.id in ("coursework", "control_work", "essay"):
+    if spec.is_vkr:
+        _fill_vkr_title(doc, title, spec.id, extra)
+    elif spec.id in ("coursework", "control_work", "essay"):
         _fill_guap_classic_extended_title(doc, title, spec.id, extra)
     elif spec.id == "internship":
         _fill_practice_title(doc, title, extra)
