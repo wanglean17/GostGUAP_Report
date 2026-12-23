@@ -1,4 +1,4 @@
-"""Отдельное окно создания только титульного листа (.docx)."""
+"""Отдельное окно создания только титульного листа (.docx) для всех 6 типов работ."""
 
 from __future__ import annotations
 
@@ -15,10 +15,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from core.doc_types import get_doc_type_spec, list_doc_types, parse_extra_meta
 from core.models import TITLE_HEADER_MODES, TitleData
 from core.presets import DEFAULT_PRESETS_PATH, PresetsStore
 from core.title_generator import export_title_only
@@ -37,6 +39,8 @@ class TitleStandaloneWindow(QDialog):
         presets: PresetsStore | None = None,
         presets_path: Path | str = DEFAULT_PRESETS_PATH,
         header_mode: str = "short",
+        doc_type: str = "lab",
+        extra_meta: dict | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -46,40 +50,55 @@ class TitleStandaloneWindow(QDialog):
             | Qt.WindowType.WindowMinimizeButtonHint
             | Qt.WindowType.WindowMaximizeButtonHint
         )
-        self.resize(620, 540)
+        self.resize(680, 620)
         self._last_exported: Path | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
         subtitle = QLabel(
-            "Заполните поля и экспортируйте одностраничный титульный лист ГУАП в формат .docx."
+            "Выберите тип работы, заполните поля и экспортируйте одностраничный титульный лист ГУАП в формат .docx."
         )
         subtitle.setObjectName("SectionHint")
         subtitle.setWordWrap(True)
         root.addWidget(subtitle)
 
-        self.title_form = TitleFormWidget(
-            presets=presets,
-            presets_path=presets_path,
-            parent=self,
-        )
-        self.title_form.presets_updated.connect(self.presets_updated.emit)
-        if initial_title is not None:
-            self.title_form.set_title_data(initial_title)
-        root.addWidget(self.title_form, 1)
+        top_form = QFormLayout()
+        top_form.setSpacing(8)
+        self.doc_type_combo = QComboBox()
+        for spec in list_doc_types():
+            self.doc_type_combo.addItem(spec.name, spec.id)
+        dt_idx = self.doc_type_combo.findData(doc_type or "lab")
+        if dt_idx >= 0:
+            self.doc_type_combo.setCurrentIndex(dt_idx)
+        self.doc_type_combo.currentIndexChanged.connect(self._on_doc_type_changed)
+        top_form.addRow("Тип работы:", self.doc_type_combo)
 
-        header_form = QFormLayout()
-        header_form.setSpacing(8)
         self.header_mode_combo = QComboBox()
         for value, label in TITLE_HEADER_MODES:
             self.header_mode_combo.addItem(label, value)
         idx = self.header_mode_combo.findData(header_mode)
         if idx >= 0:
             self.header_mode_combo.setCurrentIndex(idx)
-        header_form.addRow("Шапка титульного листа:", self.header_mode_combo)
-        root.addLayout(header_form)
+        top_form.addRow("Шапка титульного листа:", self.header_mode_combo)
+        root.addLayout(top_form)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.title_form = TitleFormWidget(
+            presets=presets,
+            presets_path=presets_path,
+            parent=scroll,
+        )
+        self.title_form.presets_updated.connect(self.presets_updated.emit)
+        if initial_title is not None:
+            self.title_form.set_title_data(initial_title)
+        if extra_meta:
+            self.title_form.set_extra_meta(extra_meta)
+        self.title_form.set_doc_type(str(self.doc_type_combo.currentData() or "lab"))
+        scroll.setWidget(self.title_form)
+        root.addWidget(scroll, 1)
 
         self.status_label = QLabel("Готово к экспорту")
         set_badge_style(self.status_label, "neutral")
@@ -109,16 +128,48 @@ class TitleStandaloneWindow(QDialog):
         actions.addWidget(close_btn)
         root.addLayout(actions)
 
+        self._on_doc_type_changed()
+
+    def _on_doc_type_changed(self) -> None:
+        doc_type = str(self.doc_type_combo.currentData() or "lab")
+        self.title_form.set_doc_type(doc_type)
+        # Официальная шапка обязательна для курсовой/практики/контрольной/реферата
+        self.header_mode_combo.setEnabled(doc_type in ("lab", "practice_work"))
+
     def _suggested_filename(self, data: TitleData) -> str:
-        kind = "ЛР" if data.work_type.upper().startswith("ЛАБ") else "ПР"
-        num = data.work_number.strip() or "1"
+        doc_type = str(self.doc_type_combo.currentData() or "lab")
+        extra = parse_extra_meta(self.title_form.get_extra_meta())
         grp = data.student_group.strip() or "ГУАП"
-        return f"Титульник_{kind}{num}_{grp}.docx"
+        if doc_type == "lab":
+            return f"Титульник_ЛР{data.work_number.strip() or '1'}_{grp}.docx"
+        if doc_type == "practice_work":
+            return f"Титульник_ПР{data.work_number.strip() or '1'}_{grp}.docx"
+        if doc_type == "coursework":
+            tag = "КП" if extra.coursework_kind == "project" else "КР"
+            return f"Титульник_{tag}_{grp}.docx"
+        if doc_type == "internship":
+            return f"Титульник_Практика_{grp}.docx"
+        if doc_type == "control_work":
+            num = data.work_number.strip()
+            suffix = f"{num}_" if num else ""
+            return f"Титульник_Контрольная_{suffix}{grp}.docx"
+        if doc_type == "essay":
+            return f"Титульник_Реферат_{grp}.docx"
+        spec = get_doc_type_spec(doc_type)
+        return f"Титульник_{spec.short_name}_{grp}.docx"
 
     def export_to(self, path: Path | str) -> Path:
         data = self.title_form.get_title_data()
+        doc_type = str(self.doc_type_combo.currentData() or "lab")
+        extra_meta = self.title_form.get_extra_meta()
         header_mode = str(self.header_mode_combo.currentData() or "short")
-        out = export_title_only(data, path, header_mode=header_mode)
+        out = export_title_only(
+            data,
+            path,
+            header_mode=header_mode,
+            doc_type=doc_type,
+            extra_meta=extra_meta,
+        )
         self._last_exported = out
         self.open_file_btn.setEnabled(True)
         self.open_dir_btn.setEnabled(True)

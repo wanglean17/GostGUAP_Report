@@ -13,6 +13,7 @@ from core.bibliography import (
     parse_bibliography_section,
     reorder_bibliography_by_citations,
 )
+from core.blank_generator import export_companion_blanks
 from core.docx_builder import ReportBuildError, build_report
 from core.docx_importer import (
     DEFAULT_IMPORTED_IMAGES_DIR,
@@ -178,6 +179,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
     title = TitleData()
     options = ReportOptions()
     assets: dict[str, list[str]] = {}
+    doc_type = "lab"
+    extra_meta: dict[str, Any] = {}
 
     try:
         if suffix == ".gostrep":
@@ -192,6 +195,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
             options = bundle.draft.options
             raw_markdown = bundle.draft.markdown
             assets = {k: list(v) for k, v in bundle.draft.assets.items()}
+            doc_type = bundle.draft.doc_type or "lab"
+            extra_meta = dict(bundle.draft.extra_meta or {})
             base_dir = bundle.temp_dir or in_path.parent
         else:
             raw_markdown = _read_utf8(in_path)
@@ -216,6 +221,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         report = parsed.document
         report.title = title
         report.options = options
+        report.doc_type = doc_type
+        report.extra_meta = extra_meta
 
         # Если есть раздел источников и флаг --references не передавали явно, оставляем опцию как есть.
         issues = validate_report(
@@ -224,6 +231,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             options=options,
             mermaid_cache_dirs=extra_mermaid_dirs or None,
             raw_markdown=raw_markdown,
+            doc_type=doc_type,
         )
         errors = [i for i in issues if i.level == IssueLevel.ERROR]
         warnings = [i for i in issues if i.level == IssueLevel.WARNING]
@@ -246,8 +254,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
             base_dir=base_dir,
             extra_mermaid_cache_dirs=extra_mermaid_dirs,
         )
+        companions = export_companion_blanks(doc_type, title, extra_meta, saved)
+        extra_msg = f", сопутствующие бланки: {len(companions)}" if companions else ""
         print(
-            f"Готово: {saved} (ошибок валидации: {len(errors)}, предупреждений: {len(warnings)})"
+            f"Готово: {saved} (ошибок валидации: {len(errors)}, предупреждений: {len(warnings)}{extra_msg})"
         )
         return EXIT_OK
     except (ProjectIOError, ReportBuildError, OSError, ValueError) as exc:

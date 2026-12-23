@@ -11,13 +11,31 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+
+from core.doc_types import (
+    ASSIGNMENT_BLANK_MODES,
+    COURSEWORK_KINDS,
+    PRACTICE_KINDS,
+    PRACTICE_TYPES,
+    CalendarPlanRow,
+    DocExtraMeta,
+    TeamStudent,
+    default_calendar_plan_rows,
+    get_doc_type_spec,
+    parse_extra_meta,
+    suggest_student_cases,
 )
 
 from core.models import (
@@ -58,11 +76,13 @@ class TitleFormWidget(QWidget):
         self._presets_path = Path(presets_path)
         self._presets = presets if presets is not None else load_presets(self._presets_path)
         self._title_hints: dict[str, str] = {}
+        self._doc_type: str = "lab"
         self._updating = False
 
         self._build_ui()
         self._reload_preset_combos()
         self.apply_student_defaults()
+        self.set_doc_type("lab")
 
     # ------------------------------------------------------------------
     # Построение UI
@@ -92,32 +112,50 @@ class TitleFormWidget(QWidget):
 
         type_num_row = QHBoxLayout()
         type_num_row.setSpacing(8)
+        self.work_type_num_label = QLabel("Тип и номер работы:")
         self.work_type_combo = QComboBox()
         self.work_type_combo.addItems(list(WORK_TYPES))
+        self.work_number_label = QLabel("№")
         self.work_number_edit = QLineEdit("1")
         self.work_number_edit.setPlaceholderText("№")
         self.work_number_edit.setMaximumWidth(90)
         type_num_row.addWidget(self.work_type_combo, 1)
-        type_num_row.addWidget(QLabel("№"))
+        type_num_row.addWidget(self.work_number_label)
         type_num_row.addWidget(self.work_number_edit)
-        work_form.addRow("Тип и номер работы:", type_num_row)
+        self.work_type_row_widget = QWidget()
+        self.work_type_row_widget.setLayout(type_num_row)
+        type_num_row.setContentsMargins(0, 0, 0, 0)
+        work_form.addRow(self.work_type_num_label, self.work_type_row_widget)
 
+        self.coursework_kind_label = QLabel("Вид курсовой:")
+        self.coursework_kind_combo = QComboBox()
+        for value, label in COURSEWORK_KINDS:
+            self.coursework_kind_combo.addItem(label, value)
+        self.coursework_kind_combo.currentIndexChanged.connect(self._emit_changed)
+        work_form.addRow(self.coursework_kind_label, self.coursework_kind_combo)
+
+        self.work_title_label = QLabel("Название работы:")
         self.work_title_edit = QLineEdit()
         self.work_title_edit.setPlaceholderText("Например: Исследование алгоритмов сортировки")
-        work_form.addRow("Название работы:", self.work_title_edit)
+        work_form.addRow(self.work_title_label, self.work_title_edit)
 
         course_preset_row = QHBoxLayout()
         course_preset_row.setSpacing(6)
+        course_preset_row.setContentsMargins(0, 0, 0, 0)
         self.course_preset_combo = QComboBox()
         self.course_preset_combo.currentIndexChanged.connect(self._on_course_preset_selected)
         self.save_course_btn = QPushButton("Сохранить в пресеты")
         self.save_course_btn.clicked.connect(self._save_course_preset)
         course_preset_row.addWidget(self.course_preset_combo, 1)
         course_preset_row.addWidget(self.save_course_btn)
-        work_form.addRow("Пресет дисциплины:", course_preset_row)
+        self.course_preset_row_widget = QWidget()
+        self.course_preset_row_widget.setLayout(course_preset_row)
+        self.course_preset_label = QLabel("Пресет дисциплины:")
+        work_form.addRow(self.course_preset_label, self.course_preset_row_widget)
 
         course_row = QHBoxLayout()
         course_row.setSpacing(8)
+        course_row.setContentsMargins(0, 0, 0, 0)
         self.course_label_combo = QComboBox()
         self.course_label_combo.addItems(list(COURSE_LABELS))
         self.course_label_combo.setMaximumWidth(155)
@@ -125,7 +163,10 @@ class TitleFormWidget(QWidget):
         self.course_name_edit.setPlaceholderText("Название дисциплины (без кавычек «»)")
         course_row.addWidget(self.course_label_combo)
         course_row.addWidget(self.course_name_edit, 1)
-        work_form.addRow("Дисциплина / курс:", course_row)
+        self.course_row_widget = QWidget()
+        self.course_row_widget.setLayout(course_row)
+        self.course_row_label = QLabel("Дисциплина / курс:")
+        work_form.addRow(self.course_row_label, self.course_row_widget)
 
         root.addWidget(work_group)
 
@@ -134,10 +175,23 @@ class TitleFormWidget(QWidget):
         teacher_form = QFormLayout(teacher_group)
         teacher_form.setSpacing(8)
 
+        dept_row = QHBoxLayout()
+        dept_row.setSpacing(6)
+        dept_row.setContentsMargins(0, 0, 0, 0)
+        self.department_mode_combo = QComboBox()
+        self.department_mode_combo.addItem("Номер кафедры", "number")
+        self.department_mode_combo.addItem("Полное название", "name")
+        self.department_mode_combo.currentIndexChanged.connect(self._on_department_mode_changed)
         self.department_edit = QLineEdit("41")
         self.department_edit.setPlaceholderText("41")
         self.department_edit.setMaximumWidth(120)
-        teacher_form.addRow("Номер кафедры:", self.department_edit)
+        self.department_name_edit = QLineEdit()
+        self.department_name_edit.setPlaceholderText("Например: ВЫЧИСЛИТЕЛЬНЫХ СИСТЕМ И СЕТЕЙ")
+        dept_row.addWidget(self.department_mode_combo)
+        dept_row.addWidget(self.department_edit)
+        dept_row.addWidget(self.department_name_edit, 1)
+        self.department_label = QLabel("Кафедра:")
+        teacher_form.addRow(self.department_label, dept_row)
 
         teacher_preset_row = QHBoxLayout()
         teacher_preset_row.setSpacing(6)
@@ -155,9 +209,10 @@ class TitleFormWidget(QWidget):
         self.teacher_position_combo.setCurrentText("Старший преподаватель")
         teacher_form.addRow("Должность:", self.teacher_position_combo)
 
+        self.teacher_role_label = QLabel("ФИО преподавателя:")
         self.teacher_name_edit = QLineEdit()
         self.teacher_name_edit.setPlaceholderText("И. О. Фамилия")
-        teacher_form.addRow("ФИО преподавателя:", self.teacher_name_edit)
+        teacher_form.addRow(self.teacher_role_label, self.teacher_name_edit)
 
         root.addWidget(teacher_group)
 
@@ -193,25 +248,264 @@ class TitleFormWidget(QWidget):
 
         root.addWidget(student_group)
 
+        # 4. Командный состав студентов (только для coursework)
+        self.team_group = QGroupBox("Командный состав (необязательно — если 2+ студента)")
+        team_layout = QVBoxLayout(self.team_group)
+        team_layout.setSpacing(6)
+        team_hint = QLabel(
+            "Если таблица пуста или в ней 1 строка, используется одиночный студент выше. "
+            "При 2+ строках на титульнике формируется «РАБОТУ ВЫПОЛНИЛИ / СТУДЕНТЫ»."
+        )
+        team_hint.setObjectName("MutedLabel")
+        team_hint.setWordWrap(True)
+        team_layout.addWidget(team_hint)
+
+        self.team_table = QTableWidget(0, 2)
+        self.team_table.setHorizontalHeaderLabels(["Группа", "Инициалы, фамилия"])
+        self.team_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.team_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.team_table.setMaximumHeight(120)
+        self.team_table.itemChanged.connect(self._emit_changed)
+        team_layout.addWidget(self.team_table)
+
+        team_btns = QHBoxLayout()
+        self.add_team_btn = QPushButton("+ Добавить студента")
+        self.add_team_btn.clicked.connect(self._add_team_student_row)
+        self.remove_team_btn = QPushButton("− Удалить выбранного")
+        self.remove_team_btn.clicked.connect(self._remove_team_student_row)
+        team_btns.addWidget(self.add_team_btn)
+        team_btns.addWidget(self.remove_team_btn)
+        team_btns.addStretch(1)
+        team_layout.addLayout(team_btns)
+        root.addWidget(self.team_group)
+
+        # 5. Реквизиты отчёта по практике (только для internship)
+        self.practice_group = QGroupBox("Параметры практики и направления подготовки")
+        prac_form = QFormLayout(self.practice_group)
+        prac_form.setSpacing(8)
+
+        prac_kind_row = QHBoxLayout()
+        prac_kind_row.setSpacing(8)
+        self.practice_kind_combo = QComboBox()
+        self.practice_kind_combo.setEditable(True)
+        self.practice_kind_combo.addItems(list(PRACTICE_KINDS))
+        self.practice_type_combo = QComboBox()
+        self.practice_type_combo.setEditable(True)
+        self.practice_type_combo.addItems(list(PRACTICE_TYPES))
+        prac_kind_row.addWidget(self.practice_kind_combo, 1)
+        prac_kind_row.addWidget(QLabel("Тип:"))
+        prac_kind_row.addWidget(self.practice_type_combo, 1)
+        prac_form.addRow("Вид практики:", prac_kind_row)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        self.direction_code_edit = QLineEdit()
+        self.direction_code_edit.setPlaceholderText("09.03.03")
+        self.direction_code_edit.setMaximumWidth(100)
+        self.direction_name_edit = QLineEdit()
+        self.direction_name_edit.setPlaceholderText("Прикладная информатика")
+        dir_row.addWidget(self.direction_code_edit)
+        dir_row.addWidget(self.direction_name_edit, 1)
+        prac_form.addRow("Направление подготовки:", dir_row)
+
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(6)
+        self.profile_code_edit = QLineEdit()
+        self.profile_code_edit.setPlaceholderText("01")
+        self.profile_code_edit.setMaximumWidth(100)
+        self.profile_name_edit = QLineEdit()
+        self.profile_name_edit.setPlaceholderText("Прикладная информатика")
+        prof_row.addWidget(self.profile_code_edit)
+        prof_row.addWidget(self.profile_name_edit, 1)
+        prac_form.addRow("Направленность:", prof_row)
+
+        self.student_name_gen_edit = QLineEdit()
+        self.student_name_gen_edit.setPlaceholderText("Иванова Ивана Ивановича (для индивидуального задания)")
+        prac_form.addRow("ФИО (род. падеж):", self.student_name_gen_edit)
+
+        ins_row = QHBoxLayout()
+        ins_row.setSpacing(6)
+        self.student_name_ins_edit = QLineEdit()
+        self.student_name_ins_edit.setPlaceholderText("Ивановым Иваном Ивановичем (для титульника отчёта)")
+        self.suggest_cases_btn = QPushButton("Автоподсказка падежей")
+        self.suggest_cases_btn.clicked.connect(self._on_suggest_cases)
+        ins_row.addWidget(self.student_name_ins_edit, 1)
+        ins_row.addWidget(self.suggest_cases_btn)
+        prac_form.addRow("ФИО (твор. падеж):", ins_row)
+        root.addWidget(self.practice_group)
+
+        # 6. Бланк задания (для coursework и internship)
+        self.assignment_group = QGroupBox("Бланк задания")
+        asg_layout = QVBoxLayout(self.assignment_group)
+        asg_layout.setSpacing(8)
+
+        asg_top_row = QHBoxLayout()
+        self.include_assignment_check = QCheckBox("Формировать бланк задания")
+        self.include_assignment_check.setChecked(True)
+        self.assignment_mode_combo = QComboBox()
+        for val, lbl in ASSIGNMENT_BLANK_MODES:
+            self.assignment_mode_combo.addItem(lbl, val)
+        asg_top_row.addWidget(self.include_assignment_check)
+        asg_top_row.addWidget(self.assignment_mode_combo, 1)
+        asg_layout.addLayout(asg_top_row)
+
+        asg_form = QFormLayout()
+        asg_form.setSpacing(6)
+        self.issued_date_label = QLabel("Дата выдачи задания:")
+        self.issued_date_edit = QLineEdit()
+        self.issued_date_edit.setPlaceholderText("Например: 15.02.2026")
+        asg_form.addRow(self.issued_date_label, self.issued_date_edit)
+
+        self.due_date_edit = QLineEdit()
+        self.due_date_edit.setPlaceholderText("Например: «01» июня 2026 г.")
+        asg_form.addRow("Срок сдачи:", self.due_date_edit)
+
+        self.initial_data_edit = QPlainTextEdit()
+        self.initial_data_edit.setPlaceholderText("Исходные данные к заданию...")
+        self.initial_data_edit.setMaximumHeight(64)
+        asg_form.addRow("Исходные данные:", self.initial_data_edit)
+
+        self.task_sections_label = QLabel("Перечень разделов:")
+        self.task_sections_edit = QPlainTextEdit()
+        self.task_sections_edit.setPlaceholderText("1) Введение;\n2) Анализ предметной области;\n...")
+        self.task_sections_edit.setMaximumHeight(68)
+        asg_form.addRow(self.task_sections_label, self.task_sections_edit)
+        asg_layout.addLayout(asg_form)
+
+        # Календарный план (только для internship)
+        self.calendar_section = QWidget()
+        cal_layout = QVBoxLayout(self.calendar_section)
+        cal_layout.setContentsMargins(0, 4, 0, 0)
+        cal_layout.setSpacing(6)
+        self.use_calendar_plan_check = QCheckBox("Таблица календарного плана внутри индивидуального задания")
+        cal_layout.addWidget(self.use_calendar_plan_check)
+
+        self.calendar_table = QTableWidget(0, 4)
+        self.calendar_table.setHorizontalHeaderLabels(["Этап", "Краткое содержание", "По плану", "Фактически"])
+        self.calendar_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.calendar_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.calendar_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.calendar_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.calendar_table.setMaximumHeight(130)
+        self.calendar_table.itemChanged.connect(self._emit_changed)
+        cal_layout.addWidget(self.calendar_table)
+
+        cal_btns = QHBoxLayout()
+        self.add_cal_btn = QPushButton("+ Добавить этап")
+        self.add_cal_btn.clicked.connect(self._add_calendar_row)
+        self.remove_cal_btn = QPushButton("− Удалить этап")
+        self.remove_cal_btn.clicked.connect(self._remove_calendar_row)
+        self.fill_cal_example_btn = QPushButton("Заполнить пример")
+        self.fill_cal_example_btn.clicked.connect(self._fill_calendar_example)
+        cal_btns.addWidget(self.add_cal_btn)
+        cal_btns.addWidget(self.remove_cal_btn)
+        cal_btns.addWidget(self.fill_cal_example_btn)
+        cal_btns.addStretch(1)
+        cal_layout.addLayout(cal_btns)
+        asg_layout.addWidget(self.calendar_section)
+        root.addWidget(self.assignment_group)
+
+        # 7. Внешняя профильная организация (только для internship)
+        self.external_org_group = QGroupBox("Профильная организация и отзыв")
+        ext_layout = QVBoxLayout(self.external_org_group)
+        ext_layout.setSpacing(6)
+        self.has_external_org_check = QCheckBox(
+            "Внешняя профильная организация (СОГЛАСОВАНО + отдельный бланк отзыва)"
+        )
+        ext_layout.addWidget(self.has_external_org_check)
+
+        self.external_org_fields = QWidget()
+        ext_form = QFormLayout(self.external_org_fields)
+        ext_form.setContentsMargins(0, 4, 0, 0)
+        ext_form.setSpacing(6)
+        self.org_name_edit = QLineEdit()
+        self.org_name_edit.setPlaceholderText("ООО «Название организации»")
+        ext_form.addRow("Организация:", self.org_name_edit)
+
+        self.org_sup_pos_edit = QLineEdit()
+        self.org_sup_pos_edit.setPlaceholderText("Ведущий инженер")
+        ext_form.addRow("Должность руководителя:", self.org_sup_pos_edit)
+
+        self.org_sup_name_edit = QLineEdit()
+        self.org_sup_name_edit.setPlaceholderText("И. О. Фамилия")
+        ext_form.addRow("ФИО руководителя:", self.org_sup_name_edit)
+
+        dates_row = QHBoxLayout()
+        dates_row.setSpacing(8)
+        self.practice_start_edit = QLineEdit()
+        self.practice_start_edit.setPlaceholderText("01.02.2026")
+        self.practice_end_edit = QLineEdit()
+        self.practice_end_edit.setPlaceholderText("01.06.2026")
+        dates_row.addWidget(self.practice_start_edit, 1)
+        dates_row.addWidget(QLabel("по"))
+        dates_row.addWidget(self.practice_end_edit, 1)
+        ext_form.addRow("Сроки практики (с):", dates_row)
+
+        self.review_grade_combo = QComboBox()
+        self.review_grade_combo.setEditable(True)
+        self.review_grade_combo.addItems(["", "отлично", "хорошо", "удовлетворительно", "неудовлетворительно"])
+        ext_form.addRow("Оценка в отзыве:", self.review_grade_combo)
+
+        self.review_characteristic_edit = QPlainTextEdit()
+        self.review_characteristic_edit.setPlaceholderText("Краткая характеристика работы обучающегося (необязательно)...")
+        self.review_characteristic_edit.setMaximumHeight(54)
+        ext_form.addRow("Характеристика:", self.review_characteristic_edit)
+
+        self.review_remarks_edit = QLineEdit()
+        self.review_remarks_edit.setPlaceholderText("Замечания (или «отсутствуют»)")
+        ext_form.addRow("Замечания:", self.review_remarks_edit)
+
+        ext_layout.addWidget(self.external_org_fields)
+        root.addWidget(self.external_org_group)
+
         # Подключение сигналов изменения
         for edit in (
             self.work_number_edit,
             self.work_title_edit,
             self.course_name_edit,
             self.department_edit,
+            self.department_name_edit,
             self.teacher_name_edit,
             self.student_group_edit,
             self.student_name_edit,
             self.year_edit,
+            self.direction_code_edit,
+            self.direction_name_edit,
+            self.profile_code_edit,
+            self.profile_name_edit,
+            self.student_name_gen_edit,
+            self.student_name_ins_edit,
+            self.issued_date_edit,
+            self.due_date_edit,
+            self.org_name_edit,
+            self.org_sup_pos_edit,
+            self.org_sup_name_edit,
+            self.practice_start_edit,
+            self.practice_end_edit,
+            self.review_remarks_edit,
         ):
             edit.textChanged.connect(self._emit_changed)
+
+        for pte in (self.initial_data_edit, self.task_sections_edit, self.review_characteristic_edit):
+            pte.textChanged.connect(self._emit_changed)
 
         for combo in (
             self.work_type_combo,
             self.course_label_combo,
             self.teacher_position_combo,
+            self.practice_kind_combo,
+            self.practice_type_combo,
+            self.review_grade_combo,
         ):
             combo.currentTextChanged.connect(self._emit_changed)
+
+        self.assignment_mode_combo.currentIndexChanged.connect(self._emit_changed)
+        self.include_assignment_check.toggled.connect(self._sync_assignment_controls)
+        self.use_calendar_plan_check.toggled.connect(self._sync_calendar_controls)
+        self.has_external_org_check.toggled.connect(self._sync_external_org_controls)
+        self._sync_assignment_controls(True)
+        self._sync_calendar_controls(False)
+        self._sync_external_org_controls(False)
 
     def _emit_changed(self) -> None:
         if not self._updating:
@@ -418,6 +712,266 @@ class TitleFormWidget(QWidget):
             self.student_group_edit.setText(data.student_group)
             self.student_name_edit.setText(data.student_name)
             self.year_edit.setText(data.year)
+        finally:
+            self._updating = False
+        self.data_changed.emit()
+
+    # ------------------------------------------------------------------
+    # Динамические секции типов работ (doc_type) и extra_meta
+    # ------------------------------------------------------------------
+
+    def doc_type(self) -> str:
+        return self._doc_type
+
+    def set_doc_type(self, doc_type: str) -> None:
+        spec = get_doc_type_spec(doc_type)
+        self._doc_type = spec.id
+
+        is_classic_lab = spec.id in ("lab", "practice_work")
+        self.work_type_num_label.setVisible(is_classic_lab or spec.show_work_number)
+        self.work_type_row_widget.setVisible(is_classic_lab or spec.show_work_number)
+        self.work_type_combo.setVisible(is_classic_lab)
+        self.work_number_label.setVisible(spec.show_work_number)
+        self.work_number_edit.setVisible(spec.show_work_number)
+        if is_classic_lab:
+            self.work_type_num_label.setText("Тип и номер работы:")
+        elif spec.show_work_number:
+            self.work_type_num_label.setText("Номер работы:")
+
+        self.coursework_kind_label.setVisible(spec.show_coursework_kind)
+        self.coursework_kind_combo.setVisible(spec.show_coursework_kind)
+
+        self.course_preset_label.setVisible(spec.show_discipline)
+        self.course_preset_row_widget.setVisible(spec.show_discipline)
+        self.course_row_label.setVisible(spec.show_discipline)
+        self.course_row_widget.setVisible(spec.show_discipline)
+
+        if spec.id == "internship":
+            self.work_title_label.setText("Тема индивидуального задания:")
+        elif spec.id == "essay":
+            self.work_title_label.setText("Тема реферата:")
+        else:
+            self.work_title_label.setText("Название работы:")
+
+        self.teacher_role_label.setText(spec.default_teacher_role_label)
+
+        self.department_mode_combo.setVisible(spec.show_flexible_department)
+        self._sync_department_mode_widgets()
+
+        self.team_group.setVisible(spec.supports_team_authors)
+        self.practice_group.setVisible(spec.show_practice_fields)
+        self.assignment_group.setVisible(spec.has_assignment_blank)
+        self.issued_date_label.setVisible(spec.id == "coursework")
+        self.issued_date_edit.setVisible(spec.id == "coursework")
+        self.task_sections_label.setVisible(spec.id == "coursework")
+        self.task_sections_edit.setVisible(spec.id == "coursework")
+        self.calendar_section.setVisible(spec.id == "internship")
+        self.external_org_group.setVisible(spec.has_external_review)
+
+    def _on_department_mode_changed(self) -> None:
+        self._sync_department_mode_widgets()
+        self._emit_changed()
+
+    def _sync_department_mode_widgets(self) -> None:
+        spec = get_doc_type_spec(self._doc_type)
+        mode = str(self.department_mode_combo.currentData() or "number")
+        use_name = spec.show_flexible_department and mode == "name"
+        self.department_edit.setVisible(not use_name)
+        self.department_name_edit.setVisible(use_name)
+
+    def _sync_assignment_controls(self, checked: bool) -> None:
+        self.assignment_mode_combo.setEnabled(checked)
+        self.issued_date_edit.setEnabled(checked)
+        self.due_date_edit.setEnabled(checked)
+        self.initial_data_edit.setEnabled(checked)
+        self.task_sections_edit.setEnabled(checked)
+        self.use_calendar_plan_check.setEnabled(checked)
+        self._sync_calendar_controls(checked and self.use_calendar_plan_check.isChecked())
+        self._emit_changed()
+
+    def _sync_calendar_controls(self, checked: bool) -> None:
+        self.calendar_table.setEnabled(checked)
+        self.add_cal_btn.setEnabled(checked)
+        self.remove_cal_btn.setEnabled(checked)
+        self.fill_cal_example_btn.setEnabled(checked)
+        self._emit_changed()
+
+    def _sync_external_org_controls(self, checked: bool) -> None:
+        self.external_org_fields.setVisible(checked)
+        self._emit_changed()
+
+    def _add_team_student_row(self, group: str = "", name: str = "") -> None:
+        prev = self._updating
+        self._updating = True
+        try:
+            row = self.team_table.rowCount()
+            self.team_table.insertRow(row)
+            self.team_table.setItem(row, 0, QTableWidgetItem(group or self.student_group_edit.text().strip()))
+            self.team_table.setItem(row, 1, QTableWidgetItem(name))
+        finally:
+            self._updating = prev
+        self._emit_changed()
+
+    def _remove_team_student_row(self) -> None:
+        row = self.team_table.currentRow()
+        if row >= 0:
+            self.team_table.removeRow(row)
+            self._emit_changed()
+
+    def _add_calendar_row(self, row_data: CalendarPlanRow | None = None) -> None:
+        prev = self._updating
+        self._updating = True
+        try:
+            r = self.calendar_table.rowCount()
+            self.calendar_table.insertRow(r)
+            vals = (
+                (row_data.stage, row_data.content, row_data.planned_date, row_data.actual_date)
+                if isinstance(row_data, CalendarPlanRow)
+                else (str(r + 1), "", "", "")
+            )
+            for ci, val in enumerate(vals):
+                self.calendar_table.setItem(r, ci, QTableWidgetItem(val))
+        finally:
+            self._updating = prev
+        self._emit_changed()
+
+    def _remove_calendar_row(self) -> None:
+        row = self.calendar_table.currentRow()
+        if row >= 0:
+            self.calendar_table.removeRow(row)
+            self._emit_changed()
+
+    def _fill_calendar_example(self) -> None:
+        prev = self._updating
+        self._updating = True
+        try:
+            self.calendar_table.setRowCount(0)
+        finally:
+            self._updating = prev
+        for item in default_calendar_plan_rows():
+            self._add_calendar_row(item)
+
+    def _on_suggest_cases(self) -> None:
+        gen, ins = suggest_student_cases(self.student_name_edit.text().strip())
+        if gen:
+            self.student_name_gen_edit.setText(gen)
+        if ins:
+            self.student_name_ins_edit.setText(ins)
+
+    def get_extra_meta(self) -> dict[str, object]:
+        team: list[TeamStudent] = []
+        for r in range(self.team_table.rowCount()):
+            grp_item = self.team_table.item(r, 0)
+            name_item = self.team_table.item(r, 1)
+            grp = grp_item.text().strip() if grp_item else ""
+            nm = name_item.text().strip() if name_item else ""
+            if grp or nm:
+                team.append(TeamStudent(group=grp, name=nm))
+
+        cal_rows: list[CalendarPlanRow] = []
+        for r in range(self.calendar_table.rowCount()):
+            vals = [
+                self.calendar_table.item(r, c).text().strip() if self.calendar_table.item(r, c) else ""
+                for c in range(4)
+            ]
+            if any(vals):
+                cal_rows.append(CalendarPlanRow(*vals))
+
+        meta = DocExtraMeta(
+            department_mode=str(self.department_mode_combo.currentData() or "number"),
+            department_name=self.department_name_edit.text().strip(),
+            coursework_kind=str(self.coursework_kind_combo.currentData() or "work"),
+            team_students=team,
+            include_assignment_blank=self.include_assignment_check.isChecked(),
+            assignment_blank_mode=str(self.assignment_mode_combo.currentData() or "embed"),
+            issued_date=self.issued_date_edit.text().strip(),
+            due_date=self.due_date_edit.text().strip(),
+            initial_data=self.initial_data_edit.toPlainText().strip(),
+            task_sections=self.task_sections_edit.toPlainText().strip(),
+            practice_kind=self.practice_kind_combo.currentText().strip() or "учебная",
+            practice_type=self.practice_type_combo.currentText().strip() or "ознакомительная",
+            student_name_gen=self.student_name_gen_edit.text().strip(),
+            student_name_ins=self.student_name_ins_edit.text().strip(),
+            direction_code=self.direction_code_edit.text().strip(),
+            direction_name=self.direction_name_edit.text().strip(),
+            profile_code=self.profile_code_edit.text().strip(),
+            profile_name=self.profile_name_edit.text().strip(),
+            use_calendar_plan=self.use_calendar_plan_check.isChecked(),
+            calendar_plan=cal_rows,
+            has_external_org=self.has_external_org_check.isChecked(),
+            org_name=self.org_name_edit.text().strip(),
+            org_supervisor_position=self.org_sup_pos_edit.text().strip(),
+            org_supervisor_name=self.org_sup_name_edit.text().strip(),
+            practice_start_date=self.practice_start_edit.text().strip(),
+            practice_end_date=self.practice_end_edit.text().strip(),
+            review_characteristic=self.review_characteristic_edit.toPlainText().strip(),
+            review_remarks=self.review_remarks_edit.text().strip(),
+            review_grade=self.review_grade_combo.currentText().strip(),
+        )
+        return meta.to_dict()
+
+    def set_extra_meta(self, raw_meta: dict | None) -> None:
+        meta = parse_extra_meta(raw_meta)
+        self._updating = True
+        try:
+            d_idx = self.department_mode_combo.findData(meta.department_mode)
+            if d_idx >= 0:
+                self.department_mode_combo.setCurrentIndex(d_idx)
+            self.department_name_edit.setText(meta.department_name)
+
+            cw_idx = self.coursework_kind_combo.findData(meta.coursework_kind)
+            if cw_idx >= 0:
+                self.coursework_kind_combo.setCurrentIndex(cw_idx)
+
+            self.team_table.setRowCount(0)
+            for st in meta.team_students:
+                r = self.team_table.rowCount()
+                self.team_table.insertRow(r)
+                self.team_table.setItem(r, 0, QTableWidgetItem(st.group))
+                self.team_table.setItem(r, 1, QTableWidgetItem(st.name))
+
+            self.include_assignment_check.setChecked(meta.include_assignment_blank)
+            am_idx = self.assignment_mode_combo.findData(meta.assignment_blank_mode)
+            if am_idx >= 0:
+                self.assignment_mode_combo.setCurrentIndex(am_idx)
+            self.issued_date_edit.setText(meta.issued_date)
+            self.due_date_edit.setText(meta.due_date)
+            self.initial_data_edit.setPlainText(meta.initial_data)
+            self.task_sections_edit.setPlainText(meta.task_sections)
+
+            self.practice_kind_combo.setCurrentText(meta.practice_kind)
+            self.practice_type_combo.setCurrentText(meta.practice_type)
+            self.student_name_gen_edit.setText(meta.student_name_gen)
+            self.student_name_ins_edit.setText(meta.student_name_ins)
+            self.direction_code_edit.setText(meta.direction_code)
+            self.direction_name_edit.setText(meta.direction_name)
+            self.profile_code_edit.setText(meta.profile_code)
+            self.profile_name_edit.setText(meta.profile_name)
+
+            self.use_calendar_plan_check.setChecked(meta.use_calendar_plan)
+            self.calendar_table.setRowCount(0)
+            for cr in meta.calendar_plan:
+                r = self.calendar_table.rowCount()
+                self.calendar_table.insertRow(r)
+                self.calendar_table.setItem(r, 0, QTableWidgetItem(cr.stage))
+                self.calendar_table.setItem(r, 1, QTableWidgetItem(cr.content))
+                self.calendar_table.setItem(r, 2, QTableWidgetItem(cr.planned_date))
+                self.calendar_table.setItem(r, 3, QTableWidgetItem(cr.actual_date))
+
+            self.has_external_org_check.setChecked(meta.has_external_org)
+            self.org_name_edit.setText(meta.org_name)
+            self.org_sup_pos_edit.setText(meta.org_supervisor_position)
+            self.org_sup_name_edit.setText(meta.org_supervisor_name)
+            self.practice_start_edit.setText(meta.practice_start_date)
+            self.practice_end_edit.setText(meta.practice_end_date)
+            self.review_characteristic_edit.setPlainText(meta.review_characteristic)
+            self.review_remarks_edit.setText(meta.review_remarks)
+            self.review_grade_combo.setCurrentText(meta.review_grade)
+
+            self._sync_department_mode_widgets()
+            self._sync_assignment_controls(meta.include_assignment_blank)
+            self._sync_calendar_controls(meta.include_assignment_blank and meta.use_calendar_plan)
+            self._sync_external_org_controls(meta.has_external_org)
         finally:
             self._updating = False
         self.data_changed.emit()

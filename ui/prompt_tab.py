@@ -38,6 +38,7 @@ from core.ai_client import (
     format_source_files_for_prompt,
     generate_report_markdown,
 )
+from core.doc_types import get_doc_type_spec
 from core.models import WORK_TYPES, ReportOptions, TitleData
 from core.prompt_builder import PromptParams, build_prompt
 from ui.ai_settings_dialog import AISettingsDialog
@@ -95,6 +96,7 @@ class PromptTab(QWidget):
     sync_requested = Signal()
     pdf_extract_requested = Signal()
     draft_generated = Signal(str, list)  # (markdown, attached_source_paths)
+    draft_append_requested = Signal(str, list)  # (markdown, attached_source_paths)
 
     def __init__(
         self,
@@ -103,6 +105,10 @@ class PromptTab(QWidget):
         code_sources_provider: Callable[[], list[str]] | None = None,
     ) -> None:
         super().__init__(parent)
+        self._doc_type: str = "lab"
+        self._coursework_kind: str = "work"
+        self._practice_kind: str = "учебная"
+        self._practice_type: str = "ознакомительная"
         self._numbering_mode: str = "continuous"
         self._conclusion_title: str = "Выводы"
         self._references_title: str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"
@@ -114,6 +120,7 @@ class PromptTab(QWidget):
         self._gen_worker: AIGenerationWorker | None = None
         self._cancel_event: threading.Event | None = None
         self._build_ui()
+        self.set_doc_type("lab")
         self.refresh_preview()
         self._refresh_ai_status()
         self._refresh_sources_summary()
@@ -136,8 +143,25 @@ class PromptTab(QWidget):
         form = QFormLayout(params_group)
         form.setSpacing(8)
 
+        self.mode_badge_label = QLabel("Режим: Экспресс (1-шаговый промт)")
+        set_badge_style(self.mode_badge_label, "neutral")
+        form.addRow("Активный режим:", self.mode_badge_label)
+
+        self.project_submode_label = QLabel("Подрежим:")
+        self.project_submode_combo = QComboBox()
+        self.project_submode_combo.addItem("По главам (для ИИ-чата)", "chapter")
+        self.project_submode_combo.addItem("Промт для IDE-агента (Antigravity / Cursor)", "ide_agent")
+        form.addRow(self.project_submode_label, self.project_submode_combo)
+
+        self.target_section_label = QLabel("Целевой раздел:")
+        self.target_section_combo = QComboBox()
+        self.target_section_combo.setEditable(True)
+        form.addRow(self.target_section_label, self.target_section_combo)
+
+        self.type_row_label = QLabel("Тип и номер:")
         type_row = QHBoxLayout()
         type_row.setSpacing(8)
+        type_row.setContentsMargins(0, 0, 0, 0)
         self.work_type_combo = QComboBox()
         self.work_type_combo.addItems(list(WORK_TYPES))
         self.work_number_edit = QLineEdit("1")
@@ -145,7 +169,9 @@ class PromptTab(QWidget):
         type_row.addWidget(self.work_type_combo, 1)
         type_row.addWidget(QLabel("№"))
         type_row.addWidget(self.work_number_edit)
-        form.addRow("Тип и номер:", type_row)
+        self.type_row_widget = QWidget()
+        self.type_row_widget.setLayout(type_row)
+        form.addRow(self.type_row_label, self.type_row_widget)
 
         self.discipline_edit = QLineEdit()
         self.discipline_edit.setPlaceholderText("Название дисциплины")
@@ -162,6 +188,12 @@ class PromptTab(QWidget):
         self.include_refs_check = QCheckBox("Включить «Список использованных источников»")
         form.addRow("", self.include_refs_check)
 
+        self.include_code_screenshots_check = QCheckBox(
+            "Добавить требования к скриншотам и листингам кода"
+        )
+        self.include_code_screenshots_check.setChecked(True)
+        form.addRow("", self.include_code_screenshots_check)
+
         self.include_diagrams_check = QCheckBox("В работе нужны блок-схемы / диаграммы")
         self.include_diagrams_check.setChecked(False)
         self.include_diagrams_check.setToolTip(
@@ -174,6 +206,16 @@ class PromptTab(QWidget):
         form.addRow("", self.sync_btn)
 
         left_layout.addWidget(params_group)
+
+        self.project_context_group = QGroupBox("Контекст проекта / план / что уже написано")
+        ctx_layout = QVBoxLayout(self.project_context_group)
+        self.project_context_edit = QPlainTextEdit()
+        self.project_context_edit.setPlaceholderText(
+            "Кратко опишите архитектуру проекта, стек, цель, уже готовые главы или ключевые результаты..."
+        )
+        self.project_context_edit.setMaximumHeight(95)
+        ctx_layout.addWidget(self.project_context_edit)
+        left_layout.addWidget(self.project_context_group)
 
         req_group = QGroupBox("Требования методички / задание")
         req_layout = QVBoxLayout(req_group)
@@ -269,6 +311,11 @@ class PromptTab(QWidget):
         self.attached_sources_list.setVisible(False)
         api_layout.addWidget(self.attached_sources_list)
 
+        self.append_to_editor_check = QCheckBox("Добавить в конец редактора (собирать работу по главам)")
+        self.append_to_editor_check.setChecked(False)
+        self.append_to_editor_check.setVisible(False)
+        api_layout.addWidget(self.append_to_editor_check)
+
         gen_row = QHBoxLayout()
         gen_row.setSpacing(8)
         self.generate_ai_btn = QPushButton("Сгенерировать черновик через ИИ")
@@ -297,12 +344,16 @@ class PromptTab(QWidget):
         splitter.setSizes([420, 580])
 
         # Автообновление превью
+        self.project_submode_combo.currentIndexChanged.connect(self._on_project_submode_changed)
+        self.target_section_combo.currentTextChanged.connect(self.refresh_preview)
+        self.project_context_edit.textChanged.connect(self.refresh_preview)
         self.work_type_combo.currentTextChanged.connect(self.refresh_preview)
         self.work_number_edit.textChanged.connect(self.refresh_preview)
         self.discipline_edit.textChanged.connect(self.refresh_preview)
         self.topic_edit.textChanged.connect(self.refresh_preview)
         self.variant_edit.textChanged.connect(self.refresh_preview)
         self.include_refs_check.toggled.connect(self.refresh_preview)
+        self.include_code_screenshots_check.toggled.connect(self.refresh_preview)
         self.include_diagrams_check.toggled.connect(self.refresh_preview)
         self.requirements_edit.textChanged.connect(self.refresh_preview)
 
@@ -310,7 +361,81 @@ class PromptTab(QWidget):
     # Параметры и превью промта
     # ------------------------------------------------------------------
 
+    def doc_type(self) -> str:
+        return self._doc_type
+
+    def set_doc_type(
+        self,
+        doc_type: str,
+        *,
+        coursework_kind: str | None = None,
+        practice_kind: str | None = None,
+        practice_type: str | None = None,
+    ) -> None:
+        spec = get_doc_type_spec(doc_type)
+        self._doc_type = spec.id
+        if coursework_kind is not None:
+            self._coursework_kind = coursework_kind
+        if practice_kind is not None:
+            self._practice_kind = practice_kind
+        if practice_type is not None:
+            self._practice_type = practice_type
+
+        is_project = spec.prompt_mode == "project"
+        is_classic_lab = spec.id in ("lab", "practice_work")
+        is_academic_express = spec.id in ("control_work", "essay")
+
+        self.project_submode_label.setVisible(is_project)
+        self.project_submode_combo.setVisible(is_project)
+        self.target_section_label.setVisible(is_project)
+        self.target_section_combo.setVisible(is_project)
+        self.project_context_group.setVisible(is_project)
+        self.append_to_editor_check.setVisible(is_project)
+
+        self.type_row_label.setVisible(is_classic_lab or spec.show_work_number)
+        self.type_row_widget.setVisible(is_classic_lab or spec.show_work_number)
+        self.work_type_combo.setVisible(is_classic_lab)
+
+        self.include_code_screenshots_check.setVisible(is_academic_express)
+        if is_academic_express:
+            self.include_code_screenshots_check.setChecked(spec.default_include_code_and_screenshots)
+
+        if is_project:
+            prev_text = self.target_section_combo.currentText().strip()
+            self.target_section_combo.blockSignals(True)
+            self.target_section_combo.clear()
+            for sec in spec.prompt_sections:
+                self.target_section_combo.addItem(sec)
+            if prev_text in spec.prompt_sections:
+                self.target_section_combo.setCurrentText(prev_text)
+            self.target_section_combo.blockSignals(False)
+            self.append_to_editor_check.setChecked(True)
+            self._update_mode_badge()
+        else:
+            self.append_to_editor_check.setChecked(False)
+            mode_title = (
+                f"Экспресс — {spec.name}"
+                if not is_classic_lab
+                else "Экспресс (1-шаговый промт)"
+            )
+            set_badge_style(self.mode_badge_label, "neutral", f"Режим: {mode_title}")
+
+        self.refresh_preview()
+
+    def _update_mode_badge(self) -> None:
+        spec = get_doc_type_spec(self._doc_type)
+        sub = str(self.project_submode_combo.currentData() or "chapter")
+        if sub == "ide_agent":
+            set_badge_style(self.mode_badge_label, "ok", f"Проектный / IDE-агент ({spec.short_name})")
+        else:
+            set_badge_style(self.mode_badge_label, "ok", f"Проектный / По главам ({spec.short_name})")
+
+    def _on_project_submode_changed(self) -> None:
+        self._update_mode_badge()
+        self.refresh_preview()
+
     def get_params(self) -> PromptParams:
+        spec = get_doc_type_spec(self._doc_type)
         return PromptParams(
             work_type=self.work_type_combo.currentText().strip() or "ЛАБОРАТОРНОЙ",
             work_number=self.work_number_edit.text().strip() or "1",
@@ -324,6 +449,15 @@ class PromptTab(QWidget):
             conclusion_title=self._conclusion_title,
             references_title=self._references_title,
             caption_dash=self._caption_dash,
+            doc_type=spec.id,
+            prompt_mode=spec.prompt_mode,
+            project_submode=str(self.project_submode_combo.currentData() or "chapter"),
+            target_section=self.target_section_combo.currentText().strip(),
+            project_context=self.project_context_edit.toPlainText(),
+            include_code_and_screenshots=self.include_code_screenshots_check.isChecked(),
+            coursework_kind=self._coursework_kind,
+            practice_kind=self._practice_kind,
+            practice_type=self._practice_type,
         )
 
     def sync_options(self, options: ReportOptions) -> None:
@@ -606,7 +740,10 @@ class PromptTab(QWidget):
         if result.total_tokens is not None:
             tokens_info = f" · токенов: {result.total_tokens}"
         self.ai_status_label.setText(f"Черновик получен ({result.model}{tokens_info}).")
-        self.draft_generated.emit(result.markdown, list(self._attached_sources))
+        if self.append_to_editor_check.isVisible() and self.append_to_editor_check.isChecked():
+            self.draft_append_requested.emit(result.markdown, list(self._attached_sources))
+        else:
+            self.draft_generated.emit(result.markdown, list(self._attached_sources))
 
     def _on_generation_failed(self, error_text: str) -> None:
         self._set_generating_state(False)

@@ -24,6 +24,8 @@ from docx.oxml.ns import qn
 from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from PIL import Image
 
+from core.blank_generator import build_assignment_document
+from core.doc_types import get_doc_type_spec, parse_extra_meta
 from core.code_highlighter import (
     count_code_lines,
     fill_cell_with_code,
@@ -2611,7 +2613,7 @@ class _Builder:
             title,
             align=WD_ALIGN_PARAGRAPH.CENTER,
             keep_next=True,
-            page_break_before=self._has_content,
+            page_break_before=self._has_content or self._pending_page_break,
         )
         if self.options.suppress_heading_hyphens:
             _set_suppress_auto_hyphens(title)
@@ -2806,12 +2808,57 @@ class _Builder:
 # --------------------------------------------------------------------------
 
 
+def _splice_assignment_blank(target_doc: DocxDocument, blank_doc: DocxDocument) -> None:
+    """Встроить тело бланка задания в конец ``target_doc`` (с новой страницы, без ``w:framePr``)."""
+    import copy
+
+    # Отдельный разрыв страницы после титульного листа (снаружи w:framePr)
+    brk_p = target_doc.add_paragraph()
+    brk_pf = brk_p.paragraph_format
+    brk_pf.space_before = Pt(0)
+    brk_pf.space_after = Pt(0)
+    brk_pf.line_spacing = 1.0
+    br = OxmlElement("w:br")
+    br.set(qn("w:type"), "page")
+    brk_p.add_run()._r.append(br)
+
+    body = target_doc.element.body
+    sect_pr = body.find(qn("w:sectPr"))
+
+    # Убираем завершающие пустые абзацы у бланка
+    elements = [ch for ch in list(blank_doc.element.body) if ch.tag != qn("w:sectPr")]
+    while elements and elements[-1].tag == qn("w:p"):
+        if "".join(elements[-1].itertext()).strip():
+            break
+        elements.pop()
+
+    for idx, el in enumerate(elements):
+        cloned = copy.deepcopy(el)
+        # Убираем w:framePr на встроенных страницах, чтобы не конфликтовал с титульником
+        for fp in list(cloned.findall(".//" + qn("w:framePr"))):
+            fp.getparent().remove(fp)
+        # Убираем outlineLvl и Heading-стили, чтобы бланк задания не попал в авто-оглавление
+        for ol in list(cloned.findall(".//" + qn("w:outlineLvl"))):
+            ol.getparent().remove(ol)
+        # Гарантируем, что первый абзац бланка не тащит page_break_before поверх нашего brk_p
+        if idx == 0 and cloned.tag == qn("w:p"):
+            ppr = cloned.find(qn("w:pPr"))
+            if ppr is not None:
+                pbb = ppr.find(qn("w:pageBreakBefore"))
+                if pbb is not None:
+                    ppr.remove(pbb)
+        if sect_pr is not None:
+            sect_pr.addprevious(cloned)
+        else:
+            body.append(cloned)
+
+
 def build_report_document(
     report: ReportDocument,
     *,
     assets: Mapping[str, Iterable[str]] | None = None,
     base_dir: str | Path | None = None,
-    template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+    template_path: str | Path | None = None,
     mermaid_cache_dir: str | Path | None = None,
     extra_mermaid_cache_dirs: Sequence[str | Path] = (),
 ) -> DocxDocument:
@@ -2821,15 +2868,34 @@ def build_report_document(
     (по умолчанию берутся ``AssetSlot.files``). Относительные пути
     разрешаются от ``base_dir``.
     """
+    doc_type = getattr(report, "doc_type", "lab") or "lab"
+    extra_raw = getattr(report, "extra_meta", None) or {}
+    spec = get_doc_type_spec(doc_type)
+    extra = parse_extra_meta(extra_raw)
+
     if report.options.include_title_page:
         doc = build_title_document(
             report.title,
             template_path,
             include_page_break=False,
             header_mode=report.options.title_header_mode,
+            doc_type=spec.id,
+            extra_meta=extra,
         )
     else:
         doc = Document()
+
+    embedded_assignment = False
+    if (
+        spec.has_assignment_blank
+        and extra.include_assignment_blank
+        and extra.assignment_blank_mode == "embed"
+    ):
+        blank_doc = build_assignment_document(spec.id, report.title, extra)
+        if blank_doc is not None:
+            _splice_assignment_blank(doc, blank_doc)
+            embedded_assignment = True
+
     body_font_size = int(getattr(report.options, "body_font_size", FONT_SIZE_PT) or FONT_SIZE_PT)
     if body_font_size not in (12, 14):
         body_font_size = FONT_SIZE_PT
@@ -2862,7 +2928,7 @@ def build_report_document(
         doc,
         assets,
         Path(base_dir) if base_dir else None,
-        start_on_new_page=opts.include_title_page,
+        start_on_new_page=opts.include_title_page or embedded_assignment,
         mermaid_cache_dir=Path(mermaid_cache_dir) if mermaid_cache_dir else None,
         extra_mermaid_cache_dirs=[Path(d) for d in extra_mermaid_cache_dirs if d],
         styles_map=styles_map,
@@ -2879,7 +2945,7 @@ def build_report(
     *,
     assets: Mapping[str, Iterable[str]] | None = None,
     base_dir: str | Path | None = None,
-    template_path: str | Path = DEFAULT_TEMPLATE_PATH,
+    template_path: str | Path | None = None,
     mermaid_cache_dir: str | Path | None = None,
     extra_mermaid_cache_dirs: Sequence[str | Path] = (),
 ) -> Path:

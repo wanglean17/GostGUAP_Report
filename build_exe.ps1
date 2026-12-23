@@ -75,6 +75,8 @@ $PyInstallerArgs = @(
     "--hidden-import", "core.gost_flowchart",
     "--hidden-import", "core.mermaid_renderer",
     "--hidden-import", "core.profiles",
+    "--hidden-import", "core.doc_types",
+    "--hidden-import", "core.blank_generator",
     "--hidden-import", "core.ai_client",
     "--hidden-import", "ui.ai_settings_dialog",
     "--hidden-import", "ui.chart_dialog",

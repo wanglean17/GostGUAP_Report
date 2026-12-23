@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from core.bibliography import check_bibliography_consistency
+from core.doc_types import get_doc_type_spec
 from core.code_highlighter import count_code_lines, validate_line_range
 from core.gost_flowchart import validate_gost_flow
 from core.mermaid_renderer import (
@@ -210,10 +211,13 @@ def validate_report(
     *,
     mermaid_cache_dirs: Sequence[Path | str] | None = None,
     raw_markdown: str | None = None,
+    doc_type: str | None = None,
 ) -> list[ValidationIssue]:
     """Проверить документ. ``assets``: ``slot_id -> [пути файлов]``."""
     assets = assets or {}
     options = options or doc.options
+    eff_doc_type = (doc_type if doc_type is not None else getattr(doc, "doc_type", "lab")) or "lab"
+    spec = get_doc_type_spec(eff_doc_type)
     cache_dirs: list[Path | str] = (
         list(mermaid_cache_dirs)
         if mermaid_cache_dirs is not None
@@ -725,6 +729,78 @@ def validate_report(
                 target_tab="title",
             )
         )
+
+    # Контекстные проверки по типу работы (doc_type)
+    if spec.require_intro_and_conclusion:
+        has_intro = any(
+            (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "introduction")
+            or (b.block_type in _HEADINGS and b.text.strip().upper().startswith("ВВЕДЕНИЕ"))
+            for b in doc.blocks
+        )
+        has_conclusion = any(
+            (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "conclusions")
+            or (
+                b.block_type in _HEADINGS
+                and b.text.strip().upper().startswith(("ЗАКЛЮЧЕНИЕ", "ВЫВОДЫ"))
+            )
+            for b in doc.blocks
+        )
+        if not has_intro:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Для типа работы «{spec.name}» рекомендуется раздел «ВВЕДЕНИЕ».",
+                    target_tab="text",
+                )
+            )
+        if not has_conclusion:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Для типа работы «{spec.name}» рекомендуется раздел «ЗАКЛЮЧЕНИЕ» (или «Выводы»).",
+                    target_tab="text",
+                )
+            )
+
+    if spec.recommend_toc and not options.include_toc:
+        issues.append(
+            ValidationIssue(
+                IssueLevel.WARNING,
+                f"Для типа работы «{spec.name}» рекомендуется включить автосодержание (СОДЕРЖАНИЕ).",
+                target_tab="title",
+            )
+        )
+
+    if spec.require_references_section or spec.min_references > 0:
+        has_refs_section = any(
+            (b.block_type == BlockType.PAGE_BREAK_SECTION and b.meta.get("kind") == "references")
+            or (
+                b.block_type in _HEADINGS
+                and any(
+                    kw in b.text.strip().upper()
+                    for kw in ("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ", "БИБЛИОГРАФИЧЕСКИЙ СПИСОК", "СПИСОК ЛИТЕРАТУРЫ")
+                )
+            )
+            for b in doc.blocks
+        )
+        refs_count = len(doc.references)
+        if spec.require_references_section and not has_refs_section and refs_count == 0:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Для типа работы «{spec.name}» отсутствует раздел «СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ».",
+                    target_tab="text",
+                )
+            )
+        elif spec.min_references > 0 and refs_count < spec.min_references:
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Для типа работы «{spec.name}» рекомендуется не менее {spec.min_references} "
+                    f"источников (сейчас: {refs_count}).",
+                    target_tab="text",
+                )
+            )
 
     if raw_markdown:
         for bib_issue in check_bibliography_consistency(raw_markdown):

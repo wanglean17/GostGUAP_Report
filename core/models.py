@@ -621,6 +621,8 @@ class ReportDocument:
     blocks: list[DocBlock] = field(default_factory=list)
     slots: list[AssetSlot] = field(default_factory=list)
     references: list[str] = field(default_factory=list)
+    doc_type: str = "lab"
+    extra_meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -629,18 +631,30 @@ class ReportDocument:
             "blocks": [b.to_dict() for b in self.blocks],
             "slots": [s.to_dict() for s in self.slots],
             "references": list(self.references),
+            "doc_type": self.doc_type or "lab",
+            "extra_meta": dict(self.extra_meta),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> ReportDocument:
         if not data:
             return cls()
+        raw_doc_type = data.get("doc_type", "lab")
+        doc_type = (
+            str(raw_doc_type).strip()
+            if isinstance(raw_doc_type, str) and raw_doc_type.strip()
+            else "lab"
+        )
+        raw_extra = data.get("extra_meta")
+        extra_meta = dict(raw_extra) if isinstance(raw_extra, dict) else {}
         return cls(
             title=TitleData.from_dict(data.get("title")),
             options=ReportOptions.from_dict(data.get("options")),
             blocks=[DocBlock.from_dict(b) for b in data.get("blocks", [])],
             slots=[AssetSlot.from_dict(s) for s in data.get("slots", [])],
             references=[str(r) for r in data.get("references", [])],
+            doc_type=doc_type,
+            extra_meta=extra_meta,
         )
 
 

@@ -55,6 +55,8 @@ from PySide6.QtWidgets import (
 )
 
 from core.ai_client import AIConfigStore
+from core.blank_generator import export_companion_blanks
+from core.doc_types import get_doc_type_spec, list_doc_types, parse_extra_meta
 from core.docx_builder import ReportBuildError, build_report
 from core.linter import (
     LintIssue,
@@ -153,6 +155,7 @@ class BuildWorkerResult:
     postprocess: PostprocessResult | None = None
     preview_warning: str = ""
     used_external_engine: bool = False
+    companion_paths: list[Path] = field(default_factory=list)
 
 
 class UpdateCheckWorker(QThread):
@@ -209,6 +212,12 @@ class BuildReportWorker(QThread):
                 base_dir=self._base_dir,
                 extra_mermaid_cache_dirs=self._extra_mermaid_cache_dirs,
             )
+            companion_paths = export_companion_blanks(
+                self._report.doc_type,
+                self._report.title,
+                self._report.extra_meta,
+                out,
+            )
 
             need_word = self._use_word_postprocess and self._office_status.word_available
             need_pdf = self._show_pdf_preview and self._office_status.pdf_available
@@ -261,6 +270,7 @@ class BuildReportWorker(QThread):
                     postprocess=postprocess,
                     preview_warning=preview_warning,
                     used_external_engine=bool(need_word or need_pdf),
+                    companion_paths=companion_paths,
                 )
             )
         except (ReportBuildError, OSError, ValueError) as exc:
@@ -300,6 +310,9 @@ class MainWindow(QMainWindow):
         self._profile_manager: ProfileManager = profile_manager or ProfileManager()
         self._doc_type: str = "lab"
         self._extra_meta: dict[str, object] = {}
+        self._profile_manually_selected: bool = False
+        self._recommended_profile_id: str | None = None
+        self._syncing_doc_type: bool = False
         self._imported_tables_dir = Path(imported_tables_dir)
         self._pasted_images_dir = (
             Path(pasted_images_dir) if pasted_images_dir is not None else None
@@ -437,7 +450,19 @@ class MainWindow(QMainWindow):
         version_lbl.setObjectName("MutedLabel")
         layout.addWidget(version_lbl)
 
-        layout.addSpacing(12)
+        layout.addSpacing(10)
+
+        doc_type_lbl = QLabel("Тип работы:")
+        doc_type_lbl.setObjectName("MutedLabel")
+        self.doc_type_combo = QComboBox()
+        self.doc_type_combo.setMinimumWidth(190)
+        for spec in list_doc_types():
+            self.doc_type_combo.addItem(spec.name, spec.id)
+        self.doc_type_combo.currentIndexChanged.connect(self._on_doc_type_combo_changed)
+        layout.addWidget(doc_type_lbl)
+        layout.addWidget(self.doc_type_combo)
+
+        layout.addSpacing(8)
 
         self.new_project_btn = QPushButton("Новый проект")
         self.new_project_btn.clicked.connect(self._on_new_project)
@@ -487,11 +512,29 @@ class MainWindow(QMainWindow):
         self.title_form.data_changed.connect(self._on_title_or_options_changed)
         layout.addWidget(self.title_form)
 
+        self.profile_hint_bar = QFrame()
+        self.profile_hint_bar.setObjectName("ProfileHintBar")
+        ph_layout = QHBoxLayout(self.profile_hint_bar)
+        ph_layout.setContentsMargins(10, 6, 10, 6)
+        ph_layout.setSpacing(8)
+        self.profile_hint_label = QLabel("")
+        self.profile_hint_label.setObjectName("SectionHint")
+        self.apply_rec_profile_btn = QPushButton("Применить рекомендуемый профиль")
+        self.apply_rec_profile_btn.clicked.connect(self._apply_recommended_profile)
+        self.dismiss_rec_profile_btn = QPushButton("Скрыть")
+        self.dismiss_rec_profile_btn.clicked.connect(lambda: self.profile_hint_bar.setVisible(False))
+        ph_layout.addWidget(self.profile_hint_label, 1)
+        ph_layout.addWidget(self.apply_rec_profile_btn)
+        ph_layout.addWidget(self.dismiss_rec_profile_btn)
+        self.profile_hint_bar.setVisible(False)
+        layout.addWidget(self.profile_hint_bar)
+
         self.options_widget = ReportOptionsWidget(
             parent=page,
             profile_manager=self._profile_manager,
         )
         self.options_widget.options_changed.connect(self._on_title_or_options_changed)
+        self.options_widget.profile_combo.activated.connect(self._on_profile_manually_selected)
         self.options_widget.manage_profiles_requested.connect(self.open_profile_editor_dialog)
 
         # Прямые ссылки на виджеты опций для удобства доступа и обратной совместимости
@@ -554,6 +597,12 @@ class MainWindow(QMainWindow):
         self._populate_gost_snippets_menu(gost_btn_menu)
         self.insert_gost_btn.setMenu(gost_btn_menu)
 
+        self.insert_skeleton_btn = QPushButton("Типовая структура")
+        self.insert_skeleton_btn.setToolTip(
+            "Вставить стартовый Markdown-каркас для активного типа работы"
+        )
+        self.insert_skeleton_btn.clicked.connect(self._on_insert_skeleton_clicked)
+
         self.parse_btn = QPushButton("Разобрать текст")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self.parse_current_markdown)
@@ -566,6 +615,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.autofix_typography_btn)
         toolbar.addWidget(self.bibliography_btn)
         toolbar.addWidget(self.insert_gost_btn)
+        toolbar.addWidget(self.insert_skeleton_btn)
         toolbar.addWidget(self.parse_btn)
         toolbar.addStretch(1)
         toolbar.addWidget(self.parse_status_badge)
@@ -851,6 +901,7 @@ class MainWindow(QMainWindow):
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
         self.prompt_tab.draft_generated.connect(self._on_ai_draft_generated)
+        self.prompt_tab.draft_append_requested.connect(self._on_ai_draft_append_requested)
         return self.prompt_tab
 
     # ------------------------------------------------------------------
@@ -863,12 +914,149 @@ class MainWindow(QMainWindow):
     def set_report_options(self, options: ReportOptions) -> None:
         self.options_widget.set_options(options)
 
+    def doc_type(self) -> str:
+        return self._doc_type
+
+    def _on_profile_manually_selected(self) -> None:
+        self._profile_manually_selected = True
+        self._recommended_profile_id = None
+        if hasattr(self, "profile_hint_bar"):
+            self.profile_hint_bar.setVisible(False)
+
+    def _on_doc_type_combo_changed(self) -> None:
+        if self._syncing_doc_type:
+            return
+        new_type = str(self.doc_type_combo.currentData() or "lab")
+        self.set_doc_type(new_type, auto_apply_profile=True)
+
+    def _apply_recommended_profile(self) -> None:
+        if not self._recommended_profile_id:
+            return
+        target_id = self._recommended_profile_id
+        self.options_widget.apply_profile(target_id, clear_overrides=True)
+        self._recommended_profile_id = None
+        self.profile_hint_bar.setVisible(False)
+        self._refresh_validation()
+
+    def set_doc_type(
+        self,
+        doc_type: str,
+        *,
+        auto_apply_profile: bool = True,
+    ) -> None:
+        spec = get_doc_type_spec(doc_type)
+        self._doc_type = spec.id
+        self._syncing_doc_type = True
+        try:
+            if hasattr(self, "doc_type_combo"):
+                idx = self.doc_type_combo.findData(spec.id)
+                if idx >= 0 and self.doc_type_combo.currentIndex() != idx:
+                    self.doc_type_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_doc_type = False
+
+        if hasattr(self, "title_form"):
+            self.title_form.set_doc_type(spec.id)
+            extra = parse_extra_meta(self.title_form.get_extra_meta())
+            self._extra_meta = extra.to_dict()
+        else:
+            extra = parse_extra_meta(self._extra_meta)
+
+        if hasattr(self, "prompt_tab"):
+            self.prompt_tab.set_doc_type(
+                spec.id,
+                coursework_kind=extra.coursework_kind,
+                practice_kind=extra.practice_kind,
+                practice_type=extra.practice_type,
+            )
+
+        if auto_apply_profile and hasattr(self, "options_widget"):
+            opts = self.get_report_options()
+            rec_id = spec.default_profile_id
+            if rec_id and opts.profile_id != rec_id:
+                if not self._profile_manually_selected and not opts.profile_overrides:
+                    self.options_widget.apply_profile(rec_id, clear_overrides=True)
+                    self._recommended_profile_id = None
+                    if hasattr(self, "profile_hint_bar"):
+                        self.profile_hint_bar.setVisible(False)
+                else:
+                    rec_profile = self._profile_manager.get(rec_id)
+                    rec_name = rec_profile.name if rec_profile is not None else rec_id
+                    self._recommended_profile_id = rec_id
+                    if hasattr(self, "profile_hint_bar"):
+                        self.profile_hint_label.setText(
+                            f"Для типа работы «{spec.name}» рекомендуется профиль «{rec_name}»."
+                        )
+                        self.profile_hint_bar.setVisible(True)
+            else:
+                self._recommended_profile_id = None
+                if hasattr(self, "profile_hint_bar"):
+                    self.profile_hint_bar.setVisible(False)
+
+        self._mark_dirty()
+        self._refresh_validation()
+
+    def _on_insert_skeleton_clicked(self) -> None:
+        self.insert_doc_type_skeleton(interactive=True)
+
+    def insert_doc_type_skeleton(
+        self,
+        *,
+        mode: str | None = None,
+        interactive: bool = False,
+    ) -> bool:
+        """Вставить типовую Markdown-структуру для активного ``doc_type``.
+
+        В пустой редактор вставляет сразу. Если текст уже есть и ``interactive=True``,
+        предлагает выбор: Заменить / Добавить в конец / Отмена.
+        """
+        spec = get_doc_type_spec(self._doc_type)
+        skeleton = (spec.markdown_skeleton or "").strip()
+        if not skeleton:
+            return False
+
+        existing = self.markdown_edit.toPlainText().strip()
+        action = mode
+        if existing and action is None:
+            if not interactive:
+                action = "replace"
+            else:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setWindowTitle("Типовая структура")
+                box.setText(
+                    f"В редакторе уже есть текст. Как вставить структуру для типа «{spec.name}»?"
+                )
+                btn_replace = box.addButton("Заменить", QMessageBox.ButtonRole.AcceptRole)
+                btn_append = box.addButton("Добавить в конец", QMessageBox.ButtonRole.ActionRole)
+                box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_append)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is btn_replace:
+                    action = "replace"
+                elif clicked is btn_append:
+                    action = "append"
+                else:
+                    return False
+
+        if existing and action == "append":
+            self.markdown_edit.setPlainText(existing + "\n\n" + skeleton + "\n")
+        else:
+            self.markdown_edit.setPlainText(skeleton + "\n")
+        self.parse_current_markdown()
+        self.statusBar().showMessage(f"Вставлена типовая структура: {spec.name}", 3500)
+        return True
+
     def current_document(self) -> ReportDocument | None:
         if self._parse_result is None:
             return None
         doc = self._parse_result.document
         doc.title = self.title_form.get_title_data()
         doc.options = self.get_report_options()
+        doc.doc_type = self._doc_type
+        doc.extra_meta = self.title_form.get_extra_meta()
+        self._extra_meta = dict(doc.extra_meta)
         return doc
 
     def _on_presets_updated(self, presets: PresetsStore) -> None:
@@ -879,8 +1067,19 @@ class MainWindow(QMainWindow):
     def _on_title_or_options_changed(self) -> None:
         self._mark_dirty()
         self._sync_export_table_align_from_options()
+        if hasattr(self, "title_form"):
+            self._extra_meta = self.title_form.get_extra_meta()
+            extra = parse_extra_meta(self._extra_meta)
+        else:
+            extra = parse_extra_meta(self._extra_meta)
         if hasattr(self, "prompt_tab"):
             self.prompt_tab.sync_options(self.get_report_options())
+            self.prompt_tab.set_doc_type(
+                self._doc_type,
+                coursework_kind=extra.coursework_kind,
+                practice_kind=extra.practice_kind,
+                practice_type=extra.practice_type,
+            )
         self._refresh_validation()
 
     def _on_markdown_text_changed(self) -> None:
@@ -1171,6 +1370,23 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Черновик отчёта вставлен во вкладку 2 и разобран", 5000
             )
+
+    def _on_ai_draft_append_requested(
+        self, markdown_text: str, attached_source_paths: list[str]
+    ) -> None:
+        """Добавить сгенерированный раздел в конец редактора (проектный режим)."""
+        clean = markdown_text.strip()
+        if not clean:
+            return
+        existing = self.markdown_edit.toPlainText().rstrip()
+        combined = f"{existing}\n\n{clean}\n" if existing else f"{clean}\n"
+        self.markdown_edit.setPlainText(combined)
+        self.tabs.setCurrentIndex(1)
+        self.parse_current_markdown()
+        bound = self._auto_bind_code_sources(attached_source_paths)
+        if bound:
+            self._refresh_validation()
+        self.statusBar().showMessage("Сгенерированный раздел добавлен в конец текста отчёта", 4000)
 
     # ------------------------------------------------------------------
     # Парсинг Markdown и дерево структуры
@@ -1574,6 +1790,7 @@ class MainWindow(QMainWindow):
             options=doc.options,
             mermaid_cache_dirs=self._mermaid_cache_dirs(),
             raw_markdown=self.markdown_edit.toPlainText(),
+            doc_type=self._doc_type,
         )
         same_issues_rendered = (
             bool(issues)
@@ -2027,6 +2244,9 @@ class MainWindow(QMainWindow):
                 self.pdf_preview_panel.clear_preview(result.preview_warning)
 
         lines = [f"Отчёт успешно сформирован: {self._last_docx_path}"]
+        if result.companion_paths:
+            comp_names = ", ".join(p.name for p in result.companion_paths)
+            lines.append(f"Сопутствующие бланки: {comp_names}")
         post = result.postprocess
         all_warnings: list[str] = []
 
@@ -2221,6 +2441,7 @@ class MainWindow(QMainWindow):
 
     def to_project_draft(self) -> ProjectDraft:
         opts = self.get_report_options()
+        extra_meta = self.title_form.get_extra_meta() if hasattr(self, "title_form") else dict(self._extra_meta)
         return ProjectDraft(
             title=self.title_form.get_title_data(),
             options=opts,
@@ -2230,7 +2451,7 @@ class MainWindow(QMainWindow):
             profile_id=opts.profile_id,
             profile_overrides=dict(opts.profile_overrides),
             doc_type=self._doc_type,
-            extra_meta=dict(self._extra_meta),
+            extra_meta=extra_meta,
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -2255,6 +2476,18 @@ class MainWindow(QMainWindow):
             self._project_path = project_path
             self._doc_type = draft.doc_type or "lab"
             self._extra_meta = dict(draft.extra_meta or {})
+            self._profile_manually_selected = bool(draft.profile_overrides)
+            self._recommended_profile_id = None
+            if hasattr(self, "profile_hint_bar"):
+                self.profile_hint_bar.setVisible(False)
+            self._syncing_doc_type = True
+            try:
+                if hasattr(self, "doc_type_combo"):
+                    dt_idx = self.doc_type_combo.findData(self._doc_type)
+                    if dt_idx >= 0:
+                        self.doc_type_combo.setCurrentIndex(dt_idx)
+            finally:
+                self._syncing_doc_type = False
             draft.options.profile_id = draft.profile_id or draft.options.profile_id
             draft.options.profile_overrides = dict(
                 draft.profile_overrides
@@ -2262,7 +2495,17 @@ class MainWindow(QMainWindow):
                 else draft.options.profile_overrides
             )
             self.title_form.set_title_data(draft.title)
+            self.title_form.set_extra_meta(self._extra_meta)
+            self.title_form.set_doc_type(self._doc_type)
             self.set_report_options(draft.options)
+            if hasattr(self, "prompt_tab"):
+                extra = parse_extra_meta(self._extra_meta)
+                self.prompt_tab.set_doc_type(
+                    self._doc_type,
+                    coursework_kind=extra.coursework_kind,
+                    practice_kind=extra.practice_kind,
+                    practice_type=extra.practice_type,
+                )
             self.markdown_edit.setPlainText(draft.markdown)
 
             if draft.markdown.strip():
@@ -2781,6 +3024,8 @@ class MainWindow(QMainWindow):
             presets=self._presets,
             presets_path=self._presets_path,
             header_mode=self.get_report_options().title_header_mode,
+            doc_type=self._doc_type,
+            extra_meta=self.title_form.get_extra_meta(),
             parent=self,
         )
         win.presets_updated.connect(self._on_presets_updated)

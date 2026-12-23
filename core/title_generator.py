@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Mapping
 
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -12,6 +13,13 @@ from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from docx.text.paragraph import Paragraph
 
+from core.doc_types import (
+    DocExtraMeta,
+    format_department_heading,
+    get_doc_type_spec,
+    parse_extra_meta,
+    resolve_team_students,
+)
 from core.models import TitleData
 from core.paths import get_asset_path
 
@@ -189,124 +197,114 @@ def _pin_paragraph_to_bottom_margin(paragraph: Paragraph) -> None:
     paragraph.paragraph_format.space_after = Pt(0)
 
 
-def build_title_document(
+import copy
+
+
+def _set_cell_text_preserving_style(cell, text: str) -> None:
+    if not cell.paragraphs:
+        cell.add_paragraph(text)
+        return
+    _set_paragraph_text_preserving_style(cell.paragraphs[0], text)
+    for extra_p in list(cell.paragraphs[1:]):
+        extra_p._element.getparent().remove(extra_p._element)
+
+
+def _unique_row_cells(row) -> list:
+    seen: set[int] = set()
+    result = []
+    for cell in row.cells:
+        cid = id(cell._tc)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        result.append(cell)
+    return result
+
+
+def _fill_guap_classic_extended_title(
+    doc: DocxDocument,
     title: TitleData,
-    template_path: Path | str = DEFAULT_TEMPLATE_PATH,
-    *,
-    include_page_break: bool = True,
-    header_mode: str = "short",
-) -> DocxDocument:
-    """Fill the GUAP title page template with TitleData and return a Document.
-
-    Template coordinates (assets/title_template.docx):
-      - Header:            doc.paragraphs[0]                           -> "ГУАП" (short) or 3 official lines
-      - Department:        paragraph containing "КАФЕДРА"              -> "КАФЕДРА № {department}"
-      - Teacher position:  doc.tables[0].rows[0].cells[0].paragraphs[0]
-      - Teacher name:      doc.tables[0].rows[0].cells[4].paragraphs[0]
-      - Work type & num:   doc.tables[1].rows[0].cells[0].paragraphs[0] -> "ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
-      - Work title:        doc.tables[1].rows[1].cells[0].paragraphs[0]
-      - Course label/name: doc.tables[1].rows[2].cells[0].paragraphs[0] -> "{course_label} {course_name}"
-      - Student group:     doc.tables[2].rows[0].cells[1].paragraphs[0]
-      - Student name:      doc.tables[2].rows[0].cells[5].paragraphs[0]
-      - Year:              paragraph containing "Санкт-Петербург"      -> "Санкт-Петербург {year}"
-    """
-    tpl_path = Path(template_path)
-    if not tpl_path.exists():
-        raise FileNotFoundError(f"Title template not found: {tpl_path}")
-
-    doc = Document(str(tpl_path))
+    doc_type_id: str,
+    extra: DocExtraMeta,
+) -> None:
+    """Заполнить очищенные шаблоны ``kurs_title.docx``, ``kontr_title.docx``, ``ref_title.docx``."""
     _remove_leading_empty_paragraphs(doc)
-    if doc.paragraphs:
-        doc.paragraphs[0].paragraph_format.space_before = Pt(0)
 
-    department = title.department.strip()
-    work_type = (title.work_type.strip() or "ЛАБОРАТОРНОЙ").upper()
-    work_number = title.work_number.strip()
-    work_title = title.work_title.strip()
-    course_label = _normalize_course_label(title.course_label)
-    course_name = title.course_name.strip()
-    teacher_position = title.teacher_position.strip()
-    teacher_name = title.teacher_name.strip()
-    student_group = title.student_group.strip()
-    student_name = title.student_name.strip()
-    year = title.year.strip()
-
-    is_official = header_mode == "official"
-
-    # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
-    if is_official and doc.paragraphs:
-        header_para = doc.paragraphs[0]
-        for line, size_pt in zip(OFFICIAL_HEADER_LINES[:-1], OFFICIAL_HEADER_FONT_SIZES[:-1]):
-            p = header_para.insert_paragraph_before("")
-            _style_header_paragraph(p, line, size_pt=size_pt)
-        _style_header_paragraph(
-            header_para,
-            OFFICIAL_HEADER_LINES[-1],
-            size_pt=OFFICIAL_HEADER_FONT_SIZES[-1],
-        )
-
-    # 1. Department
-    dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
+    # 1. Кафедра (гибкая: номер или полное текстовое название)
+    dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 3)
     if dept_para is not None:
         _set_paragraph_text_preserving_style(
             dept_para,
-            f"КАФЕДРА № {department}",
+            format_department_heading(title.department, extra),
         )
-        if is_official:
-            dept_para.paragraph_format.space_before = Pt(10)
 
-    if is_official:
-        grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
-        if grade_para is not None:
-            grade_para.paragraph_format.space_before = Pt(22)
-        done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
-        if done_para is not None:
-            done_para.paragraph_format.space_before = Pt(40)
+    # 2. Руководитель / преподаватель (Table 0)
+    if doc.tables:
+        teacher_tbl = doc.tables[0]
+        _set_cell_text_preserving_style(teacher_tbl.rows[0].cells[0], title.teacher_position.strip())
+        _set_cell_text_preserving_style(teacher_tbl.rows[0].cells[4], title.teacher_name.strip())
 
-    # 2. Teacher block (table 0)
-    teacher_tbl = doc.tables[0]
-    _set_paragraph_text_preserving_style(
-        teacher_tbl.rows[0].cells[0].paragraphs[0],
-        teacher_position,
-    )
-    _set_paragraph_text_preserving_style(
-        teacher_tbl.rows[0].cells[4].paragraphs[0],
-        teacher_name,
-    )
+    # 3. Заголовок работы, тема и дисциплина (Table 1)
+    if len(doc.tables) > 1:
+        work_tbl = doc.tables[1]
+        if doc_type_id == "coursework":
+            is_project = extra.coursework_kind == "project"
+            work_hdr = (
+                "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА\nК КУРСОВОМУ ПРОЕКТУ"
+                if is_project
+                else "ПОЯСНИТЕЛЬНАЯ ЗАПИСКА\nК КУРСОВОЙ РАБОТЕ"
+            )
+            _set_cell_text_preserving_style(work_tbl.rows[0].cells[0], work_hdr)
+        elif doc_type_id == "control_work":
+            num = title.work_number.strip()
+            work_hdr = f"КОНТРОЛЬНАЯ РАБОТА № {num}" if num else "КОНТРОЛЬНАЯ РАБОТА"
+            _set_cell_text_preserving_style(work_tbl.rows[0].cells[0], work_hdr)
+        elif doc_type_id == "essay":
+            _set_cell_text_preserving_style(work_tbl.rows[0].cells[0], "РЕФЕРАТ")
 
-    # 3. Work title & course block (table 1)
-    work_tbl = doc.tables[1]
-    work_header = (
-        f"ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
-        if work_number
-        else f"ОТЧЕТ О {work_type} РАБОТЕ"
-    )
-    _set_paragraph_text_preserving_style(
-        work_tbl.rows[0].cells[0].paragraphs[0],
-        work_header,
-    )
-    _set_paragraph_text_preserving_style(
-        work_tbl.rows[1].cells[0].paragraphs[0],
-        work_title,
-    )
-    course_text = f"{course_label} {course_name}" if course_name else course_label
-    _set_paragraph_text_preserving_style(
-        work_tbl.rows[2].cells[0].paragraphs[0],
-        course_text,
-    )
+        _set_cell_text_preserving_style(work_tbl.rows[1].cells[0], title.work_title.strip())
+        course_label = _normalize_course_label(title.course_label)
+        course_name = title.course_name.strip()
+        course_text = f"{course_label} {course_name}" if course_name else course_label
+        _set_cell_text_preserving_style(work_tbl.rows[2].cells[0], course_text)
 
-    # 4. Student block (table 2)
-    student_tbl = doc.tables[2]
-    _set_paragraph_text_preserving_style(
-        student_tbl.rows[0].cells[1].paragraphs[0],
-        student_group,
-    )
-    _set_paragraph_text_preserving_style(
-        student_tbl.rows[0].cells[5].paragraphs[0],
-        student_name,
-    )
+    # 4. Студент (одиночный) или команда студентов (2+ человек для курсовой)
+    if len(doc.tables) > 2:
+        student_tbl = doc.tables[2]
+        students = (
+            resolve_team_students(title.student_group, title.student_name, extra)
+            if doc_type_id == "coursework"
+            else resolve_team_students(title.student_group, title.student_name, None)
+        )
+        if len(students) > 1:
+            done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
+            if done_para is not None:
+                _set_paragraph_text_preserving_style(done_para, "РАБОТУ ВЫПОЛНИЛИ")
+            _set_cell_text_preserving_style(student_tbl.rows[0].cells[0], "СТУДЕНТЫ гр. №")
+        first = students[0]
+        _set_cell_text_preserving_style(student_tbl.rows[0].cells[1], first.group)
+        _set_cell_text_preserving_style(student_tbl.rows[0].cells[5], first.name)
 
-    # 5. City & year (pinned to bottom margin of page 1 inside document body via w:framePr)
+        if len(students) > 1:
+            tbl_el = student_tbl._tbl
+            proto_val_tr = student_tbl.rows[0]._tr
+            proto_cap_tr = student_tbl.rows[1]._tr
+            anchor_tr = proto_cap_tr
+            for st in students[1:]:
+                new_val_tr = copy.deepcopy(proto_val_tr)
+                new_cap_tr = copy.deepcopy(proto_cap_tr)
+                anchor_tr.addnext(new_val_tr)
+                new_val_tr.addnext(new_cap_tr)
+                anchor_tr = new_cap_tr
+
+                # Найдём ячейки созданной строки через python-docx
+                val_row = next(r for r in student_tbl.rows if r._tr is new_val_tr)
+                _set_cell_text_preserving_style(val_row.cells[0], "")
+                same_group = st.group == first.group
+                _set_cell_text_preserving_style(val_row.cells[1], "" if same_group else st.group)
+                _set_cell_text_preserving_style(val_row.cells[5], st.name)
+
+    # 5. Город и год
     city_para = _find_paragraph_containing(
         doc,
         "Санкт-Петербург",
@@ -314,11 +312,214 @@ def build_title_document(
         from_end=True,
     )
     if city_para is not None:
-        _set_paragraph_text_preserving_style(
-            city_para,
-            f"Санкт-Петербург {year}",
-        )
+        year = title.year.strip() or "20__"
+        _set_paragraph_text_preserving_style(city_para, f"Санкт-Петербург {year}")
         _pin_paragraph_to_bottom_margin(city_para)
+
+
+def _fill_practice_title(
+    doc: DocxDocument,
+    title: TitleData,
+    extra: DocExtraMeta,
+) -> None:
+    """Заполнить очищенный шаблон титульного листа отчёта по практике (``practice_title.docx``)."""
+    # Кафедра
+    dept_para = _find_paragraph_containing(doc, "Кафедра")
+    if dept_para is not None:
+        if extra.department_mode == "name" and extra.department_name.strip():
+            dname = extra.department_name.strip()
+            text = dname if dname.lower().startswith("кафедра") else f"Кафедра {dname}"
+        else:
+            num = title.department.strip() or "41"
+            text = f"Кафедра № {num}"
+        _set_paragraph_text_preserving_style(dept_para, text)
+
+    # Руководитель практики (Table 1, Row 1)
+    if len(doc.tables) > 1 and len(doc.tables[1].rows) > 1:
+        t1 = doc.tables[1]
+        _set_cell_text_preserving_style(t1.rows[1].cells[0], title.teacher_position.strip())
+        _set_cell_text_preserving_style(t1.rows[1].cells[4], title.teacher_name.strip())
+
+    # Вид, тип практики и тема индивидуального задания (Table 2)
+    if len(doc.tables) > 2:
+        t2 = doc.tables[2]
+        _set_cell_text_preserving_style(t2.rows[0].cells[1], extra.practice_kind.strip() or "учебная")
+        _set_cell_text_preserving_style(t2.rows[1].cells[1], extra.practice_type.strip() or "ознакомительная")
+        _set_cell_text_preserving_style(t2.rows[2].cells[2], title.work_title.strip())
+
+    # ФИО в творительном падеже (Table 3)
+    if len(doc.tables) > 3:
+        t3 = doc.tables[3]
+        fio_ins = extra.student_name_ins.strip() or title.student_name.strip()
+        _set_cell_text_preserving_style(t3.rows[0].cells[1], fio_ins)
+
+    # Направление и направленность (Table 4)
+    if len(doc.tables) > 4:
+        t4 = doc.tables[4]
+        _set_cell_text_preserving_style(t4.rows[0].cells[1], extra.direction_code.strip())
+        _set_cell_text_preserving_style(t4.rows[0].cells[3], extra.direction_name.strip())
+        _set_cell_text_preserving_style(t4.rows[4].cells[1], extra.profile_code.strip())
+        _set_cell_text_preserving_style(t4.rows[4].cells[3], extra.profile_name.strip())
+
+    # Обучающийся группы № (Table 5)
+    if len(doc.tables) > 5:
+        t5 = doc.tables[5]
+        _set_cell_text_preserving_style(t5.rows[0].cells[1], title.student_group.strip())
+        _set_cell_text_preserving_style(t5.rows[0].cells[5], title.student_name.strip())
+
+    # Город и год
+    city_para = _find_paragraph_containing(
+        doc,
+        "Санкт",
+        len(doc.paragraphs) - 1,
+        from_end=True,
+    )
+    if city_para is not None:
+        year = title.year.strip() or "20__"
+        _set_paragraph_text_preserving_style(city_para, f"Санкт-Петербург {year}")
+        _pin_paragraph_to_bottom_margin(city_para)
+
+
+def build_title_document(
+    title: TitleData,
+    template_path: Path | str | None = None,
+    *,
+    include_page_break: bool = True,
+    header_mode: str = "short",
+    doc_type: str = "lab",
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> DocxDocument:
+    """Fill the GUAP title page template with TitleData and return a Document.
+
+    Supports all 6 student work types via ``doc_type`` (defaults to ``"lab"``
+    for 100% backward compatibility with ``assets/title_template.docx``).
+    """
+    spec = get_doc_type_spec(doc_type)
+    extra = parse_extra_meta(extra_meta)
+
+    if template_path is None:
+        tpl_path = (
+            DEFAULT_TEMPLATE_PATH
+            if spec.id in ("lab", "practice_work")
+            else get_asset_path(*spec.template_rel_path.split("/"))
+        )
+    else:
+        tpl_path = Path(template_path)
+
+    if not tpl_path.exists():
+        raise FileNotFoundError(f"Title template not found: {tpl_path}")
+
+    doc = Document(str(tpl_path))
+
+    if spec.id in ("coursework", "control_work", "essay"):
+        _fill_guap_classic_extended_title(doc, title, spec.id, extra)
+    elif spec.id == "internship":
+        _fill_practice_title(doc, title, extra)
+    else:
+        _remove_leading_empty_paragraphs(doc)
+        if doc.paragraphs:
+            doc.paragraphs[0].paragraph_format.space_before = Pt(0)
+
+        department = title.department.strip()
+        work_type = (title.work_type.strip() or "ЛАБОРАТОРНОЙ").upper()
+        work_number = title.work_number.strip()
+        work_title = title.work_title.strip()
+        course_label = _normalize_course_label(title.course_label)
+        course_name = title.course_name.strip()
+        teacher_position = title.teacher_position.strip()
+        teacher_name = title.teacher_name.strip()
+        student_group = title.student_group.strip()
+        student_name = title.student_name.strip()
+        year = title.year.strip()
+
+        is_official = header_mode == "official"
+
+        # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
+        if is_official and doc.paragraphs:
+            header_para = doc.paragraphs[0]
+            for line, size_pt in zip(OFFICIAL_HEADER_LINES[:-1], OFFICIAL_HEADER_FONT_SIZES[:-1]):
+                p = header_para.insert_paragraph_before("")
+                _style_header_paragraph(p, line, size_pt=size_pt)
+            _style_header_paragraph(
+                header_para,
+                OFFICIAL_HEADER_LINES[-1],
+                size_pt=OFFICIAL_HEADER_FONT_SIZES[-1],
+            )
+
+        # 1. Department
+        dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
+        if dept_para is not None:
+            _set_paragraph_text_preserving_style(
+                dept_para,
+                f"КАФЕДРА № {department}",
+            )
+            if is_official:
+                dept_para.paragraph_format.space_before = Pt(10)
+
+        if is_official:
+            grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
+            if grade_para is not None:
+                grade_para.paragraph_format.space_before = Pt(22)
+            done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
+            if done_para is not None:
+                done_para.paragraph_format.space_before = Pt(40)
+
+        # 2. Teacher block (table 0)
+        teacher_tbl = doc.tables[0]
+        _set_paragraph_text_preserving_style(
+            teacher_tbl.rows[0].cells[0].paragraphs[0],
+            teacher_position,
+        )
+        _set_paragraph_text_preserving_style(
+            teacher_tbl.rows[0].cells[4].paragraphs[0],
+            teacher_name,
+        )
+
+        # 3. Work title & course block (table 1)
+        work_tbl = doc.tables[1]
+        work_header = (
+            f"ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
+            if work_number
+            else f"ОТЧЕТ О {work_type} РАБОТЕ"
+        )
+        _set_paragraph_text_preserving_style(
+            work_tbl.rows[0].cells[0].paragraphs[0],
+            work_header,
+        )
+        _set_paragraph_text_preserving_style(
+            work_tbl.rows[1].cells[0].paragraphs[0],
+            work_title,
+        )
+        course_text = f"{course_label} {course_name}" if course_name else course_label
+        _set_paragraph_text_preserving_style(
+            work_tbl.rows[2].cells[0].paragraphs[0],
+            course_text,
+        )
+
+        # 4. Student block (table 2)
+        student_tbl = doc.tables[2]
+        _set_paragraph_text_preserving_style(
+            student_tbl.rows[0].cells[1].paragraphs[0],
+            student_group,
+        )
+        _set_paragraph_text_preserving_style(
+            student_tbl.rows[0].cells[5].paragraphs[0],
+            student_name,
+        )
+
+        # 5. City & year (pinned to bottom margin of page 1 inside document body via w:framePr)
+        city_para = _find_paragraph_containing(
+            doc,
+            "Санкт-Петербург",
+            len(doc.paragraphs) - 1,
+            from_end=True,
+        )
+        if city_para is not None:
+            _set_paragraph_text_preserving_style(
+                city_para,
+                f"Санкт-Петербург {year}",
+            )
+            _pin_paragraph_to_bottom_margin(city_para)
 
     # 6. Remove separate trailing empty paragraph with page break so page 1 never overflows
     while doc.paragraphs:
@@ -347,9 +548,11 @@ def build_title_document(
 def export_title_only(
     title: TitleData,
     output_path: Path | str,
-    template_path: Path | str = DEFAULT_TEMPLATE_PATH,
+    template_path: Path | str | None = None,
     *,
     header_mode: str = "short",
+    doc_type: str = "lab",
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
 ) -> Path:
     """Generate a standalone single-page GUAP title sheet DOCX."""
     out_path = Path(output_path)
@@ -359,6 +562,8 @@ def export_title_only(
         template_path=template_path,
         include_page_break=False,
         header_mode=header_mode,
+        doc_type=doc_type,
+        extra_meta=extra_meta,
     )
     doc.save(str(out_path))
     return out_path
