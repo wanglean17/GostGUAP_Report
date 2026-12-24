@@ -201,13 +201,17 @@ class FigureSlotCard(BaseSlotCard):
         self._open_editor_on_paste_getter = open_editor_on_paste_getter
         self._item_edit_buttons: list[QPushButton] = []
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
+        btn_row_top = QHBoxLayout()
+        btn_row_top.setSpacing(6)
+        btn_row_bottom = QHBoxLayout()
+        btn_row_bottom.setSpacing(6)
+
         self.add_btn = QPushButton("Выбрать файл(ы)...")
         self.add_btn.setProperty("variant", "primary")
         self.add_btn.clicked.connect(self._on_pick_files)
 
-        self.paste_btn = QPushButton("Вставить из буфера (Ctrl+V)")
+        self.paste_btn = QPushButton("Вставить (Ctrl+V)")
+        self.paste_btn.setToolTip("Вставить скриншот из буфера обмена (Ctrl+V)")
         self.paste_btn.clicked.connect(self._on_paste_clicked)
 
         self.edit_btn = QPushButton("✎ Редактировать")
@@ -230,16 +234,20 @@ class FigureSlotCard(BaseSlotCard):
         self.clear_btn = QPushButton("Очистить")
         self.clear_btn.clicked.connect(self._clear_all)
 
-        btn_row.addWidget(self.add_btn)
-        btn_row.addWidget(self.paste_btn)
-        btn_row.addWidget(self.edit_btn)
-        btn_row.addWidget(self.flowchart_btn)
-        btn_row.addWidget(self.up_btn)
-        btn_row.addWidget(self.down_btn)
-        btn_row.addWidget(self.remove_btn)
-        btn_row.addWidget(self.clear_btn)
-        btn_row.addStretch(1)
-        self._root.addLayout(btn_row)
+        btn_row_top.addWidget(self.add_btn)
+        btn_row_top.addWidget(self.paste_btn)
+        btn_row_top.addWidget(self.edit_btn)
+        btn_row_top.addWidget(self.flowchart_btn)
+        btn_row_top.addStretch(1)
+
+        btn_row_bottom.addWidget(self.up_btn)
+        btn_row_bottom.addWidget(self.down_btn)
+        btn_row_bottom.addWidget(self.remove_btn)
+        btn_row_bottom.addWidget(self.clear_btn)
+        btn_row_bottom.addStretch(1)
+
+        self._root.addLayout(btn_row_top)
+        self._root.addLayout(btn_row_bottom)
 
         self.feedback_label = QLabel("")
         self.feedback_label.setObjectName("MutedLabel")
@@ -530,7 +538,6 @@ class FigureSlotCard(BaseSlotCard):
                         Qt.TransformationMode.SmoothTransformation,
                     )
                     thumb_label.setPixmap(scaled)
-                    item.setIcon(QIcon(scaled))
 
             name_label = QLabel(display_text)
             name_label.setStyleSheet("background: transparent;")
@@ -927,24 +934,33 @@ class AssetsPanel(QWidget):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
-        header = QHBoxLayout()
+        header_top = QHBoxLayout()
+        header_top.setSpacing(8)
         self.summary_label = QLabel("Слоты вложений появятся после разбора текста отчёта.")
         self.summary_label.setObjectName("SectionHint")
+        self.summary_label.setWordWrap(True)
 
-        self.refresh_from_disk_btn = QPushButton("Обновить вложения с диска")
+        self.counter_badge = QLabel("Слотов: 0")
+        set_badge_style(self.counter_badge, "neutral")
+        header_top.addWidget(self.summary_label, 1)
+        header_top.addWidget(self.counter_badge)
+
+        header_actions = QHBoxLayout()
+        header_actions.setSpacing(8)
+        self.refresh_from_disk_btn = QPushButton("Обновить с диска")
         self.refresh_from_disk_btn.setToolTip(
             "Перечитать изменившиеся файлы кода, таблиц и картинок по их исходным путям на диске "
             "(отредактированные скриншоты не перезатираются)."
         )
         self.refresh_from_disk_btn.clicked.connect(self.refresh_from_disk)
 
-        self.chart_from_md_btn = QPushButton("Построить график из таблицы текста...")
+        self.chart_from_md_btn = QPushButton("График из таблицы...")
         self.chart_from_md_btn.setToolTip(
             "Выбрать Markdown-таблицу из вкладки «Текст отчёта» и построить академический график (300 DPI)"
         )
         self.chart_from_md_btn.clicked.connect(self.open_chart_from_markdown_tables)
 
-        self.create_flowchart_btn = QPushButton("Создать блок-схему ГОСТ...")
+        self.create_flowchart_btn = QPushButton("Блок-схема ГОСТ...")
         self.create_flowchart_btn.setToolTip(
             "Открыть офлайн-редактор блок-схем ГОСТ 19.701-90 (gost-flow и импорт из Python)"
         )
@@ -957,15 +973,14 @@ class AssetsPanel(QWidget):
             "(Enter — сохранить без правок, Esc — отменить)."
         )
 
-        self.counter_badge = QLabel("Слотов: 0")
-        set_badge_style(self.counter_badge, "neutral")
-        header.addWidget(self.summary_label, 1)
-        header.addWidget(self.refresh_from_disk_btn)
-        header.addWidget(self.chart_from_md_btn)
-        header.addWidget(self.create_flowchart_btn)
-        header.addWidget(self.open_editor_on_paste_check)
-        header.addWidget(self.counter_badge)
-        root.addLayout(header)
+        header_actions.addWidget(self.refresh_from_disk_btn)
+        header_actions.addWidget(self.chart_from_md_btn)
+        header_actions.addWidget(self.create_flowchart_btn)
+        header_actions.addStretch(1)
+        header_actions.addWidget(self.open_editor_on_paste_check)
+
+        root.addLayout(header_top)
+        root.addLayout(header_actions)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)

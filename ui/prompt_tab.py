@@ -148,7 +148,7 @@ class PromptTab(QWidget):
         self.left_scroll.setWidgetResizable(True)
         self.left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.left_scroll.setMinimumWidth(340)
+        self.left_scroll.setMinimumWidth(385)
 
         self.left_panel = QWidget()
         self.left_panel.setMinimumWidth(0)
@@ -183,15 +183,15 @@ class PromptTab(QWidget):
         self.project_submode_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.project_submode_combo.setMinimumContentsLength(8)
+        self.project_submode_combo.setMinimumContentsLength(10)
         self.project_submode_combo.setMinimumWidth(0)
         self.project_submode_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
         self.project_submode_combo.addItem("По главам (для ИИ-чата)", "chapter")
-        self.project_submode_combo.addItem("Промт для IDE-агента (Antigravity / Cursor)", "ide_agent")
+        self.project_submode_combo.addItem("Для IDE-агента (Antigravity / Cursor)", "ide_agent")
         if self.project_submode_combo.view() is not None:
-            self.project_submode_combo.view().setMinimumWidth(300)
+            self.project_submode_combo.view().setMinimumWidth(310)
         form.addRow(self.project_submode_label, self.project_submode_combo)
 
         self.target_section_label = QLabel("Целевой раздел:")
@@ -199,14 +199,17 @@ class PromptTab(QWidget):
         self.target_section_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.target_section_combo.setMinimumContentsLength(8)
+        self.target_section_combo.setMinimumContentsLength(10)
         self.target_section_combo.setMinimumWidth(0)
         self.target_section_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
         self.target_section_combo.setEditable(True)
         if self.target_section_combo.view() is not None:
-            self.target_section_combo.view().setMinimumWidth(300)
+            self.target_section_combo.view().setMinimumWidth(320)
+        self.target_section_combo.currentIndexChanged.connect(
+            self._reset_target_section_cursor
+        )
         form.addRow(self.target_section_label, self.target_section_combo)
 
         self.type_row_label = QLabel("Номер работы:")
@@ -247,7 +250,8 @@ class PromptTab(QWidget):
         self.variant_edit.setPlaceholderText("Например: 5 (необязательно)")
         form.addRow("Вариант:", self.variant_edit)
 
-        self.include_refs_check = QCheckBox("Включить «Список использованных источников»")
+        self.include_refs_check = QCheckBox("Включить список источников")
+        self.include_refs_check.setToolTip("Включить «Список использованных источников» (ГОСТ Р 7.0.100-2018)")
         self.include_refs_check.setMinimumWidth(0)
         self.include_refs_check.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         form.addRow(self.include_refs_check)
@@ -390,9 +394,10 @@ class PromptTab(QWidget):
         provider_row.addWidget(self.ai_settings_btn)
         api_layout.addLayout(provider_row)
 
-        src_row = QHBoxLayout()
-        src_row.setSpacing(6)
-        self.attach_sources_btn = QPushButton("Прикрепить исходники к запросу...")
+        src_btn_row = QHBoxLayout()
+        src_btn_row.setSpacing(6)
+        self.attach_sources_btn = QPushButton("Прикрепить исходники...")
+        self.attach_sources_btn.setToolTip("Прикрепить файлы исходного кода к запросу к API")
         self.attach_sources_btn.clicked.connect(self._on_attach_sources_dialog)
         self.pull_sources_btn = QPushButton("Из вкладки 3")
         self.pull_sources_btn.setToolTip(
@@ -403,11 +408,13 @@ class PromptTab(QWidget):
         self.clear_sources_btn.clicked.connect(self.clear_attached_sources)
         self.sources_summary_label = QLabel("Исходники не прикреплены")
         self.sources_summary_label.setObjectName("MutedLabel")
-        src_row.addWidget(self.attach_sources_btn)
-        src_row.addWidget(self.pull_sources_btn)
-        src_row.addWidget(self.clear_sources_btn)
-        src_row.addWidget(self.sources_summary_label, 1)
-        api_layout.addLayout(src_row)
+        self.sources_summary_label.setWordWrap(True)
+        src_btn_row.addWidget(self.attach_sources_btn)
+        src_btn_row.addWidget(self.pull_sources_btn)
+        src_btn_row.addWidget(self.clear_sources_btn)
+        src_btn_row.addStretch(1)
+        api_layout.addLayout(src_btn_row)
+        api_layout.addWidget(self.sources_summary_label)
 
         self.attached_sources_list = QListWidget()
         self.attached_sources_list.setMaximumHeight(68)
@@ -523,6 +530,7 @@ class PromptTab(QWidget):
             if prev_text in spec.prompt_sections:
                 self.target_section_combo.setCurrentText(prev_text)
             self.target_section_combo.blockSignals(False)
+            self._reset_target_section_cursor()
             self.append_to_editor_check.setChecked(True)
             self._update_mode_badge()
         else:
@@ -535,6 +543,11 @@ class PromptTab(QWidget):
             set_badge_style(self.mode_badge_label, "neutral", f"Режим: {mode_title}")
 
         self.refresh_preview()
+
+    def _reset_target_section_cursor(self) -> None:
+        line_edit = self.target_section_combo.lineEdit()
+        if line_edit is not None and not line_edit.hasFocus():
+            line_edit.setCursorPosition(0)
 
     def _set_work_type_silent(self, work_type: str) -> None:
         idx = self.work_type_combo.findText(work_type)

@@ -5,7 +5,9 @@ from __future__ import annotations
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
-DARK_STYLESHEET = """
+from core.paths import get_asset_path
+
+_DARK_STYLESHEET_TEMPLATE = """
 QWidget {
     background-color: #13161C;
     color: #E8EDF5;
@@ -196,7 +198,7 @@ QToolButton#PdfThumbCard:pressed {
     background-color: #263147;
 }
 
-QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {
+QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background-color: #101318;
     color: #EEF2F8;
     border: 1px solid #333D50;
@@ -206,12 +208,12 @@ QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {
     selection-color: #FFFFFF;
 }
 
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus {
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
     border: 1px solid #5893FF;
     background-color: #0E1116;
 }
 
-QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled {
+QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
     background-color: #171B22;
     color: #6B768A;
     border-color: #262D3B;
@@ -219,11 +221,60 @@ QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled {
 
 QComboBox {
     min-height: 20px;
+    padding: 6px 26px 6px 8px;
 }
 
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     border: none;
     width: 24px;
+    background: transparent;
+}
+
+QComboBox::down-arrow {
+    image: url("__ICON_CHEVRON_DOWN__");
+    width: 12px;
+    height: 12px;
+}
+
+QSpinBox, QDoubleSpinBox {
+    padding: 6px 24px 6px 8px;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+    border-left: 1px solid #2A3242;
+    border-top-right-radius: 5px;
+    background: transparent;
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 20px;
+    border-left: 1px solid #2A3242;
+    border-bottom-right-radius: 5px;
+    background: transparent;
+}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: #232A36;
+}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url("__ICON_CHEVRON_UP__");
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url("__ICON_CHEVRON_DOWN__");
+    width: 10px;
+    height: 10px;
 }
 
 QComboBox QAbstractItemView {
@@ -385,6 +436,16 @@ QCheckBox::indicator {
 QCheckBox::indicator:checked {
     background-color: #2F6FEB;
     border-color: #5893FF;
+    image: url("__ICON_CHECK__");
+}
+
+QCheckBox::indicator:checked:hover {
+    background-color: #3C7BF5;
+    border-color: #689DF8;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #5893FF;
 }
 
 QTreeWidget, QListWidget, QTableWidget {
@@ -497,6 +558,19 @@ QStatusBar {
 """
 
 
+def build_dark_stylesheet() -> str:
+    """Сформировать QSS с актуальными путями к SVG-иконкам (Python / PyInstaller)."""
+    return (
+        _DARK_STYLESHEET_TEMPLATE
+        .replace("__ICON_CHEVRON_DOWN__", get_asset_path("icons", "chevron_down.svg").as_posix())
+        .replace("__ICON_CHEVRON_UP__", get_asset_path("icons", "chevron_up.svg").as_posix())
+        .replace("__ICON_CHECK__", get_asset_path("icons", "check.svg").as_posix())
+    )
+
+
+DARK_STYLESHEET = build_dark_stylesheet()
+
+
 def set_badge_style(label, status: str, text: str | None = None) -> None:
     """Обновить визуальный бейдж статуса ('ok' | 'warning' | 'error' | 'neutral')."""
     label.setProperty("badge", status)
@@ -528,4 +602,4 @@ def apply_dark_theme(app: QApplication) -> None:
     palette.setColor(QPalette.ColorRole.Link, QColor("#5893FF"))
     app.setPalette(palette)
     app.setFont(QFont("Segoe UI", 10))
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(build_dark_stylesheet())

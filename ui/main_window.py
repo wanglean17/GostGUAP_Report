@@ -512,13 +512,16 @@ class MainWindow(QMainWindow):
         self.doc_type_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.doc_type_combo.setMinimumContentsLength(18)
-        self.doc_type_combo.setMinimumWidth(195)
-        self.doc_type_combo.setMaximumWidth(210)
+        self.doc_type_combo.setMinimumContentsLength(26)
+        self.doc_type_combo.setMinimumWidth(280)
+        self.doc_type_combo.setMaximumWidth(350)
+        self.doc_type_combo.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         for spec in list_doc_types():
             self.doc_type_combo.addItem(spec.name, spec.id)
         if self.doc_type_combo.view() is not None:
-            self.doc_type_combo.view().setMinimumWidth(340)
+            self.doc_type_combo.view().setMinimumWidth(360)
         self.doc_type_combo.currentIndexChanged.connect(self._on_doc_type_combo_changed)
         row1.addWidget(doc_type_lbl)
         row1.addWidget(self.doc_type_combo)
@@ -634,8 +637,11 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
+        toolbar_top = QHBoxLayout()
+        toolbar_top.setSpacing(8)
+        toolbar_bottom = QHBoxLayout()
+        toolbar_bottom.setSpacing(8)
+
         self.load_md_btn = QPushButton("Загрузить .md / .txt")
         self.load_md_btn.clicked.connect(self._on_load_markdown_file)
 
@@ -677,16 +683,20 @@ class MainWindow(QMainWindow):
         self.parse_status_badge = QLabel("Не разобран")
         set_badge_style(self.parse_status_badge, "neutral")
 
-        toolbar.addWidget(self.load_md_btn)
-        toolbar.addWidget(self.clear_md_btn)
-        toolbar.addWidget(self.autofix_typography_btn)
-        toolbar.addWidget(self.bibliography_btn)
-        toolbar.addWidget(self.insert_gost_btn)
-        toolbar.addWidget(self.insert_skeleton_btn)
-        toolbar.addWidget(self.parse_btn)
-        toolbar.addStretch(1)
-        toolbar.addWidget(self.parse_status_badge)
-        layout.addLayout(toolbar)
+        toolbar_top.addWidget(self.load_md_btn)
+        toolbar_top.addWidget(self.clear_md_btn)
+        toolbar_top.addWidget(self.insert_skeleton_btn)
+        toolbar_top.addWidget(self.insert_gost_btn)
+        toolbar_top.addStretch(1)
+        toolbar_top.addWidget(self.parse_status_badge)
+
+        toolbar_bottom.addWidget(self.autofix_typography_btn)
+        toolbar_bottom.addWidget(self.bibliography_btn)
+        toolbar_bottom.addStretch(1)
+        toolbar_bottom.addWidget(self.parse_btn)
+
+        layout.addLayout(toolbar_top)
+        layout.addLayout(toolbar_bottom)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(splitter, 1)

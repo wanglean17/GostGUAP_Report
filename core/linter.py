@@ -106,6 +106,15 @@ _SPACE_BEFORE_PUNCT_RE = re.compile(
     r"(?<=\S) +([,;:!?]|\.(?![A-Za-z][A-Za-z0-9_-]*|\.\.))",
 )
 _MULTI_SPACE_RE = re.compile(r"(?<=\S) {2,}(?=\S)")
+_REFS_HEADING_RE = re.compile(
+    r"^\s{0,3}#{1,2}\s+(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(?:список\s+использованных\s+источников|"
+    r"библиографический\s+список|"
+    r"список\s+литературы)"
+    r"\s*:?\s*$",
+    re.IGNORECASE,
+)
+_H1_H2_HEADING_RE = re.compile(r"^\s{0,3}#{1,2}(?!#)\s+")
 _STRAIGHT_QUOTES_RE = re.compile(
     r'(?:(?<=^)|(?<=[\s\u00A0(\[«—–\-]))"(?P<inner>[^"\n]+)"(?=$|[\s\u00A0),.;:!?\]»—–\-])'
 )
@@ -403,11 +412,17 @@ def _fix_nbsp_segment(text: str) -> tuple[str, int]:
     return text, count
 
 
-def _fix_spaces_segment(text: str, *, is_table: bool = False) -> tuple[str, int]:
+def _fix_spaces_segment(
+    text: str,
+    *,
+    is_table: bool = False,
+    in_references: bool = False,
+) -> tuple[str, int]:
     count = 0
-    # Пробел перед знаками препинания
-    text, n1 = _SPACE_BEFORE_PUNCT_RE.subn(r"\1", text)
-    count += n1
+    # Пробел перед знаками препинания (в списке источников по ГОСТ Р 7.0.100-2018 допускаются `М. :`, `СПб. :`, ` :`, ` ;`)
+    if not in_references:
+        text, n1 = _SPACE_BEFORE_PUNCT_RE.subn(r"\1", text)
+        count += n1
     # Множественные пробелы подряд внутри строки (не трогаем выравнивание в таблицах)
     if not is_table:
         text, n2 = _MULTI_SPACE_RE.subn(" ", text)
@@ -471,6 +486,8 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
             paragraphs.append(current_para)
             current_para = []
 
+    in_references = False
+
     for line_no, raw_line, is_active in active_lines:
         if not is_active:
             _flush_para()
@@ -480,6 +497,12 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
         if not stripped:
             _flush_para()
             continue
+
+        if _REFS_HEADING_RE.match(stripped):
+            _flush_para()
+            in_references = True
+        elif in_references and _H1_H2_HEADING_RE.match(stripped):
+            in_references = False
 
         is_table = _is_table_row(raw_line)
         is_heading = _is_heading_line(raw_line)
@@ -496,7 +519,7 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
             if is_prot:
                 continue
             _, n_nbsp = _fix_nbsp_segment(frag)
-            _, n_sp = _fix_spaces_segment(frag, is_table=is_table)
+            _, n_sp = _fix_spaces_segment(frag, is_table=is_table, in_references=in_references)
             _, n_q = _fix_quotes_segment(frag, line_has_cyrillic=line_has_cyrillic)
             nbsp_count += n_nbsp
             space_count += n_sp
@@ -588,8 +611,8 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
                     )
                 )
 
-        # Накопление абзацев для проверки тавтологий
-        if is_heading or is_table:
+        # Накопление абзацев для проверки тавтологий (список источников исключён)
+        if is_heading or is_table or in_references:
             _flush_para()
         elif prefix.lstrip().startswith(("-", "*", "+", "•")) or re.match(r"^\s*\d+[.)]\s+", prefix):
             _flush_para()
@@ -691,11 +714,18 @@ def apply_safe_typography_fixes(markdown_text: str) -> tuple[str, dict[str, int]
     line_ending = "\r\n" if "\r\n" in markdown_text else "\n"
     active_lines = _iter_active_lines(markdown_text)
     out_lines: list[str] = []
+    in_references = False
 
     for _line_no, raw_line, is_active in active_lines:
         if not is_active or not raw_line.strip():
             out_lines.append(raw_line)
             continue
+
+        stripped = raw_line.strip()
+        if _REFS_HEADING_RE.match(stripped):
+            in_references = True
+        elif in_references and _H1_H2_HEADING_RE.match(stripped):
+            in_references = False
 
         is_table = _is_table_row(raw_line)
         line_has_cyrillic = bool(_CYRILLIC_RE.search(raw_line))
@@ -707,7 +737,7 @@ def apply_safe_typography_fixes(markdown_text: str) -> tuple[str, dict[str, int]
             if is_prot:
                 new_parts.append(frag)
                 continue
-            fixed, n_sp = _fix_spaces_segment(frag, is_table=is_table)
+            fixed, n_sp = _fix_spaces_segment(frag, is_table=is_table, in_references=in_references)
             fixed, n_q = _fix_quotes_segment(fixed, line_has_cyrillic=line_has_cyrillic)
             fixed, n_nbsp = _fix_nbsp_segment(fixed)
             stats["spaces"] += n_sp

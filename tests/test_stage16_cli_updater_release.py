@@ -53,7 +53,7 @@ def _assert_no_pyside6_import(file_path: Path) -> None:
 
 
 def test_version_is_1_3_0_and_headless_modules_have_no_pyside6() -> None:
-    assert APP_VERSION == "2.0.2"
+    assert APP_VERSION == "2.0.3"
     for rel in ("core/cli_runner.py", "core/updater.py", "cli.py"):
         _assert_no_pyside6_import(Path(rel))
 
@@ -443,7 +443,7 @@ def test_updater_http_403_fallback_finds_update_and_up_to_date() -> None:
         "core.updater.urllib.request.urlopen",
         side_effect=[http_403, redirect_new],
     ) as mock_open:
-        res_new = check_for_updates(current_version="2.0.2")
+        res_new = check_for_updates(current_version="2.0.3")
     assert mock_open.call_count == 2
     assert mock_open.call_args_list[1].args[0].get_method() == "HEAD"
     assert res_new.status == "update_available"
@@ -457,17 +457,17 @@ def test_updater_http_403_fallback_finds_update_and_up_to_date() -> None:
         url=f"https://github.com/{GITHUB_REPO}/releases/latest",
         code=302,
         msg="Found",
-        hdrs={"Location": f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.2"},  # type: ignore[arg-type]
+        hdrs={"Location": f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.3"},  # type: ignore[arg-type]
         fp=io.BytesIO(b""),
     )
     with patch(
         "core.updater.urllib.request.urlopen",
         side_effect=[http_403, http_302],
     ):
-        res_same = check_for_updates(current_version="2.0.2")
+        res_same = check_for_updates(current_version="2.0.3")
     assert res_same.status == "up_to_date"
-    assert res_same.latest_version == "2.0.2"
-    assert res_same.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.2"
+    assert res_same.latest_version == "2.0.3"
+    assert res_same.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.3"
     assert res_same.error_message == ""
 
 
@@ -486,7 +486,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         "core.updater.urllib.request.urlopen",
         side_effect=[http_429, redirect_new],
     ):
-        res_429 = check_for_updates(current_version="2.0.2")
+        res_429 = check_for_updates(current_version="2.0.3")
     assert res_429.status == "update_available"
     assert res_429.latest_version == "3.0.0"
     assert res_429.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v3.0.0"
@@ -503,7 +503,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         "core.updater.urllib.request.urlopen",
         side_effect=[http_403, urllib.error.URLError("timeout")],
     ):
-        res_err_net = check_for_updates(current_version="2.0.2")
+        res_err_net = check_for_updates(current_version="2.0.3")
     assert res_err_net.status == "error"
     assert "403" in res_err_net.error_message
 
@@ -515,7 +515,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         "core.updater.urllib.request.urlopen",
         side_effect=[http_403, redirect_no_tag],
     ):
-        res_err_url = check_for_updates(current_version="2.0.2")
+        res_err_url = check_for_updates(current_version="2.0.3")
     assert res_err_url.status == "error"
     assert "403" in res_err_url.error_message
 
@@ -583,11 +583,11 @@ def test_mainwindow_help_menu_and_update_callback(
         win._on_update_check_finished(
             UpdateCheckResult(
                 status="up_to_date",
-                current_version="2.0.2",
-                latest_version="2.0.2",
+                current_version="2.0.3",
+                latest_version="2.0.3",
             )
         )
-        assert shown_info and "2.0.2" in shown_info[0]
+        assert shown_info and "2.0.3" in shown_info[0]
 
         # Проверка fallback-результата (без release_notes и asset_url): кнопка ведёт на release_url
         opened_urls: list[str] = []
@@ -613,7 +613,7 @@ def test_mainwindow_help_menu_and_update_callback(
         win._on_update_check_finished(
             UpdateCheckResult(
                 status="update_available",
-                current_version="2.0.2",
+                current_version="2.0.3",
                 latest_version="9.9.9",
                 release_url=fallback_url,
                 release_notes="",

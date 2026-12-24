@@ -1,4 +1,4 @@
-﻿"""Разбор Markdown-отчёта (вывод ИИ) в ReportDocument.
+"""Разбор Markdown-отчёта (вывод ИИ) в ReportDocument.
 
 Соглашения по блокам (`DocBlock`):
 

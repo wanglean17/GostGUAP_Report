@@ -208,8 +208,10 @@ def test_stage3_polish_ui_layouts_and_filenames(qapp: QApplication, tmp_path: Pa
         win.show()
         qapp.processEvents()
 
-        # 1. Верхняя панель: нет пересечения doc_type_combo с кнопками, все кнопки в пределах окна
-        assert win.doc_type_combo.width() <= 210
+        # 1. Верхняя панель: doc_type_combo вмещает названия ВКР без пересечения с кнопками
+        assert 280 <= win.doc_type_combo.width() <= 350
+        if qapp.platformName() != "offscreen":
+            assert win.doc_type_combo.geometry().right() < win.validation_badge.geometry().left()
         assert not win.doc_type_combo.geometry().intersects(win.new_project_btn.geometry())
         for btn in (
             win.new_project_btn,

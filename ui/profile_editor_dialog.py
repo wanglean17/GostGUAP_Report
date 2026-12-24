@@ -63,8 +63,8 @@ class ProfileEditorDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Редактор профилей оформления")
-        self.resize(940, 640)
-        self.setMinimumSize(780, 520)
+        self.resize(980, 675)
+        self.setMinimumSize(860, 560)
 
         self._manager = manager or ProfileManager()
         self._current_profile: StyleProfile | None = None
@@ -98,6 +98,7 @@ class ProfileEditorDialog(QDialog):
 
         # -- Левая панель: список профилей --
         left = QWidget()
+        left.setMinimumWidth(330)
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 8, 0)
         left_lay.setSpacing(8)
@@ -106,6 +107,8 @@ class ProfileEditorDialog(QDialog):
         left_lay.addWidget(left_lbl)
 
         self.profiles_list = QListWidget()
+        self.profiles_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.profiles_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.profiles_list.currentItemChanged.connect(self._on_list_selection_changed)
         left_lay.addWidget(self.profiles_list, 1)
 
@@ -147,9 +150,11 @@ class ProfileEditorDialog(QDialog):
         banner_lay.setSpacing(8)
         self.mode_badge = QLabel("Встроенный")
         set_badge_style(self.mode_badge, "neutral", "Встроенный")
-        self.mode_hint = QLabel("Только чтение — клонируйте для редактирования.")
+        self.mode_hint = QLabel("Только чтение — клонируйте для правок.")
         self.mode_hint.setObjectName("SectionHint")
-        self.banner_clone_btn = QPushButton("Клонировать для редактирования")
+        self.mode_hint.setWordWrap(True)
+        self.banner_clone_btn = QPushButton("Клонировать")
+        self.banner_clone_btn.setToolTip("Клонировать выбранный профиль для редактирования")
         self.banner_clone_btn.clicked.connect(self.clone_current_profile)
         banner_lay.addWidget(self.mode_badge)
         banner_lay.addWidget(self.mode_hint, 1)
@@ -158,9 +163,9 @@ class ProfileEditorDialog(QDialog):
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_page_text_tab(), "Страница и текст")
-        self.tabs.addTab(self._build_headings_tab(), "Заголовки и структура")
-        self.tabs.addTab(self._build_objects_code_tab(), "Таблицы, рисунки и код")
-        self.tabs.addTab(self._build_style_names_tab(), "Имена стилей Word")
+        self.tabs.addTab(self._build_headings_tab(), "Заголовки")
+        self.tabs.addTab(self._build_objects_code_tab(), "Таблицы и код")
+        self.tabs.addTab(self._build_style_names_tab(), "Стили Word")
         right_lay.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("")
@@ -183,7 +188,7 @@ class ProfileEditorDialog(QDialog):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([280, 640])
+        splitter.setSizes([345, 615])
         root.addWidget(splitter, 1)
 
     def _build_page_text_tab(self) -> QWidget:
@@ -319,7 +324,7 @@ class ProfileEditorDialog(QDialog):
         self.table_continuation_check = QCheckBox(
             "Повтор шапки и нумерация столбцов при переносе длинных таблиц"
         )
-        form.addRow("", self.table_continuation_check)
+        form.addRow(self.table_continuation_check)
 
         self.table_continuation_align_combo = QComboBox()
         for val, lbl in TABLE_CONTINUATION_ALIGNS:
@@ -336,9 +341,9 @@ class ProfileEditorDialog(QDialog):
         form.addRow("Кегль кода:", self.code_font_size_spin)
 
         self.auto_move_code_check = QCheckBox(
-            "Автоматически выносить длинный код в приложение (задел v2.0.0)"
+            "Автоматически выносить длинный код в приложение"
         )
-        form.addRow("", self.auto_move_code_check)
+        form.addRow(self.auto_move_code_check)
 
         self.code_appendix_threshold_spin = QSpinBox()
         self.code_appendix_threshold_spin.setRange(10, 1000)
@@ -454,6 +459,7 @@ class ProfileEditorDialog(QDialog):
             self.id_edit.setText(profile.id)
             self.name_edit.setText(profile.name)
             self.desc_edit.setText(profile.description)
+            self.desc_edit.setCursorPosition(0)
             self.margin_top_spin.setValue(profile.margin_top_cm)
             self.margin_bottom_spin.setValue(profile.margin_bottom_cm)
             self.margin_left_spin.setValue(profile.margin_left_cm)

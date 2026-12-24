@@ -386,7 +386,7 @@ def test_windows_tray_notification_logic_and_lifecycle(
     )
     try:
         # Проверяем единую версию в заголовке окна
-        assert APP_VERSION == "2.0.2"
+        assert APP_VERSION == "2.0.3"
         assert PROJECT_IO_APP_VERSION == APP_VERSION
         assert f"v{APP_VERSION}" in win.windowTitle()
 

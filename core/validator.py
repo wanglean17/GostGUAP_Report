@@ -743,6 +743,49 @@ def validate_report(
                 target_tab="title",
             )
         )
+    elif not options.include_references:
+        cite_re = re.compile(
+            r"\[\s*\d+(?:\s*(?:[-–—]\s*\d+|,\s*\d+))*"
+            r"(?:\s*,\s*(?:с|c|стр|pp?|т|вып|разд|гл)\.?\s*[\d\s\-–—,]+)?\s*\]",
+            re.IGNORECASE,
+        )
+        in_refs_scan = False
+        first_cite_line: int | None = None
+        for b in doc.blocks:
+            if b.block_type == BlockType.PAGE_BREAK_SECTION:
+                in_refs_scan = b.meta.get("kind") == "references"
+                continue
+            if b.block_type in (BlockType.SECTION, BlockType.APPENDIX):
+                in_refs_scan = False
+            if in_refs_scan or b.block_type in (BlockType.LISTING, BlockType.EXTERNAL_LISTING, BlockType.FORMULA_BLOCK):
+                continue
+            if b.text and cite_re.search(b.text):
+                first_cite_line = b.source_line
+                break
+        if doc.references or first_cite_line is not None:
+            if doc.references and first_cite_line is not None:
+                msg = (
+                    f"В документе есть источники ({len(doc.references)}) и ссылки вида [N], "
+                    "но опция «Включить список использованных источников» выключена — раздел не попадёт в .docx."
+                )
+            elif doc.references:
+                msg = (
+                    f"В документе найдены источники ({len(doc.references)}), "
+                    "но опция «Включить список использованных источников» выключена — раздел не попадёт в .docx."
+                )
+            else:
+                msg = (
+                    "В тексте найдены ссылки вида [N], "
+                    "но опция «Включить список использованных источников» выключена — раздел не попадёт в .docx."
+                )
+            issues.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    msg,
+                    target_tab="title",
+                    source_line=first_cite_line,
+                )
+            )
 
     # Контекстные проверки по типу работы (doc_type)
     def _heading_norm(b: DocBlock) -> str:

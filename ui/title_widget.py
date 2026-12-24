@@ -317,9 +317,19 @@ class TitleFormWidget(QWidget):
         prac_kind_row.setContentsMargins(0, 0, 0, 0)
         self.practice_kind_combo = QComboBox()
         self.practice_kind_combo.setEditable(True)
+        self.practice_kind_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.practice_kind_combo.setMinimumContentsLength(8)
+        self.practice_kind_combo.setMinimumWidth(0)
         self.practice_kind_combo.addItems(list(PRACTICE_KINDS))
         self.practice_type_combo = QComboBox()
         self.practice_type_combo.setEditable(True)
+        self.practice_type_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.practice_type_combo.setMinimumContentsLength(8)
+        self.practice_type_combo.setMinimumWidth(0)
         self.practice_type_combo.addItems(list(PRACTICE_TYPES))
         prac_kind_row.addWidget(self.practice_kind_combo, 1)
         prac_kind_row.addWidget(QLabel("Тип:"))

@@ -35,7 +35,7 @@ def qapp():
 
 
 def test_app_version_unchanged():
-    assert APP_VERSION == "2.0.2"
+    assert APP_VERSION == "2.0.3"
 
 
 def test_linter_has_no_pyside6_import():

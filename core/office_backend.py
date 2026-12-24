@@ -672,6 +672,38 @@ def _resolve_spawned_word_pid(
     return None
 
 
+_WORD_TEMP_PREFIX = ".gostguap_word_"
+_WORD_TEMP_SUFFIX = ".docx"
+
+
+def _cleanup_stale_word_temp_files(directory: Path) -> int:
+    """Безопасно удалить осиротевшие временные копии ``.gostguap_word_*.docx``.
+
+    Не трогает чужие файлы и молча пропускает занятые Word/другим процессом.
+    """
+    removed = 0
+    if not directory.is_dir():
+        return 0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        name = entry.name
+        if not (
+            name.startswith(_WORD_TEMP_PREFIX)
+            and name.endswith(_WORD_TEMP_SUFFIX)
+            and entry.is_file()
+        ):
+            continue
+        try:
+            entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def postprocess_with_word(
     docx_path: Path,
     options: ReportOptions,
@@ -711,13 +743,16 @@ def postprocess_with_word(
     toc_updated = False
     exported_pdf: Path | None = None
 
+    # Подчищаем осиротевшие временные копии от прошлых принудительных завершений
+    _cleanup_stale_word_temp_files(docx_abs.parent)
+
     # При modify_docx=True работаем с временной копией, чтобы исходный .docx не пострадал при зависании
     work_docx = docx_abs
     temp_work_copy: Path | None = None
     if modify_docx and docx_abs.is_file():
         fd, tmp_name = tempfile.mkstemp(
-            prefix=".gostguap_word_",
-            suffix=".docx",
+            prefix=_WORD_TEMP_PREFIX,
+            suffix=_WORD_TEMP_SUFFIX,
             dir=str(docx_abs.parent),
         )
         os.close(fd)
@@ -844,6 +879,7 @@ def postprocess_with_word(
                 temp_work_copy.unlink(missing_ok=True)
             except OSError:
                 pass
+        _cleanup_stale_word_temp_files(docx_abs.parent)
         try:
             pythoncom.CoUninitialize()
         except Exception:  # noqa: BLE001

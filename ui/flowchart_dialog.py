@@ -89,30 +89,40 @@ class FlowchartDialog(QDialog):
 
         # Верхняя панель инструментов: шаблоны, импорт из Python, стрелки
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
+        toolbar.setSpacing(6)
 
         toolbar.addWidget(QLabel("Шаблон:"))
         self.template_combo = QComboBox()
+        self.template_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
         for name in FLOWCHART_TEMPLATES:
             self.template_combo.addItem(name, FLOWCHART_TEMPLATES[name])
+        if self.template_combo.view() is not None:
+            self.template_combo.view().setMinimumWidth(240)
         toolbar.addWidget(self.template_combo)
 
         self.apply_template_btn = QPushButton("Подставить")
         self.apply_template_btn.clicked.connect(self._on_apply_template)
         toolbar.addWidget(self.apply_template_btn)
 
-        self.import_py_btn = QPushButton("Импорт из Python (.py)...")
+        self.import_py_btn = QPushButton("Импорт из .py...")
         self.import_py_btn.setToolTip(
             "Сгенерировать редактируемый gost-flow из функции или модуля Python через AST"
         )
         self.import_py_btn.clicked.connect(self._on_import_python)
         toolbar.addWidget(self.import_py_btn)
 
-        toolbar.addSpacing(8)
+        toolbar.addSpacing(4)
         toolbar.addWidget(QLabel("Стрелки:"))
         self.arrow_style_combo = QComboBox()
+        self.arrow_style_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
         for key, label in FLOWCHART_ARROW_STYLES:
             self.arrow_style_combo.addItem(label, key)
+        if self.arrow_style_combo.view() is not None:
+            self.arrow_style_combo.view().setMinimumWidth(240)
         self.arrow_style_combo.currentIndexChanged.connect(self.update_preview)
         toolbar.addWidget(self.arrow_style_combo, 1)
 

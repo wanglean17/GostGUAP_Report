@@ -1,4 +1,4 @@
-# GostGUAP Report v2.0.0
+# GostGUAP Report v2.0.3
 
 Desktop-приложение для Windows 11 (Python 3.11+, PySide6), предназначенное для автоматической генерации учебных отчётов и выпускных квалификационных работ ГУАП (10 типов документов) в формате `.docx` строго по ГОСТ 7.32-2017, ГОСТ 2.105-2019, ГОСТ Р 7.0.100-2018 и правилам оформления ГУАП.
 
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 
 ```text
 dist\GostGUAP_Report\GostGUAP_Report.exe
-dist\GostGUAP_Report-v2.0.0-win64.zip
+dist\GostGUAP_Report-v2.0.3-win64.zip
 ```
 
 Пользовательские профили (`data\profiles\`), пресеты, вставленные/отредактированные скриншоты и импортированные таблицы в собранной версии сохраняются в папку `data\` рядом с `GostGUAP_Report.exe`, а настройки API и зашифрованный ключ — в `%LOCALAPPDATA%\GostGUAP_Report\ai_config.json`. Все шаблоны и встроенные профили из `assets\` упакованы внутрь сборки.

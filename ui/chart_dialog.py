@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -67,8 +68,8 @@ class ChartBuilderDialog(QDialog):
 
         title_suffix = f" — {self._source_name}" if self._source_name else ""
         self.setWindowTitle(f"Конструктор академических графиков{title_suffix}")
-        self.resize(1020, 660)
-        self.setMinimumSize(840, 560)
+        self.resize(980, 660)
+        self.setMinimumSize(820, 520)
 
         self._build_ui()
         self._init_defaults()
@@ -86,31 +87,50 @@ class ChartBuilderDialog(QDialog):
         body = QHBoxLayout()
         body.setSpacing(14)
 
-        # Левая колонка: настройки
+        # Левая колонка: настройки (в QScrollArea для компактных экранов и 125% DPI)
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        controls_scroll.setMinimumWidth(365)
+        controls_scroll.setMaximumWidth(420)
+
         controls_widget = QWidget()
-        controls_widget.setMinimumWidth(330)
-        controls_widget.setMaximumWidth(400)
+        controls_widget.setMinimumWidth(0)
         controls = QVBoxLayout(controls_widget)
-        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setContentsMargins(0, 0, 12, 0)
         controls.setSpacing(10)
 
         data_group = QGroupBox("Данные и тип графика")
+        data_group.setMinimumWidth(0)
         data_form = QFormLayout(data_group)
+        data_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         data_form.setSpacing(8)
 
         self.chart_type_combo = QComboBox()
+        self.chart_type_combo.setMinimumWidth(0)
+        self.chart_type_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.chart_type_combo.setMinimumContentsLength(10)
         for key, label in CHART_TYPES:
             self.chart_type_combo.addItem(label, key)
         self.chart_type_combo.currentIndexChanged.connect(self._on_controls_changed)
         data_form.addRow("Тип графика:", self.chart_type_combo)
 
         self.x_col_combo = QComboBox()
+        self.x_col_combo.setMinimumWidth(0)
+        self.x_col_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.x_col_combo.setMinimumContentsLength(10)
         for idx, name in enumerate(self._headers):
             self.x_col_combo.addItem(f"{idx + 1}. {name}", idx)
         self.x_col_combo.currentIndexChanged.connect(self._on_x_col_changed)
         data_form.addRow("Ось X (столбец):", self.x_col_combo)
 
         self.y_cols_list = QListWidget()
+        self.y_cols_list.setMinimumWidth(0)
         self.y_cols_list.setMinimumHeight(112)
         self.y_cols_list.setMaximumHeight(168)
         for idx, name in enumerate(self._headers):
@@ -141,22 +161,22 @@ class ChartBuilderDialog(QDialog):
         self.grid_check = QCheckBox("Показывать сетку")
         self.grid_check.setChecked(True)
         self.grid_check.toggled.connect(self._on_controls_changed)
-        style_form.addRow("", self.grid_check)
+        style_form.addRow(self.grid_check)
 
         self.markers_check = QCheckBox("Маркеры на точках (линейный)")
         self.markers_check.setChecked(True)
         self.markers_check.toggled.connect(self._on_controls_changed)
-        style_form.addRow("", self.markers_check)
+        style_form.addRow(self.markers_check)
 
         self.legend_check = QCheckBox("Показывать легенду")
         self.legend_check.setChecked(False)
         self.legend_check.toggled.connect(self._on_legend_toggled)
-        style_form.addRow("", self.legend_check)
+        style_form.addRow(self.legend_check)
 
         self.show_title_check = QCheckBox("Заголовок внутри графика (обычно выкл.)")
         self.show_title_check.setChecked(False)
         self.show_title_check.toggled.connect(self._on_title_toggled)
-        style_form.addRow("", self.show_title_check)
+        style_form.addRow(self.show_title_check)
 
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("Необязательный заголовок внутри рисунка")
@@ -171,6 +191,11 @@ class ChartBuilderDialog(QDialog):
         target_form.setSpacing(8)
 
         self.target_slot_combo = QComboBox()
+        self.target_slot_combo.setMinimumWidth(0)
+        self.target_slot_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.target_slot_combo.setMinimumContentsLength(10)
         for slot_id, label in self._figure_slots:
             self.target_slot_combo.addItem(label, slot_id)
         self.target_slot_combo.addItem(
@@ -187,7 +212,8 @@ class ChartBuilderDialog(QDialog):
         controls.addWidget(target_group)
         controls.addStretch(1)
 
-        body.addWidget(controls_widget)
+        controls_scroll.setWidget(controls_widget)
+        body.addWidget(controls_scroll)
 
         # Правая колонка: живой предпросмотр
         preview_frame = QFrame()
