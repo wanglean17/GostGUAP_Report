@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Sequence
 
@@ -122,7 +123,11 @@ def _print_profiles_list() -> None:
     print(f"Доступные профили оформления ({len(profiles)}):")
     for prof in profiles:
         kind = "встроенный" if prof.builtin else "пользовательский"
-        print(f"  {prof.id:<22} [{kind}] {prof.name} ({prof.body_font_size} пт)")
+        font_pattern = rf"\b{prof.body_font_size}\s*пт\b"
+        if re.search(font_pattern, prof.name, re.IGNORECASE):
+            print(f"  {prof.id:<22} [{kind}] {prof.name}")
+        else:
+            print(f"  {prof.id:<22} [{kind}] {prof.name} ({prof.body_font_size} пт)")
 
 
 def _print_doc_types_list() -> None:
@@ -342,6 +347,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
                     _print_err("Содержимое --title-json должно быть JSON-объектом.")
                     return EXIT_USAGE_OR_IO_ERROR
                 title = TitleData.from_dict(title_data_raw)
+                raw_extra = title_data_raw.get("extra_meta")
+                if isinstance(raw_extra, dict):
+                    extra_meta = dict(raw_extra)
 
         if resolved_doc_type is not None:
             doc_type = resolved_doc_type
@@ -401,6 +409,23 @@ def _cmd_build(args: argparse.Namespace) -> int:
                     print(f"[WARNING] {w}", file=sys.stderr)
                 created_files = vkr_result.created_files
             else:
+                if suffix != ".gostrep" and spec.has_assignment_blank:
+                    bundle_extra = dict(extra_meta)
+                    bundle_extra.setdefault("include_assignment_blank", True)
+                    bundle_extra.setdefault("assignment_blank_mode", "separate")
+                    if (
+                        spec.has_external_review
+                        and "has_external_org" not in bundle_extra
+                        and "external_org_enabled" not in bundle_extra
+                        and any(
+                            str(bundle_extra.get(k) or "").strip()
+                            for k in ("org_name", "external_org_name", "org_supervisor_name")
+                        )
+                    ):
+                        bundle_extra["has_external_org"] = True
+                    extra_meta = bundle_extra
+                    report.extra_meta = extra_meta
+
                 bundle_dir.mkdir(parents=True, exist_ok=True)
                 main_filename = suggest_output_filename(doc_type, title, extra_meta)
                 main_path = bundle_dir / main_filename

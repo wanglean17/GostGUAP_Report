@@ -1155,8 +1155,10 @@ class DocExtraMeta:
             profile_name=str(data.get("profile_name", "")),
             use_calendar_plan=bool(data.get("use_calendar_plan", False)),
             calendar_plan=plan,
-            has_external_org=bool(data.get("has_external_org", False)),
-            org_name=str(data.get("org_name", "")),
+            has_external_org=bool(
+                data.get("has_external_org", data.get("external_org_enabled", False))
+            ),
+            org_name=str(data.get("org_name") or data.get("external_org_name") or ""),
             org_supervisor_position=str(data.get("org_supervisor_position", "")),
             org_supervisor_name=str(data.get("org_supervisor_name", "")),
             practice_start_date=str(data.get("practice_start_date", "")),

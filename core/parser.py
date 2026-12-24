@@ -618,7 +618,8 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
             entries: list[list[str]] = []
             start_line: int | None = None
             end_line: int | None = None
-            unmatched: list[DocBlock] = []
+            before_unmatched: list[DocBlock] = []
+            after_unmatched: list[DocBlock] = []
 
             while j < len(blocks):
                 cur = blocks[j]
@@ -630,10 +631,8 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
                     BlockType.APPENDIX,
                 ):
                     break
-                if start_line is None:
-                    start_line = cur.source_line
-                end_line = cur.source_end_line or cur.source_line
 
+                matched_any = False
                 if cur.block_type == BlockType.TABLE and cur.rows:
                     raw_rows = cur.meta.get("raw_rows") or cur.rows
                     for r_idx, row in enumerate(raw_rows):
@@ -646,9 +645,9 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
                                     strip_inline_markup(row[1]).strip(),
                                 ]
                             )
+                            matched_any = True
                 elif cur.block_type in (BlockType.PARAGRAPH, BlockType.LIST_ITEM):
                     lines_in_block = cur.text.splitlines() if "\n" in cur.text else [cur.text]
-                    matched_any = False
                     for ln in lines_in_block:
                         m_pair = _PAIR_SPLIT_DASH_RE.match(ln.strip())
                         if m_pair:
@@ -657,12 +656,19 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
                             if term and defn:
                                 entries.append([term, defn])
                                 matched_any = True
-                    if not matched_any:
-                        unmatched.append(cur)
+
+                if matched_any:
+                    if start_line is None:
+                        start_line = cur.source_line
+                    end_line = cur.source_end_line or cur.source_line
                 else:
-                    unmatched.append(cur)
+                    if not entries:
+                        before_unmatched.append(cur)
+                    else:
+                        after_unmatched.append(cur)
                 j += 1
 
+            out.extend(before_unmatched)
             if entries:
                 entries.sort(key=lambda pair: gost_sort_key(pair[0]))
                 out.append(
@@ -674,7 +680,7 @@ def _finalize_term_tables(blocks: list[DocBlock]) -> list[DocBlock]:
                         source_end_line=end_line,
                     )
                 )
-            out.extend(unmatched)
+            out.extend(after_unmatched)
             i = j
             continue
         i += 1

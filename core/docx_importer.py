@@ -355,9 +355,38 @@ _TOC_STYLE_PREFIXES = ("toc", "оглавление", "содержание")
 # --- Регулярные выражения ---
 
 _TITLE_MARKERS_RE = re.compile(
-    r"(министерство\s+науки|минобрнауки|санкт-петербургский\s+государственный\s+университет\s+аэрокосмического|"
-    r"\bгуап\b|отч[её]т\s+о\s+выполнении|отчет\s+по\s+(?:лабораторной|практической)|"
-    r"кафедра\s+№?\s*\d+|санкт-петербург\s+20\d{2}|защищена\s+с\s+оценкой|работу\s+выполнил)",
+    r"(министерство\s+науки|минобрнауки|"
+    r"санкт[\-–—]петербургский\s+государственный\s+университет|"
+    r"аэрокосмического\s+приборостроения|\bгуап\b|"
+    r"отч[её]т\s+о\s+выполнении|отч[её]т\s+(?:о|по)\s+(?:лабораторной|практической|практике)|"
+    r"кафедра\s+№?\s*\d+|санкт[\-–—]петербург\s+20\d{2}|"
+    r"защищ[её]н[ао]?\s+с\s+оценкой|работу\s+выполнил|допустить\s+к\s+защите)",
+    re.IGNORECASE,
+)
+_ASSIGNMENT_BLANK_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"задание\s+на\s+(?:выполнение\s+)?(?:"
+    r"курсов(?:ую\s+работу|ой\s+проект|ой\s+работы|ого\s+проекта)(?:\s*\([^)]*\))?"
+    r"|выпускн(?:ую|ой)\s+квалификационн(?:ую|ой)\s+работ[уы]"
+    r"|бакалаврск(?:ую|ой)\s+работ[уы]"
+    r"|магистерск(?:ую\s+диссертацию|ой\s+диссертации)"
+    r"|дипломн(?:ый\s+проект|ого\s+проекта|ую\s+работу|ой\s+работы)"
+    r"|вкр"
+    r")"
+    r"|индивидуальное\s+задание(?:\s+(?:на|по)\s+.{0,160})?"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_ASSIGNMENT_BLANK_FOOTER_RE = re.compile(
+    r"(задание\s+принял[и]?\s+к\s+исполнению|санкт[\-–—]петербург\s+20\d{2}|"
+    r"срок\s+(?:сдачи|представления))",
+    re.IGNORECASE,
+)
+_ASSIGNMENT_BLANK_NON_CONTENT_RE = re.compile(
+    r"(министерство\s+науки|минобрнауки|утверждаю|согласовано|кафедра\s+|"
+    r"календарный\s+план|руководител|консультант|задание\s+принял|"
+    r"основные\s+исходные\s+данные|перечень\s+и\s+примерное\s+содержание|"
+    r"санкт[\-–—]петербург\s+20\d{2})",
     re.IGNORECASE,
 )
 _TOC_TITLE_RE = re.compile(r"^\s*(?:содержание|оглавление)\s*$", re.IGNORECASE)
@@ -408,7 +437,7 @@ _TERM_HEADER_COL2 = frozenset({"определение", "расшифровка
 _NUMERIC_H1_RE = re.compile(r"^\s*(\d+)([.)]?)\s+(.+?)\s*$")
 _NUMERIC_H2_RE = re.compile(r"^\s*(\d+\.\d+)([.)]?)\s+(.+?)\s*$")
 _NUMERIC_H3_RE = re.compile(r"^\s*(\d+\.\d+\.\d+(?:\.\d+)*)([.)]?)\s+(.+?)\s*$")
-_BIB_ITEM_RE = re.compile(r"^\s*(\d+)\s*([.)])\s+(.+?)\s*$")
+_BIB_ITEM_RE = re.compile(r"^\s*([1-9]\d{0,2})(?:\s*([.)]))?\s+(.+?)\s*$")
 _PLAIN_BULLET_RE = re.compile(r"^\s*([•\-–—*])\s+(.+?)\s*$")
 _PLAIN_NUMBERED_RE = re.compile(r"^\s*(\d+)([.)])\s+(.+?)\s*$")
 _PAGE_NUMBER_TAIL_RE = re.compile(r"^(.+?)\s*\.{2,}\s*\d+\s*$")
@@ -1735,6 +1764,125 @@ def import_docx_for_gost(
                 markdown_line=1,
             )
 
+        # Пропуск встроенного бланка задания (курсовая / практика / ВКР),
+        # расположенного между титульным листом и началом содержательной части.
+        assign_start = skip_until_idx
+        assign_hdr_idx: int | None = None
+        assign_hdr_text = ""
+        header_probe_limit = min(len(items), assign_start + 18)
+        for idx in range(assign_start, header_probe_limit):
+            el = items[idx]
+            if isinstance(el, Table):
+                continue
+            txt = el.text.strip()
+            if not txt:
+                continue
+            st_low = _style_name_low(el)
+            st_id_low = _style_id_low(el)
+            if _ASSIGNMENT_BLANK_HEADER_RE.match(txt):
+                assign_hdr_idx = idx
+                assign_hdr_text = txt
+                break
+            norm_probe = re.sub(r"[.:]+$", "", txt).strip().lower()
+            if (
+                st_low in _HEADING1_STYLES
+                or st_id_low in _HEADING1_STYLES
+                or st_low in _SPECIAL_SECTION_STYLES
+                or st_low in _APPENDIX_STYLES
+                or _TOC_TITLE_RE.match(txt)
+                or (
+                    norm_probe in _SPECIAL_TITLES_MAP
+                    and not txt.endswith((";", ","))
+                    and (txt.isupper() or _has_page_break_before(el))
+                )
+            ):
+                break
+
+        if assign_hdr_idx is not None:
+            assign_cut_idx: int | None = None
+            seen_assign_footer = False
+            prev_ended_page = False
+            fallback_after_footer_idx: int | None = None
+            assign_scan_limit = min(len(items), assign_start + 120)
+            for idx in range(assign_hdr_idx + 1, assign_scan_limit):
+                el = items[idx]
+                if isinstance(el, Table):
+                    tbl_text = " ".join(c for r in _extract_table_grid_info(el)[0] for c in r)
+                    if _ASSIGNMENT_BLANK_FOOTER_RE.search(tbl_text):
+                        seen_assign_footer = True
+                    prev_ended_page = False
+                    continue
+
+                txt = el.text.strip()
+                st_low = _style_name_low(el)
+                st_id_low = _style_id_low(el)
+                pb_before = _has_page_break_before(el)
+                pb_after = _has_explicit_page_break_after(el)
+
+                if not txt:
+                    if pb_after or pb_before:
+                        prev_ended_page = True
+                    continue
+
+                on_new_page = pb_before or prev_ended_page
+                norm_low = re.sub(r"[.:]+$", "", txt).strip().lower()
+                is_heading_style = (
+                    st_low in _HEADING1_STYLES
+                    or st_id_low in _HEADING1_STYLES
+                    or st_low in _SPECIAL_SECTION_STYLES
+                    or st_low in _APPENDIX_STYLES
+                )
+                is_toc_hdr = bool(_TOC_TITLE_RE.match(txt))
+                is_special_hdr = False
+                if norm_low in _SPECIAL_TITLES_MAP and not txt.endswith((";", ",")):
+                    finfo_probe = _effective_paragraph_fonts(el, default_font, default_size)
+                    if (
+                        txt.isupper()
+                        or on_new_page
+                        or (finfo_probe["all_bold"] and not txt.endswith("."))
+                    ):
+                        is_special_hdr = True
+
+                is_first_section_hdr = False
+                if on_new_page and not _ASSIGNMENT_BLANK_NON_CONTENT_RE.search(txt):
+                    m_h1 = _NUMERIC_H1_RE.match(txt)
+                    if m_h1 and m_h1.group(2) != ")":
+                        finfo_probe = _effective_paragraph_fonts(el, default_font, default_size)
+                        if finfo_probe["all_bold"] or len(txt) <= 120:
+                            is_first_section_hdr = True
+
+                if is_heading_style or is_toc_hdr or is_special_hdr or is_first_section_hdr:
+                    assign_cut_idx = idx
+                    break
+
+                if (
+                    seen_assign_footer
+                    and on_new_page
+                    and fallback_after_footer_idx is None
+                    and not _ASSIGNMENT_BLANK_NON_CONTENT_RE.search(txt)
+                ):
+                    fallback_after_footer_idx = idx
+
+                if _ASSIGNMENT_BLANK_FOOTER_RE.search(txt):
+                    seen_assign_footer = True
+                prev_ended_page = pb_after
+
+            if assign_cut_idx is None and fallback_after_footer_idx is not None:
+                assign_cut_idx = fallback_after_footer_idx
+
+            if assign_cut_idx is not None and assign_cut_idx > assign_start:
+                skipped_cnt = assign_cut_idx - assign_start
+                skip_until_idx = assign_cut_idx
+                _add_audit(
+                    "Структура",
+                    "Начало документа (бланк задания)",
+                    f"{_snippet(assign_hdr_text, 55)} (пропущено элементов: {skipped_cnt})",
+                    "Обнаружен встроенный бланк задания",
+                    "Пропущен при импорте (бланк задания формируется отдельно или из вкладки 1)",
+                    severity="fixed",
+                    markdown_line=1,
+                )
+
     # Состояние парсера тела документа
     para_counter = 0
     table_counter = 0
@@ -2176,7 +2324,9 @@ def import_docx_for_gost(
             pending_caption = None
             _reset_list_state()
             _ensure_blank_line()
-            if app_title:
+            if app_label and app_title:
+                _emit_line(f"# ПРИЛОЖЕНИЕ {app_label}: {app_title}")
+            elif app_title:
                 _emit_line(f"# ПРИЛОЖЕНИЕ: {app_title}")
             elif app_label:
                 _emit_line(f"# ПРИЛОЖЕНИЕ {app_label}")
