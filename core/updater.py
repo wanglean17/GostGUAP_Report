@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from core.version import APP_VERSION
@@ -16,6 +17,8 @@ GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
 
 _VERSION_NUMS_RE = re.compile(r"^\s*[vV]?(\d+(?:\.\d+)*)")
 _PRERELEASE_RE = re.compile(r"^\s*[vV]?\d+(?:\.\d+)*[-+]([0-9A-Za-z.\-]+)")
+_RELEASE_TAG_PATH_RE = re.compile(r"/releases/tag/([^/?#]+)")
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 
 @dataclass(frozen=True)
@@ -117,6 +120,76 @@ def _trim_release_notes(body: object, max_len: int = 500) -> str:
     return cleaned[: max_len - 1].rstrip() + "…"
 
 
+def _extract_tag_from_release_url(url: str) -> str:
+    """Извлечь тег версии из URL вида ``.../releases/tag/<tag>``."""
+    if not url:
+        return ""
+    path = urllib.parse.urlsplit(url).path
+    match = _RELEASE_TAG_PATH_RE.search(path)
+    if not match:
+        return ""
+    return urllib.parse.unquote(match.group(1)).strip()
+
+
+def _check_updates_via_web_redirect(
+    clean_repo: str,
+    current_version: str,
+    timeout: float,
+) -> UpdateCheckResult | None:
+    """Резервная проверка версии через веб-редирект ``/releases/latest`` (без лимита API)."""
+    web_latest_url = f"https://github.com/{clean_repo}/releases/latest"
+    target_url = ""
+
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(
+            web_latest_url,
+            headers={
+                "Accept": "text/html,application/xhtml+xml",
+                "User-Agent": f"GostGUAP-Report/{current_version}",
+            },
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                headers = getattr(response, "headers", None)
+                location = headers.get("Location") if headers is not None else None
+                if isinstance(location, str) and location.strip():
+                    target_url = urllib.parse.urljoin(web_latest_url, location.strip())
+                else:
+                    final_url = response.geturl() if hasattr(response, "geturl") else ""
+                    if isinstance(final_url, str) and final_url.strip():
+                        target_url = final_url.strip()
+                break
+        except urllib.error.HTTPError as exc:
+            if exc.code in _REDIRECT_CODES:
+                headers = exc.headers
+                location = headers.get("Location") if headers is not None else None
+                if isinstance(location, str) and location.strip():
+                    target_url = urllib.parse.urljoin(web_latest_url, location.strip())
+                break
+            if exc.code == 405 and method == "HEAD":
+                continue
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    tag_name = _extract_tag_from_release_url(target_url)
+    if not tag_name or not parse_version(tag_name):
+        return None
+
+    latest_clean = tag_name.lstrip("vV")
+    release_url = f"https://github.com/{clean_repo}/releases/tag/{tag_name}"
+    status = "update_available" if is_newer_version(latest_clean, current_version) else "up_to_date"
+    return UpdateCheckResult(
+        status=status,
+        current_version=current_version,
+        latest_version=latest_clean,
+        release_url=release_url,
+        release_notes="",
+        asset_url="",
+    )
+
+
 def check_for_updates(
     current_version: str = APP_VERSION,
     repo: str = GITHUB_REPO,
@@ -151,12 +224,21 @@ def check_for_updates(
                 release_url=fallback_url,
                 error_message="Опубликованные релизы на GitHub пока не найдены (HTTP 404).",
             )
-        if exc.code == 403:
+        if exc.code in (403, 429):
+            web_result = _check_updates_via_web_redirect(
+                clean_repo=clean_repo,
+                current_version=current_version,
+                timeout=timeout,
+            )
+            if web_result is not None:
+                return web_result
             return UpdateCheckResult(
                 status="error",
                 current_version=current_version,
                 release_url=fallback_url,
-                error_message="Превышен лимит запросов к GitHub API (HTTP 403). Попробуйте позже.",
+                error_message=(
+                    f"Превышен лимит запросов к GitHub API (HTTP {exc.code}). Попробуйте позже."
+                ),
             )
         return UpdateCheckResult(
             status="error",

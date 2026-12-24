@@ -53,7 +53,7 @@ def _assert_no_pyside6_import(file_path: Path) -> None:
 
 
 def test_version_is_1_3_0_and_headless_modules_have_no_pyside6() -> None:
-    assert APP_VERSION == "2.0.1"
+    assert APP_VERSION == "2.0.2"
     for rel in ("core/cli_runner.py", "core/updater.py", "cli.py"):
         _assert_no_pyside6_import(Path(rel))
 
@@ -419,6 +419,107 @@ def test_updater_handles_network_http_and_json_errors() -> None:
     assert res_json.status == "error" and "JSON" in res_json.error_message
 
 
+def _mock_redirect_response(final_url: str) -> MagicMock:
+    resp = MagicMock()
+    resp.headers = {}
+    resp.geturl.return_value = final_url
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def test_updater_http_403_fallback_finds_update_and_up_to_date() -> None:
+    http_403 = urllib.error.HTTPError(
+        url=f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        code=403,
+        msg="Forbidden",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b""),
+    )
+    redirect_new = _mock_redirect_response(
+        f"https://github.com/{GITHUB_REPO}/releases/tag/v9.9.9"
+    )
+    with patch(
+        "core.updater.urllib.request.urlopen",
+        side_effect=[http_403, redirect_new],
+    ) as mock_open:
+        res_new = check_for_updates(current_version="2.0.2")
+    assert mock_open.call_count == 2
+    assert mock_open.call_args_list[1].args[0].get_method() == "HEAD"
+    assert res_new.status == "update_available"
+    assert res_new.latest_version == "9.9.9"
+    assert res_new.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v9.9.9"
+    assert res_new.release_notes == ""
+    assert res_new.asset_url == ""
+
+    # Текущая версия совпадает -> up_to_date без ошибки (проверка через 302 Location)
+    http_302 = urllib.error.HTTPError(
+        url=f"https://github.com/{GITHUB_REPO}/releases/latest",
+        code=302,
+        msg="Found",
+        hdrs={"Location": f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.2"},  # type: ignore[arg-type]
+        fp=io.BytesIO(b""),
+    )
+    with patch(
+        "core.updater.urllib.request.urlopen",
+        side_effect=[http_403, http_302],
+    ):
+        res_same = check_for_updates(current_version="2.0.2")
+    assert res_same.status == "up_to_date"
+    assert res_same.latest_version == "2.0.2"
+    assert res_same.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v2.0.2"
+    assert res_same.error_message == ""
+
+
+def test_updater_http_429_fallback_and_double_failure() -> None:
+    http_429 = urllib.error.HTTPError(
+        url=f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        code=429,
+        msg="Too Many Requests",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b""),
+    )
+    redirect_new = _mock_redirect_response(
+        f"https://github.com/{GITHUB_REPO}/releases/tag/v3.0.0"
+    )
+    with patch(
+        "core.updater.urllib.request.urlopen",
+        side_effect=[http_429, redirect_new],
+    ):
+        res_429 = check_for_updates(current_version="2.0.2")
+    assert res_429.status == "update_available"
+    assert res_429.latest_version == "3.0.0"
+    assert res_429.release_url == f"https://github.com/{GITHUB_REPO}/releases/tag/v3.0.0"
+
+    # API 403 + fallback сетевая ошибка -> понятная ошибка без исключения
+    http_403 = urllib.error.HTTPError(
+        url=f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+        code=403,
+        msg="Forbidden",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b""),
+    )
+    with patch(
+        "core.updater.urllib.request.urlopen",
+        side_effect=[http_403, urllib.error.URLError("timeout")],
+    ):
+        res_err_net = check_for_updates(current_version="2.0.2")
+    assert res_err_net.status == "error"
+    assert "403" in res_err_net.error_message
+
+    # API 403 + fallback редирект без /releases/tag/ -> понятная ошибка
+    redirect_no_tag = _mock_redirect_response(
+        f"https://github.com/{GITHUB_REPO}/releases"
+    )
+    with patch(
+        "core.updater.urllib.request.urlopen",
+        side_effect=[http_403, redirect_no_tag],
+    ):
+        res_err_url = check_for_updates(current_version="2.0.2")
+    assert res_err_url.status == "error"
+    assert "403" in res_err_url.error_message
+
+
 # ---------------------------------------------------------------------------
 # 5. GitHub Actions YAML структура
 # ---------------------------------------------------------------------------
@@ -482,10 +583,43 @@ def test_mainwindow_help_menu_and_update_callback(
         win._on_update_check_finished(
             UpdateCheckResult(
                 status="up_to_date",
-                current_version="1.3.0",
-                latest_version="1.3.0",
+                current_version="2.0.2",
+                latest_version="2.0.2",
             )
         )
-        assert shown_info and "1.3.0" in shown_info[0]
+        assert shown_info and "2.0.2" in shown_info[0]
+
+        # Проверка fallback-результата (без release_notes и asset_url): кнопка ведёт на release_url
+        opened_urls: list[str] = []
+        from PySide6.QtGui import QDesktopServices
+
+        monkeypatch.setattr(
+            QDesktopServices,
+            "openUrl",
+            lambda qurl: opened_urls.append(qurl.toString()) or True,
+        )
+
+        def _fake_exec(self_box: QMessageBox) -> int:
+            for btn in self_box.buttons():
+                if "Открыть страницу релиза" in btn.text():
+                    self_box.setDefaultButton(btn)
+                    # Эмулируем нажатие кнопки перехода на страницу релиза
+                    monkeypatch.setattr(self_box, "clickedButton", lambda b=btn: b)
+                    break
+            return 0
+
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec)
+        fallback_url = f"https://github.com/{GITHUB_REPO}/releases/tag/v9.9.9"
+        win._on_update_check_finished(
+            UpdateCheckResult(
+                status="update_available",
+                current_version="2.0.2",
+                latest_version="9.9.9",
+                release_url=fallback_url,
+                release_notes="",
+                asset_url="",
+            )
+        )
+        assert opened_urls == [fallback_url]
     finally:
         win.close()

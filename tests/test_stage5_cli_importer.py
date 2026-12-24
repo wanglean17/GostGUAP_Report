@@ -46,7 +46,7 @@ def _assert_no_pyside6_import(file_path: Path) -> None:
 
 
 def test_stage5_version_and_cli_no_pyside6() -> None:
-    assert APP_VERSION == "2.0.1"
+    assert APP_VERSION == "2.0.2"
     for rel in ("cli.py", "core/cli_runner.py", "core/docx_importer.py"):
         _assert_no_pyside6_import(Path(rel))
 
