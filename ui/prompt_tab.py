@@ -1,4 +1,5 @@
-"""Вкладка «Конструктор промта для ИИ» + опциональная генерация через API (BYOK)."""
+"""Вкладка «Конструктор промта для ИИ»: стандартный режим, Пошаговый мастер (U5),
+Мастер старта проекта (U6) и опциональная генерация через API (BYOK)."""
 
 from __future__ import annotations
 
@@ -6,7 +7,7 @@ from pathlib import Path
 import threading
 from typing import Callable, Sequence
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -43,10 +45,25 @@ from core.ai_client import (
 )
 from core.doc_types import get_doc_type_spec
 from core.models import WORK_TYPES, ReportOptions, TitleData
+from core.project_starter import (
+    STARTER_LEVELS,
+    ProjectStarterParams,
+    ProjectStarterResult,
+    build_project_starter_prompt,
+    parse_project_starter_response,
+)
 from core.prompt_builder import (
     PromptParams,
     build_prompt,
     extract_report_context_for_abstract,
+)
+from core.prompt_pipeline import (
+    PIPELINE_STEPS,
+    PipelineParams,
+    build_pipeline_step_prompt,
+    collect_pipeline_issues,
+    extract_chapters_from_plan,
+    extract_handoff_summary,
 )
 from ui.ai_settings_dialog import AISettingsDialog
 from ui.theme import set_badge_style, theme_colors
@@ -57,6 +74,35 @@ _SOURCE_FILES_FILTER = (
     "*.go *.rs *.sql *.html *.css *.json *.xml *.yaml *.yml *.txt);;"
     "Все файлы (*.*)"
 )
+
+
+class _AdaptiveStackedWidget(QStackedWidget):
+    """QStackedWidget, принимающий размеры только активной страницы (не раздувает QScrollArea)."""
+
+    def sizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        if cur is not None:
+            sh = cur.sizeHint()
+            return QSize(0, sh.height())
+        return QSize(0, 0)
+
+    def minimumSizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        if cur is not None:
+            msh = cur.minimumSizeHint()
+            return QSize(0, msh.height())
+        return QSize(0, 0)
+
+
+def _configure_compact_combo(combo: QComboBox, popup_min_width: int = 290) -> None:
+    combo.setSizeAdjustPolicy(
+        QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+    )
+    combo.setMinimumContentsLength(10)
+    combo.setMinimumWidth(0)
+    combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    if combo.view() is not None:
+        combo.view().setMinimumWidth(popup_min_width)
 
 
 class AIGenerationWorker(QThread):
@@ -98,12 +144,14 @@ class AIGenerationWorker(QThread):
 
 
 class PromptTab(QWidget):
-    """Конструктор системного промта для ИИ с живым превью и опциональным API."""
+    """Конструктор промтов для ИИ: стандартный режим, Пошаговый мастер (U5), Мастер старта (U6)."""
 
     sync_requested = Signal()
     pdf_extract_requested = Signal()
     draft_generated = Signal(str, list)  # (markdown, attached_source_paths)
     draft_append_requested = Signal(str, list)  # (markdown, attached_source_paths)
+    draft_replace_section_requested = Signal(str, list)  # (markdown, attached_source_paths)
+    starter_apply_requested = Signal(object, str, bool)  # (ProjectStarterResult, discipline, insert_intro)
     work_type_changed = Signal(str)  # обратная синхронизация ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ
 
     def __init__(
@@ -112,6 +160,8 @@ class PromptTab(QWidget):
         ai_config_store: AIConfigStore | None = None,
         code_sources_provider: Callable[[], list[str]] | None = None,
         report_text_provider: Callable[[], str] | None = None,
+        profile_name_provider: Callable[[], str] | None = None,
+        report_options_provider: Callable[[], ReportOptions] | None = None,
     ) -> None:
         super().__init__(parent)
         self._doc_type: str = "lab"
@@ -126,14 +176,23 @@ class PromptTab(QWidget):
         self._ai_config: AIConfig = self._ai_store.load()
         self._code_sources_provider = code_sources_provider
         self._report_text_provider = report_text_provider
+        self._profile_name_provider = profile_name_provider
+        self._report_options_provider = report_options_provider
         self._attached_sources: list[str] = []
         self._gen_worker: AIGenerationWorker | None = None
         self._cancel_event: threading.Event | None = None
+        self._last_starter_result: ProjectStarterResult = ProjectStarterResult()
+        self._last_generation_context: tuple[str, int] = ("standard", 0)
         self._build_ui()
         self.set_doc_type("lab")
-        self.refresh_preview()
+        self.set_workspace_mode("standard")
         self._refresh_ai_status()
         self._refresh_sources_summary()
+        self.refresh_theme()
+
+    # ------------------------------------------------------------------
+    # Построение UI
+    # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -143,7 +202,7 @@ class PromptTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter, 1)
 
-        # Левая колонка: параметры и методичка (внутри QScrollArea, чтобы ничего не сжималось)
+        # Левая колонка: параметры, режимы и методичка внутри QScrollArea
         self.left_scroll = QScrollArea()
         self.left_scroll.setWidgetResizable(True)
         self.left_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -160,6 +219,7 @@ class PromptTab(QWidget):
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(10)
 
+        # --- Группа общих параметров и выбора режима вкладки ---
         params_group = QGroupBox("Параметры работы для промта")
         params_group.setMinimumWidth(0)
         params_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -168,6 +228,14 @@ class PromptTab(QWidget):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.setHorizontalSpacing(10)
         form.setVerticalSpacing(8)
+
+        self.workspace_mode_label = QLabel("Сценарий:")
+        self.workspace_mode_combo = QComboBox()
+        _configure_compact_combo(self.workspace_mode_combo, popup_min_width=320)
+        self.workspace_mode_combo.addItem("Конструктор промта (авто)", "standard")
+        self.workspace_mode_combo.addItem("Пошаговый мастер (4 шага + Handoff)", "pipeline")
+        self.workspace_mode_combo.addItem("Мастер старта проекта (темы, цель, задачи)", "starter")
+        form.addRow(self.workspace_mode_label, self.workspace_mode_combo)
 
         self.mode_badge_label = QLabel("Режим: Экспресс (1-шаговый промт)")
         self.mode_badge_label.setWordWrap(True)
@@ -180,33 +248,15 @@ class PromptTab(QWidget):
 
         self.project_submode_label = QLabel("Подрежим:")
         self.project_submode_combo = QComboBox()
-        self.project_submode_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.project_submode_combo.setMinimumContentsLength(10)
-        self.project_submode_combo.setMinimumWidth(0)
-        self.project_submode_combo.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
-        )
+        _configure_compact_combo(self.project_submode_combo, popup_min_width=310)
         self.project_submode_combo.addItem("По главам (для ИИ-чата)", "chapter")
         self.project_submode_combo.addItem("Для IDE-агента (Antigravity / Cursor)", "ide_agent")
-        if self.project_submode_combo.view() is not None:
-            self.project_submode_combo.view().setMinimumWidth(310)
         form.addRow(self.project_submode_label, self.project_submode_combo)
 
         self.target_section_label = QLabel("Целевой раздел:")
         self.target_section_combo = QComboBox()
-        self.target_section_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.target_section_combo.setMinimumContentsLength(10)
-        self.target_section_combo.setMinimumWidth(0)
-        self.target_section_combo.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
-        )
+        _configure_compact_combo(self.target_section_combo, popup_min_width=320)
         self.target_section_combo.setEditable(True)
-        if self.target_section_combo.view() is not None:
-            self.target_section_combo.view().setMinimumWidth(320)
         self.target_section_combo.currentIndexChanged.connect(
             self._reset_target_section_cursor
         )
@@ -238,17 +288,19 @@ class PromptTab(QWidget):
         self.discipline_edit.setPlaceholderText("Название дисциплины")
         form.addRow("Дисциплина:", self.discipline_edit)
 
+        self.topic_label = QLabel("Тема работы:")
         self.topic_edit = QLineEdit()
         self.topic_edit.setMinimumWidth(0)
         self.topic_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.topic_edit.setPlaceholderText("Тема лабораторной / практической работы")
-        form.addRow("Тема работы:", self.topic_edit)
+        form.addRow(self.topic_label, self.topic_edit)
 
+        self.variant_label = QLabel("Вариант:")
         self.variant_edit = QLineEdit()
         self.variant_edit.setMinimumWidth(0)
         self.variant_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.variant_edit.setPlaceholderText("Например: 5 (необязательно)")
-        form.addRow("Вариант:", self.variant_edit)
+        form.addRow(self.variant_label, self.variant_edit)
 
         self.include_refs_check = QCheckBox("Включить список источников")
         self.include_refs_check.setToolTip("Включить «Список использованных источников» (ГОСТ Р 7.0.100-2018)")
@@ -285,6 +337,19 @@ class PromptTab(QWidget):
 
         left_layout.addWidget(params_group)
 
+        # --- Стек режимов (0 = стандартный контекст, 1 = U5 пошаговый, 2 = U6 стартер) ---
+        self.mode_stack = _AdaptiveStackedWidget()
+        self.mode_stack.setMinimumWidth(0)
+        self.mode_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        left_layout.addWidget(self.mode_stack)
+
+        # Страница 0: Стандартный контекст проекта
+        self.standard_context_page = QWidget()
+        self.standard_context_page.setMinimumWidth(0)
+        std_ctx_outer = QVBoxLayout(self.standard_context_page)
+        std_ctx_outer.setContentsMargins(0, 0, 0, 0)
+        std_ctx_outer.setSpacing(8)
+
         self.project_context_group = QGroupBox("Контекст проекта / план / что уже написано")
         self.project_context_group.setMinimumWidth(0)
         self.project_context_group.setSizePolicy(
@@ -311,12 +376,22 @@ class PromptTab(QWidget):
         self.pull_abstract_context_btn.clicked.connect(self.pull_context_from_report)
         self.pull_abstract_context_btn.setVisible(False)
         ctx_layout.addWidget(self.pull_abstract_context_btn)
-        left_layout.addWidget(self.project_context_group)
+        std_ctx_outer.addWidget(self.project_context_group)
+        self.mode_stack.addWidget(self.standard_context_page)
 
-        req_group = QGroupBox("Требования методички / задание")
-        req_group.setMinimumWidth(0)
-        req_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.MinimumExpanding)
-        req_layout = QVBoxLayout(req_group)
+        # Страница 1: U5 Пошаговый мастер (4 шага + Handoff)
+        self.pipeline_page = self._build_pipeline_page()
+        self.mode_stack.addWidget(self.pipeline_page)
+
+        # Страница 2: U6 Мастер старта проекта
+        self.starter_page = self._build_starter_page()
+        self.mode_stack.addWidget(self.starter_page)
+
+        # --- Группа требований методички (видна в standard и pipeline) ---
+        self.req_group = QGroupBox("Требования методички / задание")
+        self.req_group.setMinimumWidth(0)
+        self.req_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.MinimumExpanding)
+        req_layout = QVBoxLayout(self.req_group)
         req_layout.setSpacing(6)
         req_hint = QLabel(
             "Вставьте текст задания, контрольные вопросы или требования преподавателя:"
@@ -344,23 +419,23 @@ class PromptTab(QWidget):
         req_layout.addWidget(req_hint)
         req_layout.addLayout(req_btn_row)
         req_layout.addWidget(self.requirements_edit, 1)
-        left_layout.addWidget(req_group, 1)
+        left_layout.addWidget(self.req_group, 1)
 
         self.left_scroll.setWidget(self.left_panel)
         splitter.addWidget(self.left_scroll)
 
-        # Правая колонка: живое превью, копирование и опциональная генерация через API
+        # --- Правая колонка: живое превью, копирование и опциональная генерация через API ---
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(6, 0, 0, 0)
         right_layout.setSpacing(8)
 
         header = QHBoxLayout()
-        preview_title = QLabel("Готовый системный промт (обновляется автоматически)")
-        preview_title.setStyleSheet("font-weight: 600;")
+        self.preview_title_label = QLabel("Готовый системный промт (обновляется автоматически)")
+        self.preview_title_label.setStyleSheet("font-weight: 600;")
         self.copy_status = QLabel("Готов к копированию")
         set_badge_style(self.copy_status, "neutral")
-        header.addWidget(preview_title, 1)
+        header.addWidget(self.preview_title_label, 1)
         header.addWidget(self.copy_status)
         right_layout.addLayout(header)
 
@@ -380,7 +455,7 @@ class PromptTab(QWidget):
         right_layout.addLayout(copy_row)
 
         # Компактная панель генерации через API (опционально)
-        api_group = QGroupBox("Генерация черновика через API (опционально)")
+        api_group = QGroupBox("Генерация через API (опционально, BYOK)")
         api_layout = QVBoxLayout(api_group)
         api_layout.setSpacing(8)
 
@@ -454,7 +529,8 @@ class PromptTab(QWidget):
         splitter.setChildrenCollapsible(False)
         splitter.setSizes([440, 560])
 
-        # Автообновление превью
+        # Автообновление превью и переключение режимов
+        self.workspace_mode_combo.currentIndexChanged.connect(self._on_workspace_mode_changed)
         self.project_submode_combo.currentIndexChanged.connect(self._on_project_submode_changed)
         self.target_section_combo.currentTextChanged.connect(self.refresh_preview)
         self.project_context_edit.textChanged.connect(self.refresh_preview)
@@ -468,8 +544,634 @@ class PromptTab(QWidget):
         self.include_diagrams_check.toggled.connect(self.refresh_preview)
         self.requirements_edit.textChanged.connect(self.refresh_preview)
 
+    def _build_pipeline_page(self) -> QWidget:
+        """Построить компактную панель 4-шагового пайплайна (U5) для левой колонки."""
+        page = QWidget()
+        page.setMinimumWidth(0)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+
+        group = QGroupBox("Пошаговый мастер (как в IDE, 4 шага)")
+        group.setMinimumWidth(0)
+        group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        gl = QVBoxLayout(group)
+        gl.setSpacing(8)
+
+        # Навигация по 4 шагам
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(6)
+        self.pipeline_prev_btn = QPushButton("◀")
+        self.pipeline_prev_btn.setFixedWidth(34)
+        self.pipeline_prev_btn.setToolTip("Предыдущий шаг")
+        self.pipeline_prev_btn.clicked.connect(self._on_pipeline_prev_step)
+
+        self.pipeline_step_combo = QComboBox()
+        _configure_compact_combo(self.pipeline_step_combo, popup_min_width=310)
+        for step_num, title, desc in PIPELINE_STEPS:
+            self.pipeline_step_combo.addItem(title, step_num)
+            self.pipeline_step_combo.setItemData(
+                step_num - 1, desc, Qt.ItemDataRole.ToolTipRole
+            )
+        self.pipeline_step_combo.currentIndexChanged.connect(self._on_pipeline_step_changed)
+
+        self.pipeline_next_btn = QPushButton("▶")
+        self.pipeline_next_btn.setFixedWidth(34)
+        self.pipeline_next_btn.setToolTip("Следующий шаг")
+        self.pipeline_next_btn.clicked.connect(self._on_pipeline_next_step)
+
+        nav_row.addWidget(self.pipeline_prev_btn)
+        nav_row.addWidget(self.pipeline_step_combo, 1)
+        nav_row.addWidget(self.pipeline_next_btn)
+        gl.addLayout(nav_row)
+
+        self.pipeline_step_desc = QLabel(PIPELINE_STEPS[0][2])
+        self.pipeline_step_desc.setObjectName("MutedLabel")
+        self.pipeline_step_desc.setWordWrap(True)
+        self.pipeline_step_desc.setMinimumWidth(0)
+        gl.addWidget(self.pipeline_step_desc)
+
+        self.pipeline_step_stack = _AdaptiveStackedWidget()
+        self.pipeline_step_stack.setMinimumWidth(0)
+        self.pipeline_step_stack.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum
+        )
+        gl.addWidget(self.pipeline_step_stack)
+
+        # --- Шаг 1: Уточнение требований ---
+        s1 = QWidget()
+        s1.setMinimumWidth(0)
+        s1_l = QVBoxLayout(s1)
+        s1_l.setContentsMargins(0, 0, 0, 0)
+        s1_l.setSpacing(6)
+        s1_hint = QLabel(
+            "Шаг 1 запрещает модели сразу писать отчёт и просит задать 5–8 конкретных вопросов "
+            "по теме, методичке и исходникам."
+        )
+        s1_hint.setObjectName("MutedLabel")
+        s1_hint.setWordWrap(True)
+        s1_hint.setMinimumWidth(0)
+        s1_l.addWidget(s1_hint)
+        self.pipeline_extra_edit = QPlainTextEdit()
+        self.pipeline_extra_edit.setMinimumWidth(0)
+        self.pipeline_extra_edit.setMinimumHeight(60)
+        self.pipeline_extra_edit.setMaximumHeight(90)
+        self.pipeline_extra_edit.setPlaceholderText(
+            "Дополнительные акценты или ограничения для вопросов ИИ (необязательно)..."
+        )
+        self.pipeline_extra_edit.textChanged.connect(self.refresh_preview)
+        s1_l.addWidget(self.pipeline_extra_edit)
+        self.pipeline_step1_output_edit = QPlainTextEdit()
+        self.pipeline_step1_output_edit.setMinimumWidth(0)
+        self.pipeline_step1_output_edit.setReadOnly(True)
+        self.pipeline_step1_output_edit.setMaximumHeight(110)
+        self.pipeline_step1_output_edit.setPlaceholderText(
+            "Здесь появятся вопросы от ИИ при запуске через BYOK API..."
+        )
+        self.pipeline_step1_output_edit.setVisible(False)
+        s1_l.addWidget(self.pipeline_step1_output_edit)
+        self.pipeline_step_stack.addWidget(s1)
+
+        # --- Шаг 2: Утверждение плана структуры ---
+        s2 = QWidget()
+        s2.setMinimumWidth(0)
+        s2_l = QVBoxLayout(s2)
+        s2_l.setContentsMargins(0, 0, 0, 0)
+        s2_l.setSpacing(6)
+        s2_lbl = QLabel("Ваши ответы на вопросы Шага 1 (необязательно):")
+        s2_lbl.setWordWrap(True)
+        s2_lbl.setMinimumWidth(0)
+        s2_l.addWidget(s2_lbl)
+        self.pipeline_answers_edit = QPlainTextEdit()
+        self.pipeline_answers_edit.setMinimumWidth(0)
+        self.pipeline_answers_edit.setMinimumHeight(85)
+        self.pipeline_answers_edit.setMaximumHeight(130)
+        self.pipeline_answers_edit.setPlaceholderText(
+            "1. Стек: Python 3.12 + SQLite...\n2. Замеры выполнены на 1000 записях..."
+        )
+        self.pipeline_answers_edit.textChanged.connect(self.refresh_preview)
+        s2_l.addWidget(self.pipeline_answers_edit)
+        self.pipeline_step_stack.addWidget(s2)
+
+        # --- Шаг 3: Генерация по главам + авто-сводка Handoff ---
+        s3 = QWidget()
+        s3.setMinimumWidth(0)
+        s3_l = QVBoxLayout(s3)
+        s3_l.setContentsMargins(0, 0, 0, 0)
+        s3_l.setSpacing(6)
+
+        plan_hdr = QHBoxLayout()
+        plan_hdr.setContentsMargins(0, 0, 0, 0)
+        plan_lbl = QLabel("Утверждённый план (из Шага 2):")
+        plan_lbl.setMinimumWidth(0)
+        self.pipeline_parse_plan_btn = QPushButton("Взять главы")
+        self.pipeline_parse_plan_btn.setToolTip("Обновить выпадающий список глав из утверждённого плана")
+        self.pipeline_parse_plan_btn.clicked.connect(self.sync_chapters_from_plan)
+        plan_hdr.addWidget(plan_lbl, 1)
+        plan_hdr.addWidget(self.pipeline_parse_plan_btn)
+        s3_l.addLayout(plan_hdr)
+
+        self.pipeline_plan_edit = QPlainTextEdit()
+        self.pipeline_plan_edit.setMinimumWidth(0)
+        self.pipeline_plan_edit.setMinimumHeight(72)
+        self.pipeline_plan_edit.setMaximumHeight(110)
+        self.pipeline_plan_edit.setPlaceholderText(
+            "Вставьте план разделов, таблиц/рисунков и меток {#id} из Шага 2..."
+        )
+        self.pipeline_plan_edit.textChanged.connect(self.refresh_preview)
+        s3_l.addWidget(self.pipeline_plan_edit)
+
+        chap_lbl = QLabel("Текущая глава / раздел:")
+        chap_lbl.setMinimumWidth(0)
+        s3_l.addWidget(chap_lbl)
+        self.pipeline_chapter_combo = QComboBox()
+        _configure_compact_combo(self.pipeline_chapter_combo, popup_min_width=310)
+        self.pipeline_chapter_combo.setEditable(True)
+        self.pipeline_chapter_combo.currentTextChanged.connect(self.refresh_preview)
+        s3_l.addWidget(self.pipeline_chapter_combo)
+
+        handoff_hdr = QHBoxLayout()
+        handoff_hdr.setContentsMargins(0, 0, 0, 0)
+        handoff_lbl = QLabel("Авто-сводка Handoff (из вкладки 2):")
+        handoff_lbl.setMinimumWidth(0)
+        self.pipeline_refresh_handoff_btn = QPushButton("Обновить")
+        self.pipeline_refresh_handoff_btn.setToolTip(
+            "Пересобрать контекст уже написанных глав, меток {#id}, терминов и объектов из вкладки 2"
+        )
+        self.pipeline_refresh_handoff_btn.clicked.connect(self.refresh_handoff_preview)
+        handoff_hdr.addWidget(handoff_lbl, 1)
+        handoff_hdr.addWidget(self.pipeline_refresh_handoff_btn)
+        s3_l.addLayout(handoff_hdr)
+
+        self.pipeline_handoff_preview = QPlainTextEdit()
+        self.pipeline_handoff_preview.setMinimumWidth(0)
+        self.pipeline_handoff_preview.setReadOnly(True)
+        self.pipeline_handoff_preview.setMinimumHeight(78)
+        self.pipeline_handoff_preview.setMaximumHeight(125)
+        s3_l.addWidget(self.pipeline_handoff_preview)
+
+        ins_lbl = QLabel("При получении главы (BYOK или ручная вставка):")
+        ins_lbl.setObjectName("MutedLabel")
+        ins_lbl.setWordWrap(True)
+        ins_lbl.setMinimumWidth(0)
+        s3_l.addWidget(ins_lbl)
+
+        self.pipeline_insert_mode_combo = QComboBox()
+        _configure_compact_combo(self.pipeline_insert_mode_combo, popup_min_width=290)
+        self.pipeline_insert_mode_combo.addItem("Вставить сгенерированную главу в конец редактора", "append")
+        self.pipeline_insert_mode_combo.addItem("Заменить совпадающий раздел в редакторе", "replace")
+        s3_l.addWidget(self.pipeline_insert_mode_combo)
+
+        self.pipeline_manual_chapter_edit = QPlainTextEdit()
+        self.pipeline_manual_chapter_edit.setMinimumWidth(0)
+        self.pipeline_manual_chapter_edit.setMinimumHeight(56)
+        self.pipeline_manual_chapter_edit.setMaximumHeight(90)
+        self.pipeline_manual_chapter_edit.setPlaceholderText(
+            "Офлайн-режим: вставьте сюда готовую главу из внешнего чата, чтобы перенести во вкладку 2..."
+        )
+        s3_l.addWidget(self.pipeline_manual_chapter_edit)
+
+        self.pipeline_apply_chapter_btn = QPushButton("Перенести главу во вкладку 2")
+        self.pipeline_apply_chapter_btn.setMinimumWidth(0)
+        self.pipeline_apply_chapter_btn.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.pipeline_apply_chapter_btn.clicked.connect(self.apply_manual_pipeline_chapter)
+        s3_l.addWidget(self.pipeline_apply_chapter_btn)
+
+        self.pipeline_step_stack.addWidget(s3)
+
+        # --- Шаг 4: Самопроверка по чеклисту линтера ГОСТ ---
+        s4 = QWidget()
+        s4.setMinimumWidth(0)
+        s4_l = QVBoxLayout(s4)
+        s4_l.setContentsMargins(0, 0, 0, 0)
+        s4_l.setSpacing(6)
+
+        iss_hdr = QHBoxLayout()
+        iss_hdr.setContentsMargins(0, 0, 0, 0)
+        self.pipeline_issues_badge = QLabel("Замечаний: 0")
+        set_badge_style(self.pipeline_issues_badge, "neutral")
+        self.pipeline_refresh_issues_btn = QPushButton("Проверить вкладку 2")
+        self.pipeline_refresh_issues_btn.clicked.connect(self.refresh_pipeline_issues)
+        iss_hdr.addWidget(self.pipeline_issues_badge, 1)
+        iss_hdr.addWidget(self.pipeline_refresh_issues_btn)
+        s4_l.addLayout(iss_hdr)
+
+        self.pipeline_issues_preview = QPlainTextEdit()
+        self.pipeline_issues_preview.setMinimumWidth(0)
+        self.pipeline_issues_preview.setReadOnly(True)
+        self.pipeline_issues_preview.setMinimumHeight(90)
+        self.pipeline_issues_preview.setMaximumHeight(145)
+        s4_l.addWidget(self.pipeline_issues_preview)
+        self.pipeline_step_stack.addWidget(s4)
+
+        outer.addWidget(group)
+        return page
+
+    def _build_starter_page(self) -> QWidget:
+        """Построить компактную панель «Мастер старта проекта» (U6)."""
+        page = QWidget()
+        page.setMinimumWidth(0)
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+
+        cfg_group = QGroupBox("Мастер старта (ОПД / курсовая / ВКР)")
+        cfg_group.setMinimumWidth(0)
+        cfg_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        cfg_form = QFormLayout(cfg_group)
+        cfg_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        cfg_form.setHorizontalSpacing(8)
+        cfg_form.setVerticalSpacing(6)
+
+        self.starter_stack_edit = QLineEdit()
+        self.starter_stack_edit.setMinimumWidth(0)
+        self.starter_stack_edit.setPlaceholderText("Python, PySide6, FastAPI, PostgreSQL...")
+        self.starter_stack_edit.textChanged.connect(self.refresh_preview)
+        cfg_form.addRow("Стек / навыки:", self.starter_stack_edit)
+
+        self.starter_level_combo = QComboBox()
+        _configure_compact_combo(self.starter_level_combo, popup_min_width=240)
+        for level_id, label in STARTER_LEVELS:
+            self.starter_level_combo.addItem(label, level_id)
+        self.starter_level_combo.setCurrentIndex(1)  # Средний
+        self.starter_level_combo.currentIndexChanged.connect(self.refresh_preview)
+        cfg_form.addRow("Сложность:", self.starter_level_combo)
+
+        self.starter_wishes_edit = QPlainTextEdit()
+        self.starter_wishes_edit.setMinimumWidth(0)
+        self.starter_wishes_edit.setMinimumHeight(56)
+        self.starter_wishes_edit.setMaximumHeight(85)
+        self.starter_wishes_edit.setPlaceholderText(
+            "Пожелания и ограничения: предметная область, сроки, формат защиты..."
+        )
+        self.starter_wishes_edit.textChanged.connect(self.refresh_preview)
+        cfg_form.addRow("Пожелания:", self.starter_wishes_edit)
+
+        outer.addWidget(cfg_group)
+
+        resp_group = QGroupBox("Ответ ИИ и перенос в проект")
+        resp_group.setMinimumWidth(0)
+        resp_group.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        rl = QVBoxLayout(resp_group)
+        rl.setSpacing(6)
+
+        resp_hint = QLabel(
+            "Вставьте ответ ИИ из внешнего чата (или сгенерируйте через BYOK справа) и нажмите «Разобрать»:"
+        )
+        resp_hint.setObjectName("MutedLabel")
+        resp_hint.setWordWrap(True)
+        resp_hint.setMinimumWidth(0)
+        rl.addWidget(resp_hint)
+
+        self.starter_response_edit = QPlainTextEdit()
+        self.starter_response_edit.setMinimumWidth(0)
+        self.starter_response_edit.setMinimumHeight(92)
+        self.starter_response_edit.setMaximumHeight(135)
+        self.starter_response_edit.setPlaceholderText(
+            "- **Тема:** Разработка ...\n"
+            "- **Цель:** ...\n"
+            "- **Объект исследования:** ...\n"
+            "- **Предмет исследования:** ...\n"
+            "- **Задачи:**\n  1. ..."
+        )
+        rl.addWidget(self.starter_response_edit)
+
+        parse_row = QHBoxLayout()
+        parse_row.setContentsMargins(0, 0, 0, 0)
+        parse_row.setSpacing(6)
+        self.starter_parse_btn = QPushButton("Разобрать ответ")
+        self.starter_parse_btn.clicked.connect(self.parse_starter_response_from_ui)
+        self.starter_parse_badge = QLabel("Не разобрано")
+        set_badge_style(self.starter_parse_badge, "neutral")
+        parse_row.addWidget(self.starter_parse_btn)
+        parse_row.addWidget(self.starter_parse_badge, 1)
+        rl.addLayout(parse_row)
+
+        self.starter_parsed_preview = QPlainTextEdit()
+        self.starter_parsed_preview.setMinimumWidth(0)
+        self.starter_parsed_preview.setReadOnly(True)
+        self.starter_parsed_preview.setMinimumHeight(78)
+        self.starter_parsed_preview.setMaximumHeight(115)
+        self.starter_parsed_preview.setPlaceholderText(
+            "Здесь отобразятся распознанные Тема, Цель, Объект, Предмет и Задачи."
+        )
+        rl.addWidget(self.starter_parsed_preview)
+
+        self.starter_insert_intro_check = QCheckBox(
+            "Также добавить цель/задачи/объект/предмет в ВВЕДЕНИЕ (вкладка 2)"
+        )
+        self.starter_insert_intro_check.setMinimumWidth(0)
+        self.starter_insert_intro_check.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.starter_insert_intro_check.setChecked(True)
+        rl.addWidget(self.starter_insert_intro_check)
+
+        self.starter_apply_btn = QPushButton("Перенести в проект (Вкладка 1 / Введение)")
+        self.starter_apply_btn.setProperty("variant", "primary")
+        self.starter_apply_btn.setMinimumWidth(0)
+        self.starter_apply_btn.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.starter_apply_btn.setEnabled(False)
+        self.starter_apply_btn.clicked.connect(self.apply_starter_to_project)
+        rl.addWidget(self.starter_apply_btn)
+
+        outer.addWidget(resp_group)
+        return page
+
     # ------------------------------------------------------------------
-    # Параметры и превью промта
+    # Тема и переключение режимов вкладки
+    # ------------------------------------------------------------------
+
+    def refresh_theme(self) -> None:
+        """Обновить динамические цвета/бейджи при переключении тёмной и светлой темы."""
+        c = theme_colors()
+        self.preview_title_label.setStyleSheet(f"font-weight: 600; color: {c['text_strong']};")
+        self._update_mode_badge()
+        self._refresh_ai_status()
+        self._refresh_sources_summary()
+        set_badge_style(self.copy_status, "neutral")
+        if self._last_starter_result.has_core_fields:
+            set_badge_style(self.starter_parse_badge, "ok")
+        else:
+            set_badge_style(self.starter_parse_badge, "neutral")
+        self._refresh_pipeline_issues_badge_style()
+
+    def workspace_mode(self) -> str:
+        return str(self.workspace_mode_combo.currentData() or "standard")
+
+    def set_workspace_mode(self, mode: str) -> None:
+        idx = self.workspace_mode_combo.findData(mode)
+        if idx < 0:
+            idx = 0
+        if self.workspace_mode_combo.currentIndex() != idx:
+            self.workspace_mode_combo.blockSignals(True)
+            self.workspace_mode_combo.setCurrentIndex(idx)
+            self.workspace_mode_combo.blockSignals(False)
+        self._apply_workspace_mode_visibility()
+        self.refresh_preview()
+
+    def _on_workspace_mode_changed(self) -> None:
+        self._apply_workspace_mode_visibility()
+        self.refresh_preview()
+
+    def _apply_workspace_mode_visibility(self) -> None:
+        mode = self.workspace_mode()
+        spec = get_doc_type_spec(self._doc_type)
+        is_project = spec.prompt_mode == "project"
+        is_academic_express = spec.id in ("control_work", "essay")
+
+        is_standard = mode == "standard"
+        is_pipeline = mode == "pipeline"
+        is_starter = mode == "starter"
+
+        self.mode_stack.setCurrentIndex(0 if is_standard else (1 if is_pipeline else 2))
+        self.mode_stack.updateGeometry()
+
+        # Поля, специфичные для стандартного режима
+        self._params_form.setRowVisible(self.project_submode_combo, is_standard and is_project)
+        self._params_form.setRowVisible(self.target_section_combo, is_standard and is_project)
+        self.project_submode_label.setVisible(is_standard and is_project)
+        self.project_submode_combo.setVisible(is_standard and is_project)
+        self.target_section_label.setVisible(is_standard and is_project)
+        self.target_section_combo.setVisible(is_standard and is_project)
+        self.project_context_group.setVisible(is_standard and is_project)
+        self.append_to_editor_check.setVisible(is_standard and is_project)
+
+        self._params_form.setRowVisible(
+            self.include_code_screenshots_check, is_standard and is_academic_express
+        )
+        self.include_code_screenshots_check.setVisible(is_standard and is_academic_express)
+
+        # Поля, скрываемые в Мастере старта (U6) для компактности
+        show_work_num = (not is_starter) and spec.show_work_number
+        self._params_form.setRowVisible(self.type_row_widget, show_work_num)
+        self.type_row_label.setVisible(show_work_num)
+        self.type_row_widget.setVisible(show_work_num)
+
+        self._params_form.setRowVisible(self.topic_edit, not is_starter)
+        self.topic_label.setVisible(not is_starter)
+        self.topic_edit.setVisible(not is_starter)
+
+        self._params_form.setRowVisible(self.variant_edit, not is_starter)
+        self.variant_label.setVisible(not is_starter)
+        self.variant_edit.setVisible(not is_starter)
+
+        self._params_form.setRowVisible(self.include_refs_check, is_standard)
+        self.include_refs_check.setVisible(is_standard)
+
+        self._params_form.setRowVisible(self.include_diagrams_check, not is_starter)
+        self.include_diagrams_check.setVisible(not is_starter)
+
+        self.req_group.setVisible(not is_starter)
+
+        if is_pipeline:
+            self._sync_pipeline_step_ui()
+            self.generate_ai_btn.setText("Выполнить шаг через ИИ")
+        elif is_starter:
+            self.generate_ai_btn.setText("Подобрать тему и паспорт через ИИ")
+        else:
+            self.generate_ai_btn.setText("Сгенерировать черновик через ИИ")
+
+        self._update_mode_badge()
+        self.left_panel.updateGeometry()
+
+    # ------------------------------------------------------------------
+    # Управление шагами U5 (Пошаговый мастер)
+    # ------------------------------------------------------------------
+
+    def pipeline_step(self) -> int:
+        return int(self.pipeline_step_combo.currentData() or 1)
+
+    def set_pipeline_step(self, step: int) -> None:
+        clamped = max(1, min(4, int(step)))
+        idx = self.pipeline_step_combo.findData(clamped)
+        if idx >= 0 and self.pipeline_step_combo.currentIndex() != idx:
+            self.pipeline_step_combo.blockSignals(True)
+            self.pipeline_step_combo.setCurrentIndex(idx)
+            self.pipeline_step_combo.blockSignals(False)
+        self._sync_pipeline_step_ui()
+        self.refresh_preview()
+
+    def _on_pipeline_prev_step(self) -> None:
+        self.set_pipeline_step(self.pipeline_step() - 1)
+
+    def _on_pipeline_next_step(self) -> None:
+        self.set_pipeline_step(self.pipeline_step() + 1)
+
+    def _on_pipeline_step_changed(self) -> None:
+        self._sync_pipeline_step_ui()
+        self.refresh_preview()
+
+    def _sync_pipeline_step_ui(self) -> None:
+        step = self.pipeline_step()
+        self.pipeline_step_stack.setCurrentIndex(step - 1)
+        self.pipeline_step_stack.updateGeometry()
+        self.pipeline_prev_btn.setEnabled(step > 1)
+        self.pipeline_next_btn.setEnabled(step < 4)
+        self.pipeline_step_desc.setText(PIPELINE_STEPS[step - 1][2])
+        if step == 3:
+            self.refresh_handoff_preview(refresh_prompt=False)
+        elif step == 4:
+            self.refresh_pipeline_issues(refresh_prompt=False)
+        self._update_mode_badge()
+
+    def _get_current_report_markdown(self) -> str:
+        if self._report_text_provider is not None:
+            return self._report_text_provider() or ""
+        return ""
+
+    def _get_current_profile_name(self) -> str:
+        if self._profile_name_provider is not None:
+            return self._profile_name_provider() or ""
+        return ""
+
+    def _get_current_report_options(self) -> ReportOptions | None:
+        if self._report_options_provider is not None:
+            return self._report_options_provider()
+        return None
+
+    def sync_chapters_from_plan(self) -> list[str]:
+        """Извлечь главы из утверждённого плана Шага 2 и обновить комбобокс Шага 3."""
+        chapters = extract_chapters_from_plan(self.pipeline_plan_edit.toPlainText())
+        if not chapters:
+            spec = get_doc_type_spec(self._doc_type)
+            chapters = list(spec.prompt_sections) or ["Введение", "Глава 1", "Заключение"]
+        prev = self.pipeline_chapter_combo.currentText().strip()
+        self.pipeline_chapter_combo.blockSignals(True)
+        self.pipeline_chapter_combo.clear()
+        for ch in chapters:
+            self.pipeline_chapter_combo.addItem(ch)
+        if prev in chapters:
+            self.pipeline_chapter_combo.setCurrentText(prev)
+        self.pipeline_chapter_combo.blockSignals(False)
+        self.refresh_preview()
+        return chapters
+
+    def refresh_handoff_preview(self, *, refresh_prompt: bool = True) -> str:
+        """Обновить авто-сводку Handoff из редактора вкладки 2."""
+        summary = extract_handoff_summary(self._get_current_report_markdown())
+        text = summary.to_prompt_text()
+        self.pipeline_handoff_preview.setPlainText(text)
+        if refresh_prompt:
+            self.refresh_preview()
+        return text
+
+    def _refresh_pipeline_issues_badge_style(self) -> None:
+        txt = self.pipeline_issues_badge.text()
+        if "0" in txt and "Замечаний: 0" in txt:
+            set_badge_style(self.pipeline_issues_badge, "ok")
+        elif txt.startswith("Замечаний:"):
+            set_badge_style(self.pipeline_issues_badge, "warning")
+        else:
+            set_badge_style(self.pipeline_issues_badge, "neutral")
+
+    def refresh_pipeline_issues(self, *, refresh_prompt: bool = True) -> int:
+        """Собрать замечания линтера/валидатора по тексту вкладки 2 для Шага 4."""
+        summary = collect_pipeline_issues(
+            self._get_current_report_markdown(),
+            doc_type=self._doc_type,
+            options=self._get_current_report_options(),
+        )
+        self.pipeline_issues_preview.setPlainText(summary.to_prompt_text())
+        self.pipeline_issues_badge.setText(f"Замечаний: {summary.total_count}")
+        self._refresh_pipeline_issues_badge_style()
+        if refresh_prompt:
+            self.refresh_preview()
+        return summary.total_count
+
+    def apply_manual_pipeline_chapter(self) -> bool:
+        """Перенести вставленную вручную главу Шага 3 во вкладку 2 (добавить или заменить)."""
+        md = self.pipeline_manual_chapter_edit.toPlainText().strip()
+        if not md:
+            set_badge_style(self.copy_status, "warning", "Поле главы пусто")
+            return False
+        mode = str(self.pipeline_insert_mode_combo.currentData() or "append")
+        if mode == "replace":
+            self.draft_replace_section_requested.emit(md, list(self._attached_sources))
+        else:
+            self.draft_append_requested.emit(md, list(self._attached_sources))
+        set_badge_style(self.copy_status, "ok", "Глава перенесена во вкладку 2 ✓")
+        return True
+
+    def get_pipeline_params(self) -> PipelineParams:
+        return PipelineParams(
+            prompt_params=self.get_params(),
+            profile_name=self._get_current_profile_name(),
+            step1_answers=self.pipeline_answers_edit.toPlainText(),
+            approved_plan=self.pipeline_plan_edit.toPlainText(),
+            target_chapter=self.pipeline_chapter_combo.currentText().strip(),
+            extra_instructions=self.pipeline_extra_edit.toPlainText(),
+        )
+
+    # ------------------------------------------------------------------
+    # Управление U6 (Мастер старта проекта)
+    # ------------------------------------------------------------------
+
+    def get_starter_params(self) -> ProjectStarterParams:
+        return ProjectStarterParams(
+            doc_type=self._doc_type,
+            discipline=self.discipline_edit.text().strip(),
+            stack_and_skills=self.starter_stack_edit.text().strip(),
+            difficulty_level=str(self.starter_level_combo.currentData() or "medium"),
+            wishes=self.starter_wishes_edit.toPlainText().strip(),
+        )
+
+    def parse_starter_response_from_ui(self) -> ProjectStarterResult:
+        """Разобрать текст из поля ответа ИИ (U6) и обновить карточку превью."""
+        raw = self.starter_response_edit.toPlainText()
+        parsed = parse_project_starter_response(raw)
+        self._last_starter_result = parsed
+
+        lines: list[str] = []
+        if parsed.topic:
+            lines.append(f"Тема: {parsed.topic}")
+        if parsed.goal:
+            lines.append(f"Цель: {parsed.goal}")
+        if parsed.research_object:
+            lines.append(f"Объект: {parsed.research_object}")
+        if parsed.research_subject:
+            lines.append(f"Предмет: {parsed.research_subject}")
+        if parsed.tasks:
+            lines.append("Задачи:")
+            for idx, task in enumerate(parsed.tasks, 1):
+                lines.append(f"  {idx}. {task}")
+
+        self.starter_parsed_preview.setPlainText("\n".join(lines))
+        ok = parsed.has_core_fields
+        self.starter_apply_btn.setEnabled(ok)
+        if ok:
+            set_badge_style(
+                self.starter_parse_badge,
+                "ok",
+                f"Распознано (задач: {len(parsed.tasks)})",
+            )
+        else:
+            set_badge_style(self.starter_parse_badge, "warning", "Поля не найдены")
+        return parsed
+
+    def apply_starter_to_project(self) -> bool:
+        """Перенести распознанные поля U6 на вкладку 1 и (опционально) в ВВЕДЕНИЕ вкладки 2."""
+        if not self._last_starter_result.has_core_fields:
+            self.parse_starter_response_from_ui()
+        if not self._last_starter_result.has_core_fields:
+            return False
+        if self._last_starter_result.topic:
+            self.topic_edit.setText(self._last_starter_result.topic)
+        self.starter_apply_requested.emit(
+            self._last_starter_result,
+            self.discipline_edit.text().strip(),
+            self.starter_insert_intro_check.isChecked(),
+        )
+        set_badge_style(self.copy_status, "ok", "Перенесено в проект ✓")
+        return True
+
+    # ------------------------------------------------------------------
+    # Параметры и превью промта (совместимость со всеми тестами v2.0.x)
     # ------------------------------------------------------------------
 
     def doc_type(self) -> str:
@@ -493,22 +1195,8 @@ class PromptTab(QWidget):
             self._practice_type = practice_type
 
         is_project = spec.prompt_mode == "project"
-        is_classic_lab = spec.id in ("lab", "practice_work")
         is_academic_express = spec.id in ("control_work", "essay")
 
-        self._params_form.setRowVisible(self.project_submode_combo, is_project)
-        self._params_form.setRowVisible(self.target_section_combo, is_project)
-        self.project_submode_label.setVisible(is_project)
-        self.project_submode_combo.setVisible(is_project)
-        self.target_section_label.setVisible(is_project)
-        self.target_section_combo.setVisible(is_project)
-        self.project_context_group.setVisible(is_project)
-        self.append_to_editor_check.setVisible(is_project)
-
-        self._params_form.setRowVisible(self.type_row_widget, spec.show_work_number)
-        self.type_row_label.setVisible(spec.show_work_number)
-        self.type_row_widget.setVisible(spec.show_work_number)
-        self.type_row_label.setText("Номер работы:")
         # Дублирующий комбобокс скрыт визуально; синхронизируется из верхнего doc_type
         self.work_type_combo.setVisible(False)
         if spec.id == "lab":
@@ -516,8 +1204,6 @@ class PromptTab(QWidget):
         elif spec.id == "practice_work":
             self._set_work_type_silent("ПРАКТИЧЕСКОЙ")
 
-        self._params_form.setRowVisible(self.include_code_screenshots_check, is_academic_express)
-        self.include_code_screenshots_check.setVisible(is_academic_express)
         if is_academic_express:
             self.include_code_screenshots_check.setChecked(spec.default_include_code_and_screenshots)
 
@@ -532,16 +1218,23 @@ class PromptTab(QWidget):
             self.target_section_combo.blockSignals(False)
             self._reset_target_section_cursor()
             self.append_to_editor_check.setChecked(True)
-            self._update_mode_badge()
         else:
             self.append_to_editor_check.setChecked(False)
-            mode_title = (
-                f"Экспресс — {spec.name}"
-                if not is_classic_lab
-                else "Экспресс (1-шаговый промт)"
-            )
-            set_badge_style(self.mode_badge_label, "neutral", f"Режим: {mode_title}")
 
+        # Обновляем дефолтные главы для Шага 3 пайплайна, если пользователь ещё не вводил свой план
+        if not self.pipeline_plan_edit.toPlainText().strip():
+            default_chapters = (
+                list(spec.prompt_sections)
+                if spec.prompt_sections
+                else ["Введение", "1 Цель и постановка задачи", "2 Ход работы", "Выводы"]
+            )
+            self.pipeline_chapter_combo.blockSignals(True)
+            self.pipeline_chapter_combo.clear()
+            for ch in default_chapters:
+                self.pipeline_chapter_combo.addItem(ch)
+            self.pipeline_chapter_combo.blockSignals(False)
+
+        self._apply_workspace_mode_visibility()
         self.refresh_preview()
 
     def _reset_target_section_cursor(self) -> None:
@@ -564,24 +1257,53 @@ class PromptTab(QWidget):
 
     def _update_mode_badge(self) -> None:
         spec = get_doc_type_spec(self._doc_type)
-        sub = str(self.project_submode_combo.currentData() or "chapter")
-        if sub == "ide_agent":
-            set_badge_style(self.mode_badge_label, "ok", f"Проектный / IDE-агент ({spec.short_name})")
+        mode = self.workspace_mode()
+        if mode == "pipeline":
+            step = self.pipeline_step()
+            set_badge_style(
+                self.mode_badge_label,
+                "ok",
+                f"Пошаговый мастер · Шаг {step}/4 ({spec.short_name})",
+            )
+        elif mode == "starter":
+            set_badge_style(
+                self.mode_badge_label,
+                "ok",
+                f"Мастер старта проекта ({spec.short_name})",
+            )
+        elif spec.prompt_mode == "project":
+            sub = str(self.project_submode_combo.currentData() or "chapter")
+            if sub == "ide_agent":
+                set_badge_style(
+                    self.mode_badge_label, "ok", f"Проектный / IDE-агент ({spec.short_name})"
+                )
+            else:
+                set_badge_style(
+                    self.mode_badge_label, "ok", f"Проектный / По главам ({spec.short_name})"
+                )
         else:
-            set_badge_style(self.mode_badge_label, "ok", f"Проектный / По главам ({spec.short_name})")
+            is_classic_lab = spec.id in ("lab", "practice_work")
+            mode_title = (
+                f"Экспресс — {spec.name}"
+                if not is_classic_lab
+                else "Экспресс (1-шаговый промт)"
+            )
+            set_badge_style(self.mode_badge_label, "neutral", f"Режим: {mode_title}")
         self._sync_abstract_context_button()
 
     def _sync_abstract_context_button(self) -> None:
         spec = get_doc_type_spec(self._doc_type)
         sec_low = self.target_section_combo.currentText().strip().lower()
-        show = (spec.prompt_mode == "project") and ("реферат" in sec_low)
+        show = (
+            self.workspace_mode() == "standard"
+            and spec.prompt_mode == "project"
+            and ("реферат" in sec_low)
+        )
         self.pull_abstract_context_btn.setVisible(show)
 
     def pull_context_from_report(self) -> str:
         """Вызвать чистую core-функцию извлечения контекста из текущего текста отчёта."""
-        raw_md = ""
-        if self._report_text_provider is not None:
-            raw_md = self._report_text_provider() or ""
+        raw_md = self._get_current_report_markdown()
         extracted = extract_report_context_for_abstract(raw_md)
         if not extracted:
             set_badge_style(self.copy_status, "warning", "Текст отчёта пуст")
@@ -664,7 +1386,19 @@ class PromptTab(QWidget):
 
     def refresh_preview(self) -> None:
         self._sync_abstract_context_button()
-        prompt = build_prompt(self.get_params())
+        mode = self.workspace_mode()
+        if mode == "pipeline":
+            step = self.pipeline_step()
+            prompt = build_pipeline_step_prompt(
+                step,
+                self.get_pipeline_params(),
+                markdown_text=self._get_current_report_markdown(),
+                options=self._get_current_report_options(),
+            )
+        elif mode == "starter":
+            prompt = build_project_starter_prompt(self.get_starter_params())
+        else:
+            prompt = build_prompt(self.get_params())
         self.preview_edit.setPlainText(prompt)
 
     def current_prompt(self) -> str:
@@ -684,7 +1418,7 @@ class PromptTab(QWidget):
         self.copy_btn.setText("Скопировать промт в буфер обмена")
 
     # ------------------------------------------------------------------
-    # Опциональная генерация черновика через API (BYOK)
+    # Опциональная генерация через API (BYOK)
     # ------------------------------------------------------------------
 
     def set_code_sources_provider(
@@ -796,11 +1530,31 @@ class PromptTab(QWidget):
     ) -> tuple[str, str]:
         """Сформировать (system_prompt, user_message) для отправки в API."""
         system_prompt = self.current_prompt()
+        mode = self.workspace_mode()
+
+        if mode == "starter":
+            base_msg = "Предложи темы, формулировки (Тема, Цель, Объект, Предмет, Задачи) и план строго в указанной структуре."
+        elif mode == "pipeline":
+            step = self.pipeline_step()
+            if step == 1:
+                base_msg = "Задай 5–8 конкретных уточняющих вопросов. НЕ пиши сейчас текст отчёта."
+            elif step == 2:
+                base_msg = "Составь детальный план структуры документа с метками {#id} без написания полного текста глав."
+            elif step == 3:
+                base_msg = "Напиши указанную целевую главу в Markdown строго по плану и контексту Handoff."
+            else:
+                current_md = self._get_current_report_markdown().strip()
+                base_msg = (
+                    "Выполни точечную вычитку и исправь перечисленные замечания ГОСТ без порчи слотов и меток.\n\n"
+                    f"ТЕКУЩИЙ ТЕКСТ ОТЧЁТА:\n{current_md}"
+                    if current_md
+                    else "Проведи контрольную проверку и выдай рекомендации по улучшению."
+                )
+        else:
+            base_msg = "Сгенерируй готовый отчёт в формате Markdown строго по требованиям выше."
+
         if not self._attached_sources:
-            user_message = (
-                "Сгенерируй готовый отчёт в формате Markdown строго по требованиям выше."
-            )
-            return system_prompt, user_message
+            return system_prompt, base_msg
 
         formatted = format_source_files_for_prompt(
             self._attached_sources,
@@ -808,7 +1562,7 @@ class PromptTab(QWidget):
             truncate=truncate_sources,
         )
         user_message = (
-            "Сгенерируй готовый отчёт в формате Markdown строго по требованиям выше.\n"
+            f"{base_msg}\n"
             "Ниже приложены исходные файлы проекта с нумерацией строк — при необходимости "
             "ссылайся на нужные фрагменты через `[ВСТАВИТЬ ТЕКСТ ФАЙЛА имя:от-до]`.\n\n"
             f"{formatted.text}"
@@ -857,15 +1611,17 @@ class PromptTab(QWidget):
                     return
                 truncate_sources = clicked == btn_cut
 
+        self._last_generation_context = (
+            self.workspace_mode(),
+            self.pipeline_step() if self.workspace_mode() == "pipeline" else 0,
+        )
         system_prompt, user_message = self.build_api_messages(
             truncate_sources=truncate_sources
         )
 
         self._cancel_event = threading.Event()
         self._set_generating_state(True)
-        self.ai_status_label.setText(
-            f"Запрос к {self._ai_config.model}..."
-        )
+        self.ai_status_label.setText(f"Запрос к {self._ai_config.model}...")
 
         worker = AIGenerationWorker(
             self._ai_config,
@@ -903,7 +1659,41 @@ class PromptTab(QWidget):
         tokens_info = ""
         if result.total_tokens is not None:
             tokens_info = f" · токенов: {result.total_tokens}"
-        self.ai_status_label.setText(f"Черновик получен ({result.model}{tokens_info}).")
+        self.ai_status_label.setText(f"Ответ получен ({result.model}{tokens_info}).")
+
+        gen_mode, gen_step = self._last_generation_context
+        if gen_mode == "starter":
+            self.starter_response_edit.setPlainText(result.markdown)
+            self.parse_starter_response_from_ui()
+            return
+
+        if gen_mode == "pipeline":
+            if gen_step == 1:
+                self.pipeline_step1_output_edit.setVisible(True)
+                self.pipeline_step1_output_edit.setPlainText(result.markdown)
+                self.pipeline_step_stack.updateGeometry()
+                return
+            if gen_step == 2:
+                self.pipeline_plan_edit.setPlainText(result.markdown)
+                self.sync_chapters_from_plan()
+                self.set_pipeline_step(3)
+                return
+            if gen_step == 3:
+                self.pipeline_manual_chapter_edit.setPlainText(result.markdown)
+                ins_mode = str(self.pipeline_insert_mode_combo.currentData() or "append")
+                if ins_mode == "replace":
+                    self.draft_replace_section_requested.emit(
+                        result.markdown, list(self._attached_sources)
+                    )
+                else:
+                    self.draft_append_requested.emit(
+                        result.markdown, list(self._attached_sources)
+                    )
+                return
+            # Шаг 4 — обновлённый вычитанный текст
+            self.draft_generated.emit(result.markdown, list(self._attached_sources))
+            return
+
         if self.append_to_editor_check.isVisible() and self.append_to_editor_check.isChecked():
             self.draft_append_requested.emit(result.markdown, list(self._attached_sources))
         else:

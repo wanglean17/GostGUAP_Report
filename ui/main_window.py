@@ -116,9 +116,12 @@ from core.project_io import (
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
 from core.docx_importer import DocxImportResult
+from core.project_starter import ProjectStarterResult, merge_starter_into_markdown
+from core.prompt_pipeline import replace_section_in_markdown
 from core.updater import GITHUB_REPO_URL, UpdateCheckResult, check_for_updates
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.bibliography_dialog import BibliographyDialog
+from ui.cheatsheet_dialog import GostCheatsheetDialog
 from ui.docx_import_dialog import DocxImportDialog
 from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
@@ -437,6 +440,7 @@ class MainWindow(QMainWindow):
         self._bibliography_dialog: BibliographyDialog | None = None
         self._docx_import_dialog: DocxImportDialog | None = None
         self._profile_editor_dialog: ProfileEditorDialog | None = None
+        self._cheatsheet_dialog: GostCheatsheetDialog | None = None
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
@@ -555,6 +559,12 @@ class MainWindow(QMainWindow):
         self._sync_theme_menu_checks()
 
         self.help_menu = menu_bar.addMenu("Справка")
+
+        self.action_gost_cheatsheet = QAction("Шпаргалка ГОСТ ГУАП...", self)
+        self.action_gost_cheatsheet.triggered.connect(self.open_gost_cheatsheet_dialog)
+        self.help_menu.addAction(self.action_gost_cheatsheet)
+
+        self.help_menu.addSeparator()
 
         self.action_check_updates = QAction("Проверить обновления...", self)
         self.action_check_updates.triggered.connect(self.check_for_updates_async)
@@ -1073,11 +1083,19 @@ class MainWindow(QMainWindow):
             report_text_provider=lambda: self.markdown_edit.toPlainText()
             if hasattr(self, "markdown_edit")
             else "",
+            profile_name_provider=lambda: self.options_widget.profile_combo.currentText().strip()
+            if hasattr(self, "options_widget")
+            else "",
+            report_options_provider=self.get_report_options,
         )
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
         self.prompt_tab.draft_generated.connect(self._on_ai_draft_generated)
         self.prompt_tab.draft_append_requested.connect(self._on_ai_draft_append_requested)
+        self.prompt_tab.draft_replace_section_requested.connect(
+            self._on_ai_draft_replace_section_requested
+        )
+        self.prompt_tab.starter_apply_requested.connect(self._on_starter_apply_requested)
         self.prompt_tab.work_type_changed.connect(self._on_external_work_type_changed)
         return self.prompt_tab
 
@@ -1587,6 +1605,93 @@ class MainWindow(QMainWindow):
             self._refresh_validation()
         self.statusBar().showMessage("Сгенерированный раздел добавлен в конец текста отчёта", 4000)
 
+    def _on_ai_draft_replace_section_requested(
+        self, markdown_text: str, attached_source_paths: list[str]
+    ) -> None:
+        """Заменить совпадающий раздел в тексте отчёта (или добавить в конец)."""
+        clean = markdown_text.strip()
+        if not clean:
+            return
+        updated, replaced = replace_section_in_markdown(
+            self.markdown_edit.toPlainText(), clean
+        )
+        self.markdown_edit.setPlainText(updated)
+        self.tabs.setCurrentIndex(1)
+        self.parse_current_markdown()
+        bound = self._auto_bind_code_sources(attached_source_paths)
+        if bound:
+            self._refresh_validation()
+        msg = (
+            "Совпадающий раздел обновлён в тексте отчёта"
+            if replaced
+            else "Совпадающий заголовок не найден — раздел добавлен в конец отчёта"
+        )
+        self.statusBar().showMessage(msg, 4500)
+
+    def _on_starter_apply_requested(
+        self,
+        result: ProjectStarterResult,
+        discipline: str,
+        insert_into_intro: bool,
+    ) -> None:
+        """Перенести распознанные поля Мастера старта (U6) на вкладку 1 и в ВВЕДЕНИЕ."""
+        updated_parts: list[str] = []
+
+        # 1. Титульный лист (вкладка 1): дисциплина и тема
+        title = self.title_form.get_title_data()
+        title_changed = False
+        if discipline.strip():
+            title.course_name = discipline.strip()
+            title_changed = True
+        if result.topic.strip():
+            title.work_title = result.topic.strip()
+            title_changed = True
+        if title_changed:
+            self.title_form.set_title_data(title)
+            updated_parts.append("титульный лист")
+
+        # 2. Специфические поля задания (extra_meta) в зависимости от doc_type
+        meta = dict(self.title_form.get_extra_meta())
+        meta_changed = False
+        tasks_numbered = "\n".join(
+            f"{idx}. {t}" for idx, t in enumerate(result.tasks, 1)
+        )
+        if self._doc_type in ("vkr_bachelor", "vkr_master"):
+            if result.goal.strip():
+                meta["vkr_goal"] = result.goal.strip()
+                meta_changed = True
+            if tasks_numbered:
+                meta["vkr_tasks"] = tasks_numbered
+                meta_changed = True
+        elif self._doc_type in ("vkr_spec_work", "vkr_spec_project"):
+            if tasks_numbered:
+                meta["vkr_spec_sections"] = tasks_numbered
+                meta_changed = True
+        elif self._doc_type == "coursework":
+            if tasks_numbered:
+                meta["task_sections"] = tasks_numbered
+                meta_changed = True
+        if meta_changed:
+            self.title_form.set_extra_meta(meta)
+            updated_parts.append("бланк задания")
+
+        # 3. Каркас раздела ВВЕДЕНИЕ на вкладке 2
+        if insert_into_intro and (
+            result.goal or result.tasks or result.research_object or result.research_subject
+        ):
+            merged = merge_starter_into_markdown(
+                self.markdown_edit.toPlainText(), result
+            )
+            self.markdown_edit.setPlainText(merged)
+            self.parse_current_markdown()
+            updated_parts.append("ВВЕДЕНИЕ (вкладка 2)")
+
+        if updated_parts:
+            self.statusBar().showMessage(
+                "Данные Мастера старта перенесены: " + ", ".join(updated_parts),
+                5000,
+            )
+
     # ------------------------------------------------------------------
     # Парсинг Markdown и дерево структуры
     # ------------------------------------------------------------------
@@ -1849,30 +1954,56 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _checked=False, k=key: self.insert_gost_snippet(k))
             menu.addAction(act)
 
+    def insert_text_into_editor(self, text: str, *, status_message: str = "") -> bool:
+        """Вставить произвольный Markdown-фрагмент в текущую позицию курсора вкладки 2."""
+        clean = (text or "").strip("\r\n")
+        if not clean or not hasattr(self, "markdown_edit"):
+            return False
+        self.tabs.setCurrentIndex(1)
+        cursor = self.markdown_edit.textCursor()
+        existing = self.markdown_edit.toPlainText()
+        pos = cursor.position()
+        prefix = ""
+        if pos > 0:
+            before = existing[:pos]
+            if not before.endswith("\n\n"):
+                prefix = "\n" if before.endswith("\n") else "\n\n"
+        suffix = "\n" if pos < len(existing) and not existing[pos:].startswith("\n") else ""
+        cursor.beginEditBlock()
+        cursor.insertText(prefix + clean + suffix)
+        cursor.endEditBlock()
+        self.markdown_edit.setTextCursor(cursor)
+        self.markdown_edit.setFocus()
+        if status_message:
+            self.statusBar().showMessage(status_message, 3500)
+        return True
+
+    def open_gost_cheatsheet_dialog(self) -> GostCheatsheetDialog:
+        """Открыть (или активировать) немодальную офлайн-шпаргалку ГОСТ ГУАП."""
+        if self._cheatsheet_dialog is None:
+            dlg = GostCheatsheetDialog(parent=self)
+            dlg.insert_example_requested.connect(
+                lambda example: self.insert_text_into_editor(
+                    example,
+                    status_message="Пример из шпаргалки ГОСТ вставлен в редактор",
+                )
+            )
+            self._cheatsheet_dialog = dlg
+        self._cheatsheet_dialog.refresh_theme()
+        self._cheatsheet_dialog.show()
+        self._cheatsheet_dialog.raise_()
+        self._cheatsheet_dialog.activateWindow()
+        return self._cheatsheet_dialog
+
     def insert_gost_snippet(self, snippet_key: str) -> bool:
         """Вставить ГОСТ-шаблон в редактор Markdown в позицию курсора."""
         template = next(
             (tpl for key, _lbl, tpl in self.GOST_SNIPPETS if key == snippet_key),
             None,
         )
-        if template is None or not hasattr(self, "markdown_edit"):
+        if template is None:
             return False
-        self.tabs.setCurrentIndex(1)
-        cursor = self.markdown_edit.textCursor()
-        text = self.markdown_edit.toPlainText()
-        pos = cursor.position()
-        prefix = ""
-        if pos > 0:
-            before = text[:pos]
-            if not before.endswith("\n\n"):
-                prefix = "\n" if before.endswith("\n") else "\n\n"
-        suffix = "\n" if pos < len(text) and not text[pos:].startswith("\n") else ""
-        cursor.beginEditBlock()
-        cursor.insertText(prefix + template + suffix)
-        cursor.endEditBlock()
-        self.markdown_edit.setTextCursor(cursor)
-        self.markdown_edit.setFocus()
-        return True
+        return self.insert_text_into_editor(template)
 
     def _on_load_markdown_file(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
@@ -3023,6 +3154,7 @@ class MainWindow(QMainWindow):
             self._bibliography_dialog,
             self._docx_import_dialog,
             self._profile_editor_dialog,
+            self._cheatsheet_dialog,
         ):
             if child_dlg is not None:
                 if hasattr(child_dlg, "refresh_theme"):

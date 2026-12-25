@@ -194,6 +194,8 @@ def _has_mention(
 ) -> bool:
     block = blocks[idx]
     stem = _STEMS[block.block_type]
+    anchor_id = get_block_anchor_id(block)
+    anchor_kind = block_anchor_kind(block) if anchor_id else None
     candidates: set[str] = set()
     if expected_number:
         candidates.add(expected_number.strip().upper())
@@ -212,6 +214,10 @@ def _has_mention(
             continue
         if prev.block_type not in (*_TEXT_TYPES, BlockType.NOTE):
             continue
+        if anchor_id and anchor_kind:
+            for prefix, aid, _s, _e in iter_xrefs(prev.text):
+                if aid == anchor_id and PREFIX_TO_KIND.get(prefix) == anchor_kind:
+                    return True
         if candidates:
             if _extract_mentioned_numbers(prev.text, stem) & candidates:
                 return True
@@ -730,6 +736,23 @@ def validate_report(
             )
 
     # Проверка п. 7.1 правил ГУАП: на каждое приложение должна быть ссылка в тексте отчёта
+    app_anchor_to_assigned: dict[str, str] = {}
+    for _app_idx, app_b, assigned_lbl, _raw_lbl in appendices:
+        aid = get_block_anchor_id(app_b)
+        if aid:
+            app_anchor_to_assigned[aid] = assigned_lbl
+    if app_anchor_to_assigned:
+        in_app_scan = False
+        for b_scan in doc.blocks:
+            if b_scan.block_type == BlockType.APPENDIX:
+                in_app_scan = True
+                continue
+            if in_app_scan or b_scan.block_type not in (*_TEXT_TYPES, BlockType.NOTE):
+                continue
+            for prefix, aid, _s, _e in iter_xrefs(b_scan.text):
+                if PREFIX_TO_KIND.get(prefix) == "appendix" and aid in app_anchor_to_assigned:
+                    mentioned_apps.add(app_anchor_to_assigned[aid])
+
     for app_idx, app_b, assigned_lbl, _raw_lbl in appendices:
         if assigned_lbl not in mentioned_apps:
             issues.append(
