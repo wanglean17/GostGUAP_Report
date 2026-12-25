@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 from core.paths import get_data_path
+from core.security import safe_urlopen
 
 KROKI_MERMAID_PNG_URL = "https://kroki.io/mermaid/png"
 MERMAID_INK_IMG_BASE = "https://mermaid.ink/img/"
@@ -108,7 +109,7 @@ def _fetch_via_kroki(prepared_code: str, timeout: float) -> bytes:
             "User-Agent": "GostGUAP-Report/1.2",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_urlopen(req, timeout=timeout, allow_local=False) as resp:
         data = resp.read()
     if not data.startswith(_PNG_SIGNATURE):
         raise MermaidRenderError("Сервис kroki.io вернул некорректный PNG.")
@@ -126,7 +127,7 @@ def _fetch_via_mermaid_ink(prepared_code: str, timeout: float) -> bytes:
             "User-Agent": "GostGUAP-Report/1.2",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_urlopen(req, timeout=timeout, allow_local=False) as resp:
         data = resp.read()
     if not data.startswith(_PNG_SIGNATURE):
         raise MermaidRenderError("Сервис mermaid.ink вернул некорректный PNG.")

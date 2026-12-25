@@ -49,7 +49,7 @@ from core.tables_import import (
 from ui.chart_dialog import ChartBuilderDialog
 from ui.flowchart_dialog import FlowchartDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 IMPORTED_TABLES_DIR = get_data_path("imported_tables")
 _CLIPBOARD_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -527,7 +527,10 @@ class FigureSlotCard(BaseSlotCard):
             thumb_label = QLabel()
             thumb_label.setFixedSize(72, 48)
             thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            thumb_label.setStyleSheet("background-color: #181C24; border: 1px solid #2A3140; border-radius: 4px;")
+            c = theme_colors()
+            thumb_label.setStyleSheet(
+                f"background-color: {c['thumb_bg']}; border: 1px solid {c['thumb_border']}; border-radius: 4px;"
+            )
             if exists:
                 pix = QPixmap(str(path))
                 if not pix.isNull():

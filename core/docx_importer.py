@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from core.security import validate_zip_archive
 from docx import Document as DocxDocument
 from docx.document import Document as DocumentType
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -1588,6 +1589,7 @@ def import_docx_for_gost(
     src_path = Path(docx_path)
     if not src_path.is_file():
         raise FileNotFoundError(f"Файл .docx не найден: {src_path}")
+    validate_zip_archive(src_path, archive_label="файле .docx")
 
     opts = options or DocxImportOptions()
     target = opts.target_options or ReportOptions()

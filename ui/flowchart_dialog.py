@@ -37,7 +37,7 @@ from core.gost_flowchart import (
 )
 from core.models import FLOWCHART_ARROW_STYLES
 from core.paths import get_data_path
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 _NEW_SLOT_SENTINEL = "__CREATE_NEW_FIGURE_SLOT__"
 
@@ -212,7 +212,7 @@ class FlowchartDialog(QDialog):
             QSizePolicy.Policy.Ignored,
         )
         self.preview_label.setStyleSheet(
-            "background-color: #FFFFFF; color: #222222; border: 1px solid #3A4254; "
+            f"background-color: #FFFFFF; color: #222222; border: 1px solid {theme_colors()['preview_border']}; "
             "border-radius: 6px; padding: 8px;"
         )
         preview_layout.addWidget(self.preview_label, 1)
@@ -220,7 +220,7 @@ class FlowchartDialog(QDialog):
         self.error_label = QLabel("")
         self.error_label.setWordWrap(True)
         self.error_label.setVisible(False)
-        self.error_label.setStyleSheet("color: #FCA7B4; font-weight: 500;")
+        self.error_label.setStyleSheet(f"color: {theme_colors()['text_error']}; font-weight: 500;")
         preview_layout.addWidget(self.error_label)
 
         splitter.addWidget(preview_frame)

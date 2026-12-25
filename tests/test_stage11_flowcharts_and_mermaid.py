@@ -364,7 +364,7 @@ def test_mermaid_renderer_kroki_cache_fallback_and_offline_error(tmp_path: Path)
     cache_dir = tmp_path / "mcache"
 
     # 1. Успешный рендер через kroki.io
-    with patch("core.mermaid_renderer.urllib.request.urlopen") as mock_open:
+    with patch("core.mermaid_renderer.safe_urlopen") as mock_open:
         mock_open.return_value = _FakeHttpResponse(png_data)
         out = render_mermaid_to_png(code, cache_dir=cache_dir)
         assert out.is_file()
@@ -374,14 +374,14 @@ def test_mermaid_renderer_kroki_cache_fallback_and_offline_error(tmp_path: Path)
         assert "kroki.io" in req.full_url
 
     # 2. Повторный вызов берёт из кэша БЕЗ сети
-    with patch("core.mermaid_renderer.urllib.request.urlopen") as mock_open:
+    with patch("core.mermaid_renderer.safe_urlopen") as mock_open:
         cached_out = render_mermaid_to_png(code, cache_dir=cache_dir)
         assert cached_out == out
         mock_open.assert_not_called()
 
     # 3. Fallback на mermaid.ink при падении kroki.io
     code2 = "erDiagram\n    STUDENT ||--o{ REPORT : writes"
-    with patch("core.mermaid_renderer.urllib.request.urlopen") as mock_open:
+    with patch("core.mermaid_renderer.safe_urlopen") as mock_open:
         mock_open.side_effect = [
             urllib.error.URLError("kroki down"),
             _FakeHttpResponse(png_data),
@@ -394,7 +394,7 @@ def test_mermaid_renderer_kroki_cache_fallback_and_offline_error(tmp_path: Path)
     # 4. Мягкая ошибка при полном отсутствии сети
     code3 = "sequenceDiagram\n    A->>B: Hello"
     with patch(
-        "core.mermaid_renderer.urllib.request.urlopen",
+        "core.mermaid_renderer.safe_urlopen",
         side_effect=urllib.error.URLError("offline"),
     ):
         with pytest.raises(MermaidRenderError, match="Не удалось отрендерить"):

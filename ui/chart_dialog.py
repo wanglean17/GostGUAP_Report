@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.theme import theme_colors
+
 from core.chart_builder import (
     CHART_TYPES,
     ChartBuildError,
@@ -234,7 +236,7 @@ class ChartBuilderDialog(QDialog):
             QSizePolicy.Policy.Ignored,
         )
         self.preview_label.setStyleSheet(
-            "background-color: #FFFFFF; color: #222222; border: 1px solid #3A4254; border-radius: 6px; padding: 8px;"
+            f"background-color: #FFFFFF; color: #222222; border: 1px solid {theme_colors()['preview_border']}; border-radius: 6px; padding: 8px;"
         )
         preview_layout.addWidget(self.preview_label, 1)
 

@@ -35,7 +35,7 @@ from core.bibliography import (
     upsert_bibliography_section,
     validate_source_fields,
 )
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 
 class BibliographyDialog(QDialog):
@@ -86,7 +86,10 @@ class BibliographyDialog(QDialog):
 
         header = QHBoxLayout()
         title_lbl = QLabel("Конструктор библиографии по ГОСТ Р 7.0.100-2018")
-        title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #EEF2F8;")
+        self._title_lbl = title_lbl
+        title_lbl.setStyleSheet(
+            f"font-size: 14px; font-weight: 700; color: {theme_colors()['text_strong']};"
+        )
         self.status_badge = QLabel("Готово")
         set_badge_style(self.status_badge, "neutral")
         header.addWidget(title_lbl)
@@ -185,7 +188,10 @@ class BibliographyDialog(QDialog):
         right_layout.addWidget(self.form_scroll, 1)
 
         preview_lbl = QLabel("Живой предпросмотр записи:")
-        preview_lbl.setStyleSheet("font-weight: 600; color: #DCE4F0;")
+        self._preview_lbl = preview_lbl
+        preview_lbl.setStyleSheet(
+            f"font-weight: 600; color: {theme_colors()['text_card']};"
+        )
         right_layout.addWidget(preview_lbl)
 
         self.preview_edit = QPlainTextEdit()
@@ -301,11 +307,11 @@ class BibliographyDialog(QDialog):
         if not issues:
             set_badge_style(self.status_badge, "ok", f"Источников: {len(self._entries)} · OK")
             self.list_status_label.setText("Ссылки и порядок источников согласованы (п. 8.1).")
-            self.list_status_label.setStyleSheet("color: #77EBA9;")
+            self.list_status_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
         else:
             set_badge_style(self.status_badge, "warning", f"Источников: {len(self._entries)} · замечаний: {len(issues)}")
             self.list_status_label.setText(issues[0].message)
-            self.list_status_label.setStyleSheet("color: #FAD177;")
+            self.list_status_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
 
     def _on_entry_selected(self, row: int) -> None:
         if self._syncing_list:
@@ -370,7 +376,7 @@ class BibliographyDialog(QDialog):
             self._has_pending_reordered_body = False
         self._update_consistency_status()
         self.list_status_label.setText(f"Ссылка [{num}] вставлена в текст отчёта.")
-        self.list_status_label.setStyleSheet("color: #9BB7F0;")
+        self.list_status_label.setStyleSheet(f"color: {theme_colors()['text_info']};")
         return num
 
     def reorder_by_citations(self) -> dict[str, Any]:
@@ -390,13 +396,13 @@ class BibliographyDialog(QDialog):
                 f"Упорядочено по ссылкам: обновлено ссылок в тексте — {stats['updated_citations']}, "
                 f"неиспользованных в конце — {stats['unused_count']}. Нажмите «Применить в отчёт»."
             )
-            self.list_status_label.setStyleSheet("color: #77EBA9;")
+            self.list_status_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
             set_badge_style(self.status_badge, "ok", f"Источников: {len(self._entries)} · упорядочено")
         else:
             self.list_status_label.setText(
                 "Порядок источников уже соответствует ссылкам в тексте."
             )
-            self.list_status_label.setStyleSheet("color: #9BB7F0;")
+            self.list_status_label.setStyleSheet(f"color: {theme_colors()['text_info']};")
         return stats
 
     # ------------------------------------------------------------------
@@ -519,10 +525,10 @@ class BibliographyDialog(QDialog):
         warnings = validate_source_fields(self._current_type_id, data)
         if warnings:
             self.validation_label.setText(" • " + "\n • ".join(warnings))
-            self.validation_label.setStyleSheet("color: #FAD177;")
+            self.validation_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
         elif entry:
             self.validation_label.setText("✓ Все обязательные поля заполнены корректно.")
-            self.validation_label.setStyleSheet("color: #77EBA9;")
+            self.validation_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
         else:
             self.validation_label.setText("")
 
@@ -552,7 +558,7 @@ class BibliographyDialog(QDialog):
             if clipboard is not None:
                 clipboard.setText(entry)
             self.validation_label.setText("✓ Строка скопирована в буфер обмена.")
-            self.validation_label.setStyleSheet("color: #9BB7F0;")
+            self.validation_label.setStyleSheet(f"color: {theme_colors()['text_info']};")
 
     # ------------------------------------------------------------------
     # Применение изменений в отчёт
@@ -568,5 +574,5 @@ class BibliographyDialog(QDialog):
         if self._on_apply is not None:
             self._on_apply(new_md, enable_refs)
         self.footer_hint.setText("✓ Список источников применён во вкладку 2.")
-        self.footer_hint.setStyleSheet("color: #77EBA9;")
+        self.footer_hint.setStyleSheet(f"color: {theme_colors()['text_ok']};")
         return new_md

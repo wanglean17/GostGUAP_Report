@@ -34,6 +34,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.theme import theme_colors
+
 # Цвета редактора (согласованы с тёмной темой и требованиями ГОСТ)
 ANNOTATION_COLOR_HEX = "#D92D20"
 BORDER_COLOR_HEX = "#808080"
@@ -625,14 +627,15 @@ class ScreenshotCanvas(QWidget):
         painter = QPainter(self)
         try:
             # Спокойный тёмно-нейтральный фон подложки вокруг скриншота
-            painter.fillRect(self.rect(), QColor(CANVAS_BG_HEX))
+            colors = theme_colors()
+            painter.fillRect(self.rect(), QColor(colors["canvas_bg"]))
 
             disp = self.image_display_rect()
             if disp.isEmpty():
                 return
 
             # Тонкий контур подложки за пределами изображения для визуального отделения
-            painter.setPen(QPen(QColor(CANVAS_BORDER_HEX), 1.0))
+            painter.setPen(QPen(QColor(theme_colors()["canvas_border"]), 1.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(disp.adjusted(-1.0, -1.0, 1.0, 1.0))
 

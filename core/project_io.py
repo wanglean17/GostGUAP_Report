@@ -15,6 +15,13 @@ import tempfile
 from typing import Mapping, Sequence
 import zipfile
 
+from core.security import (
+    ZipSecurityError,
+    is_zip_symlink,
+    strip_secret_fields,
+    validate_zip_archive,
+    validate_zip_member_path,
+)
 from core.mermaid_renderer import (
     DEFAULT_MERMAID_CACHE_DIR,
     extract_mermaid_blocks_from_markdown,
@@ -262,40 +269,16 @@ def _make_unique_archive_path(
 
 def _validate_zip_member_path(member_name: str, extract_root: Path) -> Path:
     """Validate an archive member path against Zip Slip and return its target Path."""
-    if not member_name or "\x00" in member_name:
-        raise ProjectIOError(f"Некорректное имя файла в архиве .gostrep: {member_name!r}")
-
-    normalized = member_name.replace("\\", "/")
-    posix_path = PurePosixPath(normalized)
-    win_path = PureWindowsPath(member_name)
-
-    if normalized.startswith("/") or posix_path.is_absolute() or win_path.is_absolute():
-        raise ProjectIOError(
-            f"Небезопасный абсолютный путь в архиве .gostrep (Zip Slip): {member_name}"
+    try:
+        return validate_zip_member_path(
+            member_name, extract_root, archive_label="архиве .gostrep"
         )
-
-    for part in posix_path.parts:
-        if part in ("..", ""):
-            raise ProjectIOError(
-                f"Небезопасный путь в архиве .gostrep (Zip Slip): {member_name}"
-            )
-        if ":" in part:
-            raise ProjectIOError(
-                f"Небезопасный путь с диском в архиве .gostrep (Zip Slip): {member_name}"
-            )
-
-    root_resolved = extract_root.resolve()
-    target_resolved = (root_resolved / Path(*posix_path.parts)).resolve()
-    if not target_resolved.is_relative_to(root_resolved):
-        raise ProjectIOError(
-            f"Попытка выхода за пределы каталога распаковки (Zip Slip): {member_name}"
-        )
-    return target_resolved
+    except ZipSecurityError as exc:
+        raise ProjectIOError(str(exc)) from exc
 
 
 def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
-    mode = (info.external_attr >> 16) & 0o170000
-    return mode == 0o120000
+    return is_zip_symlink(info)
 
 
 def _resolve_source_file(raw_path: str, base_dir: Path | None) -> Path:
@@ -387,7 +370,7 @@ def save_project_bundle(
                 files_to_write.append((cached_png, arcpath))
                 packed_files += 1
 
-    project_payload = draft.to_dict()
+    project_payload = strip_secret_fields(draft.to_dict())
     project_payload["assets"] = serialized_assets
     if serialized_sources:
         project_payload["asset_sources"] = serialized_sources
@@ -451,16 +434,19 @@ def _load_zip_project(
     with zipfile.ZipFile(file_path, mode="r") as zf:
         infos = zf.infolist()
 
-        # First-pass validation of every member before touching the filesystem.
+        # First-pass validation of every member before touching the filesystem
+        # (symlinks, Zip Slip, file count, total size and compression ratio limits).
         probe_root = Path(extract_dir).resolve() if extract_dir is not None else Path(
             tempfile.gettempdir()
         ).resolve() / "__gostguap_probe__"
-        for info in infos:
-            if _is_zip_symlink(info):
-                raise ProjectIOError(
-                    f"Символическая ссылка в архиве .gostrep запрещена: {info.filename}"
-                )
-            _validate_zip_member_path(info.filename, probe_root)
+        try:
+            validate_zip_archive(
+                zf,
+                extract_root=probe_root,
+                archive_label="архиве .gostrep",
+            )
+        except ZipSecurityError as exc:
+            raise ProjectIOError(str(exc)) from exc
 
         names_set = {info.filename.replace("\\", "/") for info in infos}
         if PROJECT_JSON_NAME not in names_set:

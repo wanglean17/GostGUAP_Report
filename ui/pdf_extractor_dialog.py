@@ -39,7 +39,7 @@ from core.pdf_extractor import (
     render_scan_pages_to_png,
     save_markdown_and_images,
 )
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 
 class MarkdownExtractWorker(QThread):
@@ -412,7 +412,7 @@ class PdfExtractorDialog(QDialog):
             indices = parse_page_range(spec, self._total_pages)
         except ValueError as exc:
             self.pages_validation_label.setText(str(exc))
-            self.pages_validation_label.setStyleSheet("color: #FCA7B4;")
+            self.pages_validation_label.setStyleSheet(f"color: {theme_colors()['text_error']};")
             self._update_controls_state()
             return False
 
@@ -422,7 +422,7 @@ class PdfExtractorDialog(QDialog):
             )
         else:
             self.pages_validation_label.setText(f"Выбрано страниц: {len(indices)}")
-        self.pages_validation_label.setStyleSheet("color: #77EBA9;")
+        self.pages_validation_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
         self._update_controls_state()
         return True
 

@@ -12,6 +12,7 @@ from typing import Mapping, Sequence
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QCloseEvent,
     QColor,
     QDesktopServices,
@@ -85,6 +86,18 @@ from core.office_backend import (
 )
 from core.parser import ParseResult, parse_markdown
 from core.paths import get_data_path
+from core.session_store import (
+    DEFAULT_AUTOSAVE_DIR,
+    DEFAULT_RECENT_PROJECTS_PATH,
+    DEFAULT_UI_SETTINGS_PATH,
+    LEGACY_AUTOSAVE_PATH,
+    AutosaveManager,
+    add_recent_project,
+    clear_recent_projects,
+    load_recent_projects,
+    load_ui_settings,
+    save_ui_settings,
+)
 from core.pdf_preview import (
     PdfPreviewRenderer,
     cleanup_preview_path,
@@ -111,12 +124,17 @@ from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.profile_editor_dialog import ProfileEditorDialog
 from ui.prompt_tab import PromptTab
-from ui.theme import set_badge_style
+from ui.theme import (
+    apply_theme,
+    get_current_theme,
+    set_badge_style,
+    theme_colors,
+)
 from ui.title_dialog import TitleStandaloneWindow
 from ui.title_widget import ReportOptionsWidget, TitleFormWidget
 
 _AUTOSAVE_INTERVAL_MS = 60_000
-_DEFAULT_AUTOSAVE_PATH = get_data_path("autosave_recovery.gostrep")
+_DEFAULT_AUTOSAVE_PATH = DEFAULT_AUTOSAVE_DIR / "draft.gostrep"
 _DROP_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".webp"})
 _DROP_TABLE_EXTS = frozenset({".xlsx", ".csv"})
 _DROP_CODE_EXTS = frozenset(
@@ -344,6 +362,8 @@ class MainWindow(QMainWindow):
         enable_autosave_recovery_prompt: bool = False,
         confirm_on_close: bool = False,
         profile_manager: ProfileManager | None = None,
+        recent_projects_path: Path | str | None = None,
+        ui_settings_path: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -370,8 +390,26 @@ class MainWindow(QMainWindow):
         self._office_status: OfficeBackendStatus = (
             office_status if office_status is not None else detect_office_backend()
         )
-        self._autosave_path: Path = (
-            Path(autosave_path) if autosave_path is not None else _DEFAULT_AUTOSAVE_PATH
+        if autosave_path is not None:
+            self._autosave_manager = AutosaveManager(
+                draft_path=Path(autosave_path),
+                legacy_path=None,
+            )
+        else:
+            self._autosave_manager = AutosaveManager(
+                autosave_dir=DEFAULT_AUTOSAVE_DIR,
+                legacy_path=LEGACY_AUTOSAVE_PATH,
+            )
+        self._autosave_path: Path = self._autosave_manager.draft_path
+        self._recent_projects_path: Path = (
+            Path(recent_projects_path)
+            if recent_projects_path is not None
+            else DEFAULT_RECENT_PROJECTS_PATH
+        )
+        self._ui_settings_path: Path = (
+            Path(ui_settings_path)
+            if ui_settings_path is not None
+            else DEFAULT_UI_SETTINGS_PATH
         )
         self._enable_autosave_recovery_prompt = enable_autosave_recovery_prompt
         self._confirm_on_close = confirm_on_close
@@ -412,6 +450,8 @@ class MainWindow(QMainWindow):
         self._autosave_timer.setInterval(_AUTOSAVE_INTERVAL_MS)
         self._autosave_timer.timeout.connect(self._on_autosave_tick)
         self._autosave_timer.start()
+        if not self._enable_autosave_recovery_prompt:
+            self._autosave_manager.mark_session_started()
 
     # ------------------------------------------------------------------
     # Построение интерфейса
@@ -446,6 +486,30 @@ class MainWindow(QMainWindow):
 
     def _build_menu_bar(self) -> None:
         menu_bar = self.menuBar()
+
+        self.file_menu = menu_bar.addMenu("Файл")
+        self.action_file_new = QAction("Новый проект", self)
+        self.action_file_new.triggered.connect(self._on_new_project)
+        self.file_menu.addAction(self.action_file_new)
+
+        self.action_file_open = QAction("Открыть...", self)
+        self.action_file_open.triggered.connect(self._on_open_project)
+        self.file_menu.addAction(self.action_file_open)
+
+        self.recent_menu = self.file_menu.addMenu("Недавние проекты")
+        self.recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        self._rebuild_recent_menu()
+
+        self.file_menu.addSeparator()
+
+        self.action_file_save = QAction("Сохранить", self)
+        self.action_file_save.triggered.connect(self._on_quick_save_project)
+        self.file_menu.addAction(self.action_file_save)
+
+        self.action_file_save_as = QAction("Сохранить как...", self)
+        self.action_file_save_as.triggered.connect(self._on_save_project)
+        self.file_menu.addAction(self.action_file_save_as)
+
         self.tools_menu = menu_bar.addMenu("Инструменты")
 
         self.action_bibliography = QAction("Библиография (ГОСТ)...", self)
@@ -472,6 +536,23 @@ class MainWindow(QMainWindow):
 
         self.insert_gost_menu = self.tools_menu.addMenu("Вставить ГОСТ-блок")
         self._populate_gost_snippets_menu(self.insert_gost_menu)
+
+        self.view_menu = menu_bar.addMenu("Вид")
+        self.theme_action_group = QActionGroup(self)
+        self.theme_action_group.setExclusive(True)
+
+        self.action_theme_dark = QAction("Тёмная тема", self)
+        self.action_theme_dark.setCheckable(True)
+        self.action_theme_dark.triggered.connect(lambda _checked: self.set_ui_theme("dark"))
+        self.theme_action_group.addAction(self.action_theme_dark)
+        self.view_menu.addAction(self.action_theme_dark)
+
+        self.action_theme_light = QAction("Светлая тема", self)
+        self.action_theme_light.setCheckable(True)
+        self.action_theme_light.triggered.connect(lambda _checked: self.set_ui_theme("light"))
+        self.theme_action_group.addAction(self.action_theme_light)
+        self.view_menu.addAction(self.action_theme_light)
+        self._sync_theme_menu_checks()
 
         self.help_menu = menu_bar.addMenu("Справка")
 
@@ -1543,8 +1624,9 @@ class MainWindow(QMainWindow):
         current_section: QTreeWidgetItem | None = None
         current_subsection: QTreeWidgetItem | None = None
 
-        slot_color = QColor("#FACC6B")
-        heading_color = QColor("#8FB4FF")
+        colors = theme_colors()
+        slot_color = QColor(colors["slot_color"])
+        heading_color = QColor(colors["heading_color"])
 
         for block in result.document.blocks:
             bt = block.block_type
@@ -1636,7 +1718,7 @@ class MainWindow(QMainWindow):
                 info_item.setToolTip(
                     "Нажмите, чтобы перейти на вкладку 4 (Проверка и сборка DOCX)"
                 )
-                info_item.setForeground(QColor("#FAD177"))
+                info_item.setForeground(QColor(theme_colors()["text_warning"]))
                 self.parser_warnings_list.addItem(info_item)
             else:
                 self.parser_warnings_list.addItem(
@@ -1650,7 +1732,7 @@ class MainWindow(QMainWindow):
             info_item.setToolTip(
                 "Нажмите, чтобы перейти на вкладку 4 (Проверка и сборка DOCX)"
             )
-            info_item.setForeground(QColor("#FAD177"))
+            info_item.setForeground(QColor(theme_colors()["text_warning"]))
             self.parser_warnings_list.addItem(info_item)
 
     @staticmethod
@@ -1935,7 +2017,7 @@ class MainWindow(QMainWindow):
             self.issues_list.clear()
             if not issues:
                 ok_item = QListWidgetItem("✓ Проверка пройдена без ошибок и предупреждений.")
-                ok_item.setForeground(QColor("#77EBA9"))
+                ok_item.setForeground(QColor(theme_colors()["text_ok"]))
                 self.issues_list.addItem(ok_item)
             else:
                 for issue in issues:
@@ -1952,10 +2034,11 @@ class MainWindow(QMainWindow):
                         item.setToolTip("Нажмите, чтобы перейти к карточке слота во вкладке «Вложения»")
                     elif issue.target_tab == "title":
                         item.setToolTip("Нажмите, чтобы перейти на вкладку «Титульный лист и настройки»")
+                    colors = theme_colors()
                     if issue.level == IssueLevel.ERROR:
-                        item.setForeground(QColor("#FCA7B4"))
+                        item.setForeground(QColor(colors["text_error"]))
                     else:
-                        item.setForeground(QColor("#FAD177"))
+                        item.setForeground(QColor(colors["text_warning"]))
                     self.issues_list.addItem(item)
 
         self._update_parser_warnings_list()
@@ -1980,7 +2063,7 @@ class MainWindow(QMainWindow):
         if not lint_issues:
             set_badge_style(self.linter_summary_badge, "ok", "Замечаний нет")
             ok_item = QListWidgetItem("✓ Замечаний линтера и типографики не обнаружено.")
-            ok_item.setForeground(QColor("#77EBA9"))
+            ok_item.setForeground(QColor(theme_colors()["text_ok"]))
             self.linter_issues_list.addItem(ok_item)
             return []
 
@@ -1999,8 +2082,9 @@ class MainWindow(QMainWindow):
             item.setToolTip(
                 f"Строка {li.source_line}: {li.snippet}\nНажмите для перехода во вкладку 2."
             )
+            colors = theme_colors()
             item.setForeground(
-                QColor("#FAD177") if li.severity == "warning" else QColor("#9BB7F0")
+                QColor(colors["text_warning"] if li.severity == "warning" else colors["text_info"])
             )
             self.linter_issues_list.addItem(item)
         return lint_issues
@@ -2373,7 +2457,10 @@ class MainWindow(QMainWindow):
                 if post.tables_split > 0:
                     details.append(f"выполнено разбиений таблиц: {post.tables_split}")
                 if post.pdf_path is not None:
-                    details.append("PDF сформирован через MS Word")
+                    if post.pdf_backend_used == "libreoffice":
+                        details.append("предпросмотр PDF сформирован через LibreOffice")
+                    else:
+                        details.append("PDF сформирован через MS Word")
             elif post.backend_used == "libreoffice" and post.pdf_path is not None:
                 details.append("предпросмотр PDF сформирован через LibreOffice")
             if details:
@@ -2382,6 +2469,14 @@ class MainWindow(QMainWindow):
 
         if result.preview_warning:
             all_warnings.append(result.preview_warning)
+
+        if (
+            (result.pdf_path is None or not result.pdf_path.is_file())
+            and all_warnings
+            and self.show_pdf_preview_check.isChecked()
+        ):
+            self.pdf_preview_panel.clear_preview(all_warnings[0])
+            self.pdf_preview_panel.setVisible(True)
 
         toc_was_updated = bool(post and post.toc_updated)
         if self.include_toc_check.isChecked() and not toc_was_updated:
@@ -2402,7 +2497,12 @@ class MainWindow(QMainWindow):
             msg,
         )
         self.build_result_label.setVisible(True)
-        self.statusBar().showMessage(f"Сохранено: {self._last_docx_path.name}", 5000)
+        if all_warnings:
+            self.statusBar().showMessage(
+                f"Сохранено: {self._last_docx_path.name} — {all_warnings[0]}", 8000
+            )
+        else:
+            self.statusBar().showMessage(f"Сохранено: {self._last_docx_path.name}", 5000)
 
         used_external = bool(result.used_external_engine)
         if all_warnings:
@@ -2859,6 +2959,9 @@ class MainWindow(QMainWindow):
                 mermaid_cache_dirs=self._mermaid_cache_dirs(),
             )
             os.replace(result.path, target)
+            self._autosave_manager.record_autosave(
+                source_project_path=self._project_path
+            )
             return True
         except Exception:  # noqa: BLE001
             if tmp_path is not None:
@@ -2869,30 +2972,136 @@ class MainWindow(QMainWindow):
         self.run_autosave()
 
     def _remove_autosave_file(self) -> None:
+        self._autosave_manager.clear_autosave()
+
+    def _sync_theme_menu_checks(self) -> None:
+        active = get_current_theme()
+        if hasattr(self, "action_theme_dark"):
+            self.action_theme_dark.setChecked(active == "dark")
+        if hasattr(self, "action_theme_light"):
+            self.action_theme_light.setChecked(active == "light")
+
+    def set_ui_theme(self, theme: str, *, persist: bool = True) -> str:
+        """Мгновенно переключить тёмную/светлую тему и обновить открытые виджеты."""
+        app = QApplication.instance()
+        chosen = "light" if (theme or "").strip().lower() == "light" else "dark"
+        if isinstance(app, QApplication):
+            apply_theme(app, chosen)
+        self._sync_theme_menu_checks()
+        if persist:
+            try:
+                save_ui_settings({"theme": chosen}, self._ui_settings_path)
+            except OSError:
+                pass
+        # Перекрашиваем динамические элементы дерева, валидатора, линтера и открытых диалогов
+        if self._parse_result is not None:
+            self._populate_structure_tree(self._parse_result)
+        self._refresh_validation()
+        for child_dlg in (
+            self._title_window,
+            self._pdf_extractor_dialog,
+            self._bibliography_dialog,
+            self._docx_import_dialog,
+            self._profile_editor_dialog,
+        ):
+            if child_dlg is not None:
+                if hasattr(child_dlg, "refresh_theme"):
+                    child_dlg.refresh_theme()
+                child_dlg.update()
+        if hasattr(self, "assets_panel") and hasattr(self.assets_panel, "refresh_theme"):
+            self.assets_panel.refresh_theme()
+        if hasattr(self, "prompt_tab") and hasattr(self.prompt_tab, "refresh_theme"):
+            self.prompt_tab.refresh_theme()
+        if hasattr(self, "pdf_preview_panel") and hasattr(self.pdf_preview_panel, "refresh_theme"):
+            self.pdf_preview_panel.refresh_theme()
+        self.update()
+        label = "Светлая тема" if chosen == "light" else "Тёмная тема"
+        self.statusBar().showMessage(f"Применена тема оформления: {label}", 3000)
+        return chosen
+
+    def _rebuild_recent_menu(self) -> None:
+        if not hasattr(self, "recent_menu"):
+            return
+        self.recent_menu.clear()
+        items = load_recent_projects(self._recent_projects_path, prune_missing=True)
+        if not items:
+            empty_action = QAction("(пусто)", self)
+            empty_action.setEnabled(False)
+            self.recent_menu.addAction(empty_action)
+        else:
+            for raw_path in items:
+                p = Path(raw_path)
+                act = QAction(p.name, self)
+                act.setToolTip(str(p))
+                act.setData(str(p))
+                act.triggered.connect(lambda _checked=False, target=str(p): self._open_recent_project(target))
+                self.recent_menu.addAction(act)
+        self.recent_menu.addSeparator()
+        clear_act = QAction("Очистить список", self)
+        clear_act.setEnabled(bool(items))
+        clear_act.triggered.connect(self._clear_recent_projects)
+        self.recent_menu.addAction(clear_act)
+
+    def _open_recent_project(self, path: str) -> None:
+        if not self._confirm_discard_changes():
+            return
+        p = Path(path)
+        if not p.is_file():
+            load_recent_projects(self._recent_projects_path, prune_missing=True)
+            self._rebuild_recent_menu()
+            self.statusBar().showMessage(f"Файл не найден и удалён из списка: {p.name}", 5000)
+            return
         try:
-            if self._autosave_path.is_file():
-                self._autosave_path.unlink(missing_ok=True)
+            self.open_project_from(p)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Ошибка открытия проекта", str(exc))
+
+    def _clear_recent_projects(self) -> None:
+        try:
+            clear_recent_projects(self._recent_projects_path)
         except OSError:
             pass
+        self._rebuild_recent_menu()
+        self.statusBar().showMessage("Список недавних проектов очищен", 3000)
+
+    def _on_quick_save_project(self) -> None:
+        if self._project_path is not None:
+            try:
+                self.save_project_to(self._project_path)
+            except OSError as exc:
+                QMessageBox.critical(self, "Ошибка сохранения проекта", str(exc))
+            return
+        self._on_save_project()
 
     def maybe_prompt_autosave_recovery(self) -> bool:
         """При старте предложить восстановить резервную копию предыдущей сессии."""
         if not self._enable_autosave_recovery_prompt:
+            self._autosave_manager.mark_session_started()
             return False
-        if not self._autosave_path.is_file():
+        candidate = self._autosave_manager.find_recovery_candidate()
+        if candidate is None:
+            self._autosave_manager.mark_session_started()
             return False
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Восстановление сессии")
-        box.setText("Найдена резервная копия предыдущей сессии. Восстановить?")
+        detail = (
+            f"\nИсходный проект: {candidate.source_project_path}"
+            if candidate.source_project_path
+            else ""
+        )
+        box.setText(
+            f"Найдена резервная копия предыдущей сессии.{detail}\n"
+            "Восстановить несохранённые изменения?"
+        )
         restore_btn = box.addButton("Восстановить", QMessageBox.ButtonRole.AcceptRole)
-        delete_btn = box.addButton("Удалить", QMessageBox.ButtonRole.DestructiveRole)
+        delete_btn = box.addButton("Игнорировать и удалить", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(restore_btn)
         box.exec()
         clicked = box.clickedButton()
         if clicked is restore_btn:
             try:
-                result = load_project_bundle(self._autosave_path)
+                result = load_project_bundle(candidate.draft_path)
                 self.load_project_draft(
                     result.draft,
                     project_path=None,
@@ -2900,6 +3109,7 @@ class MainWindow(QMainWindow):
                     mermaid_cache_dir=result.mermaid_cache_dir,
                 )
                 self.set_dirty(True)
+                self._autosave_manager.mark_session_started()
                 self.statusBar().showMessage(
                     "Резервная копия сессии восстановлена (не забудьте сохранить проект)",
                     5000,
@@ -2912,9 +3122,11 @@ class MainWindow(QMainWindow):
                     f"Не удалось открыть резервную копию:\n{exc}",
                 )
                 self._remove_autosave_file()
+                self._autosave_manager.mark_session_started()
                 return False
         if clicked is delete_btn:
             self._remove_autosave_file()
+        self._autosave_manager.mark_session_started()
         return False
 
     # ------------------------------------------------------------------
@@ -3059,6 +3271,12 @@ class MainWindow(QMainWindow):
         self._last_io_warnings = list(result.warnings)
         self._project_path = result.path
         self.set_dirty(False)
+        self._remove_autosave_file()
+        try:
+            add_recent_project(result.path, self._recent_projects_path)
+        except OSError:
+            pass
+        self._rebuild_recent_menu()
         if result.warnings:
             self.statusBar().showMessage(
                 f"Проект сохранён с предупреждениями ({len(result.warnings)}): {result.path.name}",
@@ -3081,6 +3299,11 @@ class MainWindow(QMainWindow):
             temp_dir=result.temp_dir,
             mermaid_cache_dir=result.mermaid_cache_dir,
         )
+        try:
+            add_recent_project(p, self._recent_projects_path)
+        except OSError:
+            pass
+        self._rebuild_recent_menu()
         if result.format_version == LEGACY_FORMAT_VERSION:
             self.statusBar().showMessage(
                 f"Открыт проект старого формата (JSON): {p.name} — при сохранении обновится до ZIP",
@@ -3154,7 +3377,7 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "_autosave_timer"):
             self._autosave_timer.stop()
-        self._remove_autosave_file()
+        self._autosave_manager.mark_session_closed()
         if hasattr(self, "prompt_tab") and self.prompt_tab._gen_worker is not None:
             if self.prompt_tab._gen_worker.isRunning():
                 self.prompt_tab.cancel_ai_generation()

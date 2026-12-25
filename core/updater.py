@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.security import UnsafeURLError, safe_urlopen, validate_external_url
 from core.version import APP_VERSION
 
 GITHUB_REPO = "wanglean17/GostGUAP_Report"
@@ -150,7 +151,7 @@ def _check_updates_via_web_redirect(
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with safe_urlopen(req, timeout=timeout, allow_local=False) as response:
                 headers = getattr(response, "headers", None)
                 location = headers.get("Location") if headers is not None else None
                 if isinstance(location, str) and location.strip():
@@ -165,7 +166,12 @@ def _check_updates_via_web_redirect(
                 headers = exc.headers
                 location = headers.get("Location") if headers is not None else None
                 if isinstance(location, str) and location.strip():
-                    target_url = urllib.parse.urljoin(web_latest_url, location.strip())
+                    candidate = urllib.parse.urljoin(web_latest_url, location.strip())
+                    try:
+                        validate_external_url(candidate, allow_local=False, resolve_dns=False)
+                        target_url = candidate
+                    except UnsafeURLError:
+                        return None
                 break
             if exc.code == 405 and method == "HEAD":
                 continue
@@ -214,7 +220,7 @@ def check_for_updates(
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with safe_urlopen(request, timeout=timeout, allow_local=False) as response:
             raw_bytes = response.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 404:

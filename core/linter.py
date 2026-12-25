@@ -12,7 +12,7 @@ NBSP = "\u00A0"
 class LintIssue:
     """Единичное замечание академического линтера или проверки типографики."""
 
-    rule_id: str  # "nbsp" | "first_person" | "tautology" | "typography" | "raw_latex"
+    rule_id: str  # "nbsp" | "first_person" | "tautology" | "typography" | "raw_latex" | "guap_brand"
     severity: str  # "warning" | "info"
     message: str
     source_line: int  # 1-based номер строки в исходном Markdown
@@ -141,6 +141,19 @@ _FIRST_PERSON_VERBS_RE = re.compile(
 
 _CYRILLIC_WORD_RE = re.compile(r"[А-ЯЁа-яё]{5,}")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<!\bт\.е)(?<!\bт\.д)(?<!\bт\.п)(?<!\bрис)(?<!\bтабл)(?<!\bсм)[.!?]+(?:\s+|$)")
+
+# Правило брендбука ГУАП: запрет тавтологии «Университет ГУАП» и склонения аббревиатуры
+_GUAP_TAUTOLOGY_RE = re.compile(
+    r"(?<![А-ЯЁа-яёA-Za-z0-9_])"
+    r"университет(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    r"[\s\u00A0]+«?ГУАП»?(?![А-ЯЁа-яёA-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_GUAP_INFLECTED_RE = re.compile(
+    r"(?<![А-ЯЁа-яёA-Za-z0-9_])"
+    r"ГУАП(?:а|у|ом|е|ы|ов|ам|ами|ах|А|У|ОМ|Е|Ы|ОВ|АМ|АМИ|АХ)"
+    r"(?![А-ЯЁа-яёA-Za-z0-9_])"
+)
 
 # Детектор утечек сырого LaTeX вне формульных узлов, кода и URL
 _LATEX_CMD_NAMES = (
@@ -582,6 +595,51 @@ def lint_markdown_report(markdown_text: str) -> list[LintIssue]:
                     auto_fixable=False,
                 )
             )
+
+        # Правило брендбука ГУАП (вне кода, LaTeX, URL и списка использованных источников)
+        if not in_references:
+            clean_guap_line = _extract_unprotected_text(raw_line)
+            guap_hits: list[str] = []
+            for m in _GUAP_TAUTOLOGY_RE.finditer(clean_guap_line):
+                phrase = m.group(0)
+                if phrase not in guap_hits:
+                    guap_hits.append(phrase)
+            if guap_hits:
+                sample = ", ".join(f"«{p}»" for p in guap_hits[:3])
+                issues.append(
+                    LintIssue(
+                        rule_id="guap_brand",
+                        severity="warning",
+                        message=(
+                            f"Тавтология брендбука ГУАП ({sample}): аббревиатура уже содержит "
+                            "слово «университет». Используйте просто «ГУАП»."
+                        ),
+                        source_line=line_no,
+                        snippet=_make_snippet(raw_line),
+                        auto_fixable=False,
+                    )
+                )
+            inflected_hits: list[str] = []
+            for m in _GUAP_INFLECTED_RE.finditer(clean_guap_line):
+                word = m.group(0)
+                if word not in inflected_hits:
+                    inflected_hits.append(word)
+            if inflected_hits:
+                sample = ", ".join(f"«{w}»" for w in inflected_hits[:3])
+                issues.append(
+                    LintIssue(
+                        rule_id="guap_brand",
+                        severity="warning",
+                        message=(
+                            f"Некорректное склонение аббревиатуры ГУАП ({sample}). "
+                            "По правилам русского языка и брендбука используйте неизменяемую форму «ГУАП» "
+                            "(например, «в ГУАП», «из ГУАП»)."
+                        ),
+                        source_line=line_no,
+                        snippet=_make_snippet(raw_line),
+                        auto_fixable=False,
+                    )
+                )
 
         # Проверка 1-го лица (кроме заголовков)
         if not is_heading:

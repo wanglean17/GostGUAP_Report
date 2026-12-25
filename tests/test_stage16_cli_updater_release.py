@@ -377,7 +377,7 @@ def test_updater_check_update_available_and_up_to_date() -> None:
             }
         ],
     }
-    with patch("core.updater.urllib.request.urlopen", return_value=_mock_http_response(release_payload)):
+    with patch("core.updater.safe_urlopen", return_value=_mock_http_response(release_payload)):
         res = check_for_updates(current_version="1.3.0")
     assert res.status == "update_available"
     assert res.latest_version == "1.4.0"
@@ -385,7 +385,7 @@ def test_updater_check_update_available_and_up_to_date() -> None:
     assert "Новые функции" in res.release_notes
 
     same_payload = {**release_payload, "tag_name": "v1.3.0"}
-    with patch("core.updater.urllib.request.urlopen", return_value=_mock_http_response(same_payload)):
+    with patch("core.updater.safe_urlopen", return_value=_mock_http_response(same_payload)):
         res_same = check_for_updates(current_version="1.3.0")
     assert res_same.status == "up_to_date"
     assert res_same.latest_version == "1.3.0"
@@ -393,7 +393,7 @@ def test_updater_check_update_available_and_up_to_date() -> None:
 
 def test_updater_handles_network_http_and_json_errors() -> None:
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=urllib.error.URLError("offline"),
     ):
         res_net = check_for_updates("1.3.0")
@@ -406,7 +406,7 @@ def test_updater_handles_network_http_and_json_errors() -> None:
         hdrs=None,  # type: ignore[arg-type]
         fp=io.BytesIO(b""),
     )
-    with patch("core.updater.urllib.request.urlopen", side_effect=http_404):
+    with patch("core.updater.safe_urlopen", side_effect=http_404):
         res_404 = check_for_updates("1.3.0")
     assert res_404.status == "error" and "404" in res_404.error_message
 
@@ -414,7 +414,7 @@ def test_updater_handles_network_http_and_json_errors() -> None:
     bad_resp.read.return_value = b"{not-json"
     bad_resp.__enter__.return_value = bad_resp
     bad_resp.__exit__.return_value = False
-    with patch("core.updater.urllib.request.urlopen", return_value=bad_resp):
+    with patch("core.updater.safe_urlopen", return_value=bad_resp):
         res_json = check_for_updates("1.3.0")
     assert res_json.status == "error" and "JSON" in res_json.error_message
 
@@ -440,7 +440,7 @@ def test_updater_http_403_fallback_finds_update_and_up_to_date() -> None:
         f"https://github.com/{GITHUB_REPO}/releases/tag/v9.9.9"
     )
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=[http_403, redirect_new],
     ) as mock_open:
         res_new = check_for_updates(current_version="2.0.3")
@@ -461,7 +461,7 @@ def test_updater_http_403_fallback_finds_update_and_up_to_date() -> None:
         fp=io.BytesIO(b""),
     )
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=[http_403, http_302],
     ):
         res_same = check_for_updates(current_version="2.0.3")
@@ -483,7 +483,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         f"https://github.com/{GITHUB_REPO}/releases/tag/v3.0.0"
     )
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=[http_429, redirect_new],
     ):
         res_429 = check_for_updates(current_version="2.0.3")
@@ -500,7 +500,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         fp=io.BytesIO(b""),
     )
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=[http_403, urllib.error.URLError("timeout")],
     ):
         res_err_net = check_for_updates(current_version="2.0.3")
@@ -512,7 +512,7 @@ def test_updater_http_429_fallback_and_double_failure() -> None:
         f"https://github.com/{GITHUB_REPO}/releases"
     )
     with patch(
-        "core.updater.urllib.request.urlopen",
+        "core.updater.safe_urlopen",
         side_effect=[http_403, redirect_no_tag],
     ):
         res_err_url = check_for_updates(current_version="2.0.3")

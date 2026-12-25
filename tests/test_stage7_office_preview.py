@@ -652,10 +652,10 @@ def test_word_com_splits_long_table_without_duplicate_col_nums_left_align(tmp_pa
         ["F", "60", "600"],
     ]
 
-    # Гарантированная очистка COM-ресурсов
+    # Гарантированная очистка COM-ресурсов (закрытие после атомарного Save .docx и после SaveAs2 PDF)
     assert fake_word.Visible is False
     assert fake_word.DisplayAlerts == 0
-    assert fake_doc.closed_args == [False]
+    assert fake_doc.closed_args == [False, False]
     assert fake_word.quit_called is True
     assert fake_com.init_calls == 1
     assert fake_com.uninit_calls == 1

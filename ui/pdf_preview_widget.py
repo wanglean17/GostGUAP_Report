@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.theme import theme_colors
 from core.pdf_preview import DEFAULT_VIEWER_DPI, PdfPreviewRenderer
 
 
@@ -110,7 +111,9 @@ class PdfPageViewerDialog(QDialog):
 
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setStyleSheet("background-color: #FFFFFF; border: 1px solid #3A4458;")
+        self.image_label.setStyleSheet(
+            f"background-color: #FFFFFF; border: 1px solid {theme_colors()['preview_border']};"
+        )
         self.scroll.setWidget(self.image_label)
         root.addWidget(self.scroll, 1)
 

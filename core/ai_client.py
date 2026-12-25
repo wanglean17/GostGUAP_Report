@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.security import sanitize_secret as _core_sanitize_secret
 from core.version import APP_VERSION
 
 
@@ -190,17 +191,8 @@ class SourceFilesPromptResult:
 
 
 def sanitize_secret(text: str, secret: str) -> str:
-    """Замаскировать API-ключ в тексте ошибки или лога."""
-    if not text or not secret:
-        return text
-    clean_secret = secret.strip()
-    if len(clean_secret) < 4:
-        return text
-    masked = text.replace(clean_secret, "***")
-    encoded = urllib.parse.quote(clean_secret, safe="")
-    if encoded and encoded != clean_secret:
-        masked = masked.replace(encoded, "***")
-    return masked
+    """Замаскировать API-ключ и известные шаблоны токенов в тексте ошибки или лога."""
+    return _core_sanitize_secret(text, secret)
 
 
 def is_dpapi_available() -> bool:

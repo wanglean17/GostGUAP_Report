@@ -46,7 +46,7 @@ from core.profiles import (
     ProfileManager,
     StyleProfile,
 )
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 
 class ProfileEditorDialog(QDialog):
@@ -381,7 +381,8 @@ class ProfileEditorDialog(QDialog):
 
     def _set_status(self, message: str, *, error: bool = False) -> None:
         self.status_label.setText(message)
-        color = "#F87171" if error else "#86EFAC"
+        colors = theme_colors()
+        color = colors["text_error"] if error else colors["text_ok"]
         self.status_label.setStyleSheet(f"color: {color};" if message else "")
 
     def _reload_list(self, select_id: str | None = None) -> None:

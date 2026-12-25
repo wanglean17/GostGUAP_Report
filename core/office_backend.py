@@ -84,6 +84,8 @@ class PostprocessResult:
     toc_updated: bool = False
     tables_split: int = 0
     warnings: list[str] = field(default_factory=list)
+    docx_updated: bool = False
+    pdf_backend_used: str = "none"  # "word" | "libreoffice" | "none"
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +743,9 @@ def postprocess_with_word(
     warnings: list[str] = []
     tables_split = 0
     toc_updated = False
+    docx_committed = False
     exported_pdf: Path | None = None
+    pdf_backend_used = "none"
 
     # Подчищаем осиротевшие временные копии от прошлых принудительных завершений
     _cleanup_stale_word_temp_files(docx_abs.parent)
@@ -823,26 +827,87 @@ def postprocess_with_word(
 
             doc.Save()
 
+            if timed_out.is_set():
+                raise WordTimeoutError(
+                    f"MS Word превысил таймаут ({timeout:g} с) и был принудительно завершён."
+                )
+
+            # Шаг 1 завершён: закрываем и атомарно фиксируем обновлённый .docx ДО экспорта PDF,
+            # чтобы сбой или зависание SaveAs2(PDF) никогда не уничтожали обновлённые TOC/NUMPAGES.
+            doc.Close(SaveChanges=False)
+            doc = None
+
+            if temp_work_copy is not None and temp_work_copy.is_file():
+                os.replace(temp_work_copy, docx_abs)
+                temp_work_copy = None
+            docx_committed = True
+
+        # Шаг 2: отдельный экспорт PDF (в ReadOnly-режиме из уже зафиксированного docx_abs)
         if pdf_output_path is not None:
             if status_callback:
                 status_callback("Экспорт PDF для предпросмотра через MS Word...")
             pdf_abs = Path(pdf_output_path).resolve()
             pdf_abs.parent.mkdir(parents=True, exist_ok=True)
-            doc.SaveAs2(str(pdf_abs), FileFormat=WD_FORMAT_PDF)
-            exported_pdf = pdf_abs
+            try:
+                if doc is None:
+                    doc = word.Documents.Open(
+                        str(docx_abs),
+                        ConfirmConversions=False,
+                        ReadOnly=True,
+                        AddToRecentFiles=False,
+                    )
+                doc.SaveAs2(str(pdf_abs), FileFormat=WD_FORMAT_PDF)
+                if timed_out.is_set():
+                    raise WordTimeoutError(
+                        f"MS Word превысил таймаут при экспорте PDF ({timeout:g} с)."
+                    )
+                exported_pdf = pdf_abs
+                pdf_backend_used = "word"
+            except WordTimeoutError as pdf_exc:
+                if not docx_committed:
+                    raise
+                warnings.append(
+                    f"Экспорт PDF через MS Word превысил таймаут ({pdf_exc}). "
+                    "Обновлённый .docx успешно сохранён."
+                )
+            except Exception as pdf_exc:  # noqa: BLE001
+                if timed_out.is_set():
+                    if not docx_committed:
+                        raise WordTimeoutError(
+                            f"MS Word превысил таймаут ({timeout:g} с) и был принудительно завершён."
+                        ) from pdf_exc
+                    warnings.append(
+                        f"Экспорт PDF через MS Word превысил таймаут ({timeout:g} с). "
+                        "Обновлённый .docx успешно сохранён."
+                    )
+                elif not docx_committed:
+                    raise
+                else:
+                    warnings.append(
+                        f"Не удалось экспортировать PDF через MS Word ({pdf_exc}). "
+                        "Обновлённый .docx успешно сохранён."
+                    )
+            finally:
+                if doc is not None and not timed_out.is_set():
+                    try:
+                        doc.Close(SaveChanges=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    doc = None
 
-        if timed_out.is_set():
+        if timed_out.is_set() and not docx_committed:
             raise WordTimeoutError(
                 f"MS Word превысил таймаут ({timeout:g} с) и был принудительно завершён."
             )
 
-        # Закрываем документ до атомарной замены исходного .docx
-        doc.Close(SaveChanges=False)
-        doc = None
+        if doc is not None and not timed_out.is_set():
+            doc.Close(SaveChanges=False)
+            doc = None
 
         if temp_work_copy is not None and temp_work_copy.is_file():
             os.replace(temp_work_copy, docx_abs)
             temp_work_copy = None
+            docx_committed = True
 
         return PostprocessResult(
             docx_path=docx_abs,
@@ -851,6 +916,8 @@ def postprocess_with_word(
             toc_updated=toc_updated,
             tables_split=tables_split,
             warnings=warnings,
+            docx_updated=docx_committed,
+            pdf_backend_used=pdf_backend_used,
         )
     except WordTimeoutError:
         raise
@@ -969,16 +1036,20 @@ def postprocess_docx(
         pdf_target = Path(pdf_output_dir).resolve() / f"{docx_abs.stem}.pdf"
 
     # Ветка 1: MS Word COM (постобработка и/или PDF)
+    word_result: PostprocessResult | None = None
     if want_word or (export_pdf and status.word_available and not status.libreoffice_available):
         if want_word:
             try:
-                return postprocess_with_word(
+                word_result = postprocess_with_word(
                     docx_abs,
                     options,
                     pdf_output_path=pdf_target if export_pdf else None,
                     timeout=word_timeout,
                     status_callback=status_callback,
                 )
+                if not export_pdf or word_result.pdf_path is not None:
+                    return word_result
+                warnings.extend(word_result.warnings)
             except WordTimeoutError as exc:
                 warnings.append(
                     f"Превышен таймаут MS Word ({exc}). "
@@ -1000,7 +1071,9 @@ def postprocess_docx(
                     timeout=word_timeout,
                     status_callback=status_callback,
                 )
-                return res
+                if res.pdf_path is not None:
+                    return res
+                warnings.extend(res.warnings)
             except WordTimeoutError as exc:
                 warnings.append(
                     f"Превышен таймаут экспорта PDF через MS Word ({exc})."
@@ -1008,7 +1081,7 @@ def postprocess_docx(
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"Не удалось экспортировать PDF через MS Word ({exc}).")
 
-    # Ветка 2: Fallback на LibreOffice для PDF
+    # Ветка 2: Fallback на LibreOffice для PDF (при наличии обновлённого .docx рендерим именно его)
     if export_pdf and pdf_output_dir is not None and status.libreoffice_path is not None:
         try:
             if status_callback:
@@ -1018,6 +1091,20 @@ def postprocess_docx(
                 Path(pdf_output_dir),
                 status.libreoffice_path,
             )
+            if word_result is not None and word_result.docx_updated:
+                warnings.append(
+                    "Предпросмотр PDF построен через LibreOffice поверх обновлённого .docx."
+                )
+                return PostprocessResult(
+                    docx_path=docx_abs,
+                    pdf_path=pdf_path,
+                    backend_used="word",
+                    toc_updated=word_result.toc_updated,
+                    tables_split=word_result.tables_split,
+                    warnings=warnings,
+                    docx_updated=True,
+                    pdf_backend_used="libreoffice",
+                )
             return PostprocessResult(
                 docx_path=docx_abs,
                 pdf_path=pdf_path,
@@ -1025,9 +1112,29 @@ def postprocess_docx(
                 toc_updated=False,
                 tables_split=0,
                 warnings=warnings,
+                docx_updated=False,
+                pdf_backend_used="libreoffice",
             )
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Экспорт PDF через LibreOffice не удался ({exc}).")
+
+    # Если Word успел обновить .docx, но PDF не удалось получить ни через Word, ни через LibreOffice
+    if word_result is not None and word_result.docx_updated:
+        if export_pdf and status.libreoffice_path is None:
+            warnings.append(
+                "Предпросмотр PDF недоступен: LibreOffice не найден. "
+                "Итоговый .docx обновлён и готов к открытию."
+            )
+        return PostprocessResult(
+            docx_path=docx_abs,
+            pdf_path=None,
+            backend_used="word",
+            toc_updated=word_result.toc_updated,
+            tables_split=word_result.tables_split,
+            warnings=warnings,
+            docx_updated=True,
+            pdf_backend_used="none",
+        )
 
     # Ветка 3: Автономный режим без офисных пакетов (или оба не сработали)
     return PostprocessResult(
@@ -1037,4 +1144,6 @@ def postprocess_docx(
         toc_updated=False,
         tables_split=0,
         warnings=warnings,
+        docx_updated=False,
+        pdf_backend_used="none",
     )

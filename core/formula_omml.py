@@ -669,6 +669,15 @@ def _conv_table(node, rows, parent, ctx) -> None:
             _conv_seq(_children(cell), e, ctx)
 
 
+_SAFE_XML_PARSER = etree.XMLParser(
+    resolve_entities=False,
+    no_network=True,
+    dtd_validation=False,
+    load_dtd=False,
+    huge_tree=False,
+)
+
+
 def latex_to_omml(
     latex: str, *, display: bool = False, size: int = DEFAULT_SIZE_HALF_POINTS
 ) -> etree._Element:
@@ -682,7 +691,7 @@ def latex_to_omml(
         raise FormulaConversionError("Пустая формула")
     try:
         mathml = _l2m.convert(source)
-        root = etree.fromstring(mathml.encode("utf-8"))
+        root = etree.fromstring(mathml.encode("utf-8"), parser=_SAFE_XML_PARSER)
     except FormulaConversionError:
         raise
     except Exception as exc:  # latex2mathml бросает разные исключения

@@ -49,7 +49,7 @@ from core.prompt_builder import (
     extract_report_context_for_abstract,
 )
 from ui.ai_settings_dialog import AISettingsDialog
-from ui.theme import set_badge_style
+from ui.theme import set_badge_style, theme_colors
 
 
 _SOURCE_FILES_FILTER = (
@@ -767,7 +767,9 @@ class PromptTab(QWidget):
                 f"Файлов: {len(self._attached_sources)} · {kb:.1f} КБ "
                 f"({res.total_chars} симв. > {DEFAULT_SOURCE_MAX_CHARS})"
             )
-            self.sources_summary_label.setStyleSheet("color: #FAD177; font-weight: 600;")
+            self.sources_summary_label.setStyleSheet(
+                f"color: {theme_colors()['text_warning']}; font-weight: 600;"
+            )
         else:
             self.sources_summary_label.setText(
                 f"Файлов: {len(self._attached_sources)} · {kb:.1f} КБ ({res.total_chars} симв.)"

@@ -330,13 +330,13 @@ def test_word_pid_watchdog_timeout_kills_only_spawned_pid_and_falls_back(
             self.Sections = type("S", (), {"Count": 0})()
 
         def Save(self) -> None:
-            # Имитируем порчу временной копии перед зависанием
+            # Имитируем порчу временной копии и зависание Word до завершения Save()
             Path(self.opened_path).write_bytes(b"CORRUPTED-WORK-COPY")
-
-        def SaveAs2(self, *_args, **_kwargs) -> None:
-            # Имитируем зависание Word на экспорте PDF до срабатывания watchdog
             unblock_hang.wait(timeout=3.0)
             raise RuntimeError("RPC_E_DISCONNECTED")
+
+        def SaveAs2(self, *_args, **_kwargs) -> None:
+            raise AssertionError("SaveAs2 не должен вызываться после сбоя Save()")
 
         def Close(self, SaveChanges: bool = False) -> None:
             pass

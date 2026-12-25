@@ -14,6 +14,8 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
+from core.security import UnsafeURLError, safe_urlopen
+
 Table = list[list[str]]
 
 
@@ -123,7 +125,7 @@ def build_google_sheets_export_url(url: str) -> str:
 
 def _default_fetch(url: str, timeout: float) -> tuple[bytes, str]:
     req = urllib.request.Request(url, headers={"User-Agent": "GostGUAP-Report/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+    with safe_urlopen(req, timeout=timeout, allow_local=False) as resp:
         return resp.read(), resp.headers.get("Content-Type", "")
 
 
@@ -139,6 +141,8 @@ def load_table_from_google_sheets(
     )
     try:
         data, ctype = (fetch or _default_fetch)(export_url, timeout)
+    except UnsafeURLError as exc:
+        raise TableImportError(f"Заблокирован небезопасный URL: {exc}") from exc
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403, 404):
             raise TableImportError(access_msg) from exc

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from PySide6.QtWidgets import QApplication
 
+from core.session_store import load_ui_settings
 from core.version import APP_NAME, APP_VERSION
 from ui.main_window import MainWindow
-from ui.theme import apply_dark_theme
+from ui.theme import apply_theme
 
 
 def create_application(
@@ -16,14 +18,16 @@ def create_application(
     *,
     enable_autosave_recovery_prompt: bool = False,
     confirm_on_close: bool = False,
+    theme: str | None = None,
 ) -> tuple[QApplication, MainWindow]:
-    """Инициализировать QApplication, тёмную тему и главное окно."""
+    """Инициализировать QApplication, тему оформления и главное окно."""
     app = QApplication.instance()
     if app is None:
         app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
-    apply_dark_theme(app)
+    chosen_theme = theme if theme is not None else str(load_ui_settings().get("theme", "dark"))
+    apply_theme(app, chosen_theme)
     window = MainWindow(
         enable_autosave_recovery_prompt=enable_autosave_recovery_prompt,
         confirm_on_close=confirm_on_close,
@@ -97,13 +101,15 @@ def run_smoke_check() -> int:
 def main() -> int:
     if "--smoke-test" in sys.argv[1:]:
         return run_smoke_check()
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
     app, window = create_application(
         sys.argv,
-        enable_autosave_recovery_prompt=True,
-        confirm_on_close=True,
+        enable_autosave_recovery_prompt=not is_offscreen,
+        confirm_on_close=not is_offscreen,
     )
     window.show()
-    window.maybe_prompt_autosave_recovery()
+    if not is_offscreen:
+        window.maybe_prompt_autosave_recovery()
     return app.exec()
 
 
