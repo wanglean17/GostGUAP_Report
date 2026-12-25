@@ -85,7 +85,7 @@ from core.office_backend import (
     postprocess_docx,
 )
 from core.parser import ParseResult, parse_markdown
-from core.paths import get_data_path
+from core.paths import get_asset_path, get_data_path
 from core.session_store import (
     DEFAULT_AUTOSAVE_DIR,
     DEFAULT_RECENT_PROJECTS_PATH,
@@ -151,15 +151,27 @@ _DROP_SUPPORTED_EXTS = (
 )
 
 
-def _create_app_icon() -> QIcon:
-    """Создать компактную иконку приложения (для окна и QSystemTrayIcon)."""
+def load_app_icon() -> QIcon:
+    """Загрузить фирменную иконку приложения из ``assets/icons/`` с резервным рендером."""
+    ico_path = get_asset_path("icons", "app_icon.ico")
+    if ico_path.is_file():
+        icon = QIcon(str(ico_path))
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+
+    svg_path = get_asset_path("icons", "app_icon.svg")
+    if svg_path.is_file():
+        icon = QIcon(str(svg_path))
+        if not icon.isNull():
+            return icon
+
     pix = QPixmap(32, 32)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#2F6FEB"))
+        painter.setBrush(QColor("#005AAA"))
         painter.drawRoundedRect(2, 2, 28, 28, 6, 6)
         painter.setPen(QColor("#FFFFFF"))
         font = QFont("Segoe UI", 15, QFont.Weight.Bold)
@@ -168,6 +180,9 @@ def _create_app_icon() -> QIcon:
     finally:
         painter.end()
     return QIcon(pix)
+
+
+_create_app_icon = load_app_icon
 
 
 @dataclass
@@ -3469,6 +3484,40 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(f"Проект загружен: {p.name}", 4000)
         return result.draft
+
+    def open_startup_project(
+        self,
+        path: Path | str,
+        *,
+        interactive: bool = True,
+    ) -> bool:
+        """Безопасно открыть проект ``.gostrep``, переданный аргументом командной строки."""
+        p = Path(path)
+        if not p.is_file():
+            msg = f"Файл проекта не найден: {p}"
+            self.statusBar().showMessage(msg, 6000)
+            if interactive:
+                QMessageBox.warning(self, "Файл проекта не найден", msg)
+            return False
+        try:
+            self.open_project_from(p)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"Не удалось открыть проект «{p.name}»: {exc}"
+            self.statusBar().showMessage(msg, 6000)
+            if interactive:
+                QMessageBox.warning(self, "Ошибка открытия проекта", msg)
+            return False
+        if interactive and self._last_io_warnings:
+            details = "\n".join(f"• {w}" for w in self._last_io_warnings[:15])
+            if len(self._last_io_warnings) > 15:
+                details += f"\n… и ещё {len(self._last_io_warnings) - 15}"
+            QMessageBox.warning(
+                self,
+                "Недостающие файлы в проекте",
+                "Проект открыт, но часть прикреплённых файлов не найдена:\n\n"
+                + details,
+            )
+        return True
 
     def _on_save_project(self) -> None:
         default_name = str(self._project_path) if self._project_path else f"report{PROJECT_EXTENSION}"

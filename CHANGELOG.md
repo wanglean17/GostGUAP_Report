@@ -2,6 +2,34 @@
 
 Все заметные изменения проекта **GostGUAP Report** документируются в этом файле.
 
+## [2.1.0] - 2026-12-26
+
+### Добавлено
+- **Фирменная иконка и Windows-инсталлятор (Inno Setup)** (`assets/icons/`, `installer/GostGUAP_Report.iss`, `main.py`, `ui/main_window.py`):
+  - Созданы векторные иконки `assets/icons/app_icon.svg` и `assets/icons/gostrep_file.svg` в фирменной палитре ГУАП (`#005AAA`, `#00B8EE`) и мультиразмерные `.ico` (`16×16`..`256×256`), подключённые в `QApplication`, `MainWindow`, `PyInstaller` (`--icon`) и `SetCurrentProcessExplicitAppUserModelID("GostGUAP.Report.Desktop")`.
+  - Поддержка открытия `.gostrep` через аргумент командной строки (`GostGUAP_Report.exe "path\to\project.gostrep"`, включая пробелы и кириллицу, обновление «Недавних проектов» и безопасную обработку отсутствующих/повреждённых файлов) и Drag&Drop на главное окно.
+  - Скрипт `installer/GostGUAP_Report.iss` (`PrivilegesRequired=lowest`, установка в `%LOCALAPPDATA%\Programs\GostGUAP Report`, русская и английская локализации, ярлыки в меню «Пуск» / на рабочем столе, регистрация ассоциации `.gostrep` в `HKCU\Software\Classes` с сохранением пользовательской `data\`).
+- **Прозрачность релизов и митигация SmartScreen** (`build_exe.ps1`, `.github/workflows/release.yml`, `README.md`):
+  - Автоматическая генерация `dist/SHA256SUMS.txt` (UTF-8 без BOM) для всех релизных артефактов.
+  - Расширен `.github/workflows/release.yml`: сборка и публикация всех 3 артефактов (`.zip`, `Setup.exe`, `SHA256SUMS.txt`).
+  - В `README.md` добавлен раздел «Безопасность и Windows SmartScreen» с инструкциями по `Get-FileHash`, сборке из исходников через GitHub Actions, VirusTotal, отправке False Positive в Microsoft Security Intelligence и планом подписи кода через SignPath Foundation.
+- **Промт-конвейер 2.0, стартовый шаблон и шпаргалка ГОСТ** (этап 2.1-3 — `core/prompt_pipeline.py`, `core/project_starter.py`, `core/gost_cheatsheet.py`, `ui/cheatsheet_dialog.py`, `ui/prompt_tab.py`):
+  - Пошаговый конвейер генерации отчёта с handoff-контекстом и точечной заменой разделов в редакторе Markdown.
+  - Мастер создания стартового шаблона структуры проекта под выбранный тип работы.
+  - Встроенная офлайн-шпаргалка по требованиям ГОСТ 7.32-2017 и правилам ГУАП.
+- **Перекрёстные ссылки, библиография по URL/DOI и синхронизация исходников** (этап 2.1-2 — `core/cross_refs.py`, `core/bibliography.py`, `core/project_sync.py`, `ui/tree_dialog.py`, `ui/bibliography_dialog.py`):
+  - Распознавание, валидация и автосинхронизация перекрёстных ссылок на рисунки, таблицы, листинги, формулы и приложения.
+  - Опциональное автозаполнение библиографических записей по URL и DOI.
+  - Автосинхронизация прикреплённых файлов исходного кода с проектом и диалог генерации дерева каталогов.
+- **Безопасность, автосохранение и светлая тема** (этап 2.1-1 — `core/security.py`, `core/session_store.py`, `core/office_backend.py`, `ui/theme.py`):
+  - Централизованный модуль безопасности (защита от path traversal, ZIP-бомб, SSRF и небезопасного XML).
+  - Автоматический fallback рендеринга PDF с MS Word COM на LibreOffice.
+  - Автосохранение черновиков с восстановлением после сбоя, меню «Недавние проекты» и переключение тёмной / светлой темы оформления (с набором светлых SVG-иконок).
+
+### Изменено
+- **Безопасная оптимизация веса дистрибутива (`build_exe.ps1`)**: исключены неиспользуемые модули PySide6 (`QtNetwork`, `QtQml`, `QtQuick`, `QtPdf`, `QtOpenGL`, `QtWebEngine`, `QtMultimedia`, `Qt3D`, др.), `opengl32sw.dll`, неиспользуемые языки `PySide6/translations` (оставлены `ru` и `en`), FFmpeg video DLL из OpenCV (`cv2.pyd` для `pdf2docx` полностью сохранён), `PIL._avif` и `matplotlib/sample_data`.
+- `APP_VERSION` повышен до `"2.1.0"`, расширена автоочистка Qt-ресурсов в `tests/conftest.py` и добавлены комплексные автотесты для всех подсистем `2.1-1`..`2.1-4`.
+
 ## [2.0.3] - 2026-12-24
 
 ### Исправлено

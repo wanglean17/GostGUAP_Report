@@ -348,7 +348,7 @@ def test_no_pyside6_imports_in_core() -> None:
 
 
 def test_app_version_is_1_3_0_and_presets_complete() -> None:
-    assert APP_VERSION == "2.0.3"
+    assert APP_VERSION == "2.1.0"
     keys = {p.key for p in AI_PROVIDER_PRESETS}
     assert {"gemini", "openai", "deepseek", "qwen", "kimi", "grok", "openrouter", "local", "custom"} <= keys
 

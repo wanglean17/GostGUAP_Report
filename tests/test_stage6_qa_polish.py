@@ -21,7 +21,7 @@ from core.version import APP_VERSION
 
 
 def test_app_version_203() -> None:
-    assert APP_VERSION == "2.0.3"
+    assert APP_VERSION == "2.1.0"
 
 
 def test_parser_has_no_utf8_bom_and_parses_cleanly() -> None:
