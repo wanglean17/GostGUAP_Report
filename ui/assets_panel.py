@@ -38,6 +38,7 @@ from core.project_io import (
     compute_file_hash,
     refresh_assets_from_disk,
 )
+from core.project_sync import ProjectSyncSummary, sync_project_code_slots
 from core.tables_import import (
     Table,
     TableImportError,
@@ -50,6 +51,7 @@ from ui.chart_dialog import ChartBuilderDialog
 from ui.flowchart_dialog import FlowchartDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style, theme_colors
+from ui.tree_dialog import DirectoryTreeDialog
 
 IMPORTED_TABLES_DIR = get_data_path("imported_tables")
 _CLIPBOARD_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
@@ -914,6 +916,8 @@ class AssetsPanel(QWidget):
     status_message = Signal(str)
     insert_figure_placeholder_requested = Signal(str, str)  # (caption, png_path)
     insert_flowchart_block_requested = Signal(str, str)  # (gost_flow_code, caption)
+    source_project_dir_changed = Signal(str)
+    insert_markdown_requested = Signal(str, str)  # (markdown_snippet, status_msg)
 
     def __init__(
         self,
@@ -930,6 +934,7 @@ class AssetsPanel(QWidget):
         self._active_slot_id: str | None = None
         self._file_hashes: dict[str, str] = {}
         self._current_doc: ReportDocument | None = None
+        self._source_project_dir: str = ""
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -984,6 +989,42 @@ class AssetsPanel(QWidget):
 
         root.addLayout(header_top)
         root.addLayout(header_actions)
+
+        project_row = QHBoxLayout()
+        project_row.setSpacing(6)
+        self.project_dir_label = QLabel("Проект кода: не выбран")
+        self.project_dir_label.setObjectName("MutedLabel")
+        self.project_dir_label.setWordWrap(False)
+        self.pick_project_dir_btn = QPushButton("Папка проекта...")
+        self.pick_project_dir_btn.setToolTip(
+            "Привязать корневую папку исходного проекта / Git-репозитория для переносимых "
+            "относительных путей, синхронизации кода и генерации дерева каталогов."
+        )
+        self.pick_project_dir_btn.clicked.connect(self.choose_source_project_dir)
+
+        self.sync_project_btn = QPushButton("Синхронизировать с проектом")
+        self.sync_project_btn.setToolTip(
+            "Обновить привязанные файлы кода из папки проекта, автопривязать пустые кодовые слоты "
+            "и проверить границы срезов :start-end."
+        )
+        self.sync_project_btn.clicked.connect(self.sync_with_project)
+
+        self.insert_tree_btn = QPushButton("Вставить дерево каталогов")
+        self.insert_tree_btn.setToolTip(
+            "Сгенерировать дерево каталогов проекта (с учётом .gitignore) и вставить как ГОСТ-листинг."
+        )
+        self.insert_tree_btn.clicked.connect(self.open_directory_tree_dialog)
+
+        project_row.addWidget(self.project_dir_label, 1)
+        project_row.addWidget(self.pick_project_dir_btn)
+        project_row.addWidget(self.sync_project_btn)
+        project_row.addWidget(self.insert_tree_btn)
+        root.addLayout(project_row)
+
+        self.sync_summary_label = QLabel("")
+        self.sync_summary_label.setWordWrap(True)
+        self.sync_summary_label.setVisible(False)
+        root.addWidget(self.sync_summary_label)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
@@ -1171,6 +1212,136 @@ class AssetsPanel(QWidget):
         if summary.updated > 0:
             self.assets_changed.emit()
         return summary
+
+    # ------------------------------------------------------------------
+    # B4: Синхронизация с папкой проекта / Git-репозиторием и дерево
+    # ------------------------------------------------------------------
+
+    def source_project_dir(self) -> str:
+        return self._source_project_dir
+
+    def set_source_project_dir(self, path: str, *, emit_signal: bool = False) -> None:
+        clean = (path or "").strip()
+        self._source_project_dir = clean
+        if not clean:
+            self.project_dir_label.setText("Проект кода: не выбран")
+            self.project_dir_label.setToolTip("")
+        else:
+            p = Path(clean)
+            if p.is_dir():
+                self.project_dir_label.setText(f"Проект кода: {p.name}")
+                self.project_dir_label.setToolTip(str(p))
+            else:
+                self.project_dir_label.setText(f"Проект кода (не найден): {p.name or clean}")
+                self.project_dir_label.setToolTip(f"Папка не найдена на этом ПК: {clean}")
+        if emit_signal:
+            self.source_project_dir_changed.emit(clean)
+
+    def choose_source_project_dir(self) -> str | None:
+        start = self._source_project_dir if (self._source_project_dir and Path(self._source_project_dir).is_dir()) else ""
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Выберите корневую папку кодового проекта",
+            start,
+        )
+        if not chosen:
+            return None
+        resolved = str(Path(chosen).resolve())
+        self.set_source_project_dir(resolved, emit_signal=True)
+        self.status_message.emit(f"Привязана папка проекта: {resolved}")
+        return resolved
+
+    def _ensure_valid_project_dir(self) -> Path | None:
+        if self._source_project_dir:
+            p = Path(self._source_project_dir)
+            if p.is_dir():
+                return p.resolve()
+        # Мягкое предложение выбрать папку, если не задана или переехала на другой ПК
+        chosen = self.choose_source_project_dir()
+        if chosen and Path(chosen).is_dir():
+            return Path(chosen).resolve()
+        self.sync_summary_label.setText("Папка проекта не выбрана или недоступна на диске.")
+        self.sync_summary_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
+        self.sync_summary_label.setVisible(True)
+        return None
+
+    def sync_with_project(self, *, prompt_if_missing: bool = True) -> ProjectSyncSummary | None:
+        """Синхронизировать кодовые слоты с привязанной папкой проекта."""
+        if self._current_doc is None:
+            msg = "Сначала разберите текст отчёта на вкладке «Текст отчёта»."
+            self.sync_summary_label.setText(msg)
+            self.sync_summary_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
+            self.sync_summary_label.setVisible(True)
+            self.status_message.emit(msg)
+            return None
+
+        if prompt_if_missing:
+            root_path = self._ensure_valid_project_dir()
+        else:
+            root_path = Path(self._source_project_dir).resolve() if (
+                self._source_project_dir and Path(self._source_project_dir).is_dir()
+            ) else None
+        if root_path is None:
+            return None
+
+        new_assets, new_sources, summary = sync_project_code_slots(
+            self._current_doc,
+            root_path,
+            self.get_assets(),
+            self.get_asset_sources(),
+            file_hashes=self._file_hashes,
+            auto_bind_empty=True,
+        )
+        for slot_id in summary.updated_slots:
+            card = self._cards.get(slot_id)
+            if card is None:
+                continue
+            card.set_files(
+                new_assets.get(slot_id, []),
+                sources=new_sources.get(slot_id),
+                emit_signal=False,
+            )
+            card.reload_preview()
+        # Сохраняем обновлённые переносимые пути даже если содержимое файла не менялось
+        for slot_id, srcs in new_sources.items():
+            card = self._cards.get(slot_id)
+            if card is not None and slot_id not in summary.updated_slots:
+                card.set_files(
+                    new_assets.get(slot_id, card.files()),
+                    sources=srcs,
+                    emit_signal=False,
+                )
+
+        self._update_summary()
+        summary_text = summary.format_summary()
+        if summary.slice_warnings:
+            summary_text += "\n" + "\n".join(f"⚠ {w}" for w in summary.slice_warnings)
+            self.sync_summary_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
+        elif summary.missing:
+            self.sync_summary_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
+        else:
+            self.sync_summary_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
+        self.sync_summary_label.setText(summary_text)
+        self.sync_summary_label.setVisible(True)
+        self.status_message.emit(summary.format_summary())
+        if summary.updated > 0 or summary.auto_bound > 0:
+            self.assets_changed.emit()
+        return summary
+
+    def open_directory_tree_dialog(self) -> str | None:
+        root_path = self._ensure_valid_project_dir()
+        if root_path is None:
+            return None
+        dlg = DirectoryTreeDialog(root_path, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        snippet = dlg.result_markdown()
+        if snippet:
+            self.insert_markdown_requested.emit(
+                snippet,
+                f"Дерево каталогов «{root_path.name}» вставлено во вкладку 2",
+            )
+        return snippet or None
 
     def _update_summary(self) -> None:
         total = len(self._cards)

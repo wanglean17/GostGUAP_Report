@@ -849,6 +849,12 @@ class MainWindow(QMainWindow):
         self.assets_panel.insert_flowchart_block_requested.connect(
             self._on_insert_flowchart_block
         )
+        self.assets_panel.source_project_dir_changed.connect(
+            lambda _path: self.set_dirty(True)
+        )
+        self.assets_panel.insert_markdown_requested.connect(
+            self._on_insert_markdown_snippet
+        )
         return self.assets_panel
 
     def _build_export_tab(self) -> QWidget:
@@ -1943,6 +1949,18 @@ class MainWindow(QMainWindow):
             5000,
         )
 
+    def _on_insert_markdown_snippet(self, snippet: str, status_msg: str) -> None:
+        """Вставить готовый Markdown-фрагмент (например, дерево каталогов) во вкладку 2."""
+        cur_text = self.markdown_edit.toPlainText().rstrip()
+        clean = snippet.strip()
+        new_text = f"{cur_text}\n\n{clean}\n" if cur_text else f"{clean}\n"
+        self.markdown_edit.setPlainText(new_text)
+        self.parse_current_markdown()
+        self.tabs.setCurrentIndex(1)
+        self.set_dirty(True)
+        if status_msg:
+            self.statusBar().showMessage(status_msg, 5000)
+
     def _on_clear_markdown(self) -> None:
         self.markdown_edit.clear()
         self._parse_result = None
@@ -2789,6 +2807,7 @@ class MainWindow(QMainWindow):
             profile_overrides=dict(opts.profile_overrides),
             doc_type=self._doc_type,
             extra_meta=extra_meta,
+            source_project_dir=self.assets_panel.source_project_dir(),
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -2834,6 +2853,7 @@ class MainWindow(QMainWindow):
             self.title_form.set_title_data(draft.title)
             self.title_form.set_extra_meta(self._extra_meta)
             self.title_form.set_doc_type(self._doc_type)
+            self.assets_panel.set_source_project_dir(draft.source_project_dir or "", emit_signal=False)
             self.set_report_options(draft.options)
             if hasattr(self, "prompt_tab"):
                 extra = parse_extra_meta(self._extra_meta)

@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -26,8 +27,11 @@ from PySide6.QtWidgets import (
 
 from core.bibliography import (
     SOURCE_TYPES,
+    BibliographyFetchError,
+    FetchedSourceMetadata,
     FieldSpec,
     check_bibliography_consistency,
+    fetch_url_or_doi_metadata,
     format_bibliography_entry,
     get_source_type_spec,
     parse_bibliography_section,
@@ -36,6 +40,28 @@ from core.bibliography import (
     validate_source_fields,
 )
 from ui.theme import set_badge_style, theme_colors
+
+
+class _BibFetchWorker(QThread):
+    """Фоновый поток загрузки метаданных библиографии по URL/DOI (строго по клику)."""
+
+    fetched = Signal(object)  # FetchedSourceMetadata
+    failed = Signal(str)
+
+    def __init__(self, query: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._query = query
+
+    def run(self) -> None:
+        try:
+            meta = fetch_url_or_doi_metadata(self._query)
+        except BibliographyFetchError as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # pragma: no cover - защитный перехват
+            self.failed.emit(f"Непредвиденная ошибка загрузки: {exc}")
+            return
+        self.fetched.emit(meta)
 
 
 class BibliographyDialog(QDialog):
@@ -69,6 +95,7 @@ class BibliographyDialog(QDialog):
         self._current_type_id: str = SOURCE_TYPES[0].type_id
         self._current_subtype_id: str = ""
         self._syncing_list = False
+        self._fetch_worker: _BibFetchWorker | None = None
 
         self._build_ui()
         self.load_from_markdown(self._working_markdown)
@@ -156,6 +183,26 @@ class BibliographyDialog(QDialog):
         right_layout = QVBoxLayout(right_group)
         right_layout.setContentsMargins(10, 12, 10, 10)
         right_layout.setSpacing(8)
+
+        fetch_row = QHBoxLayout()
+        fetch_row.setSpacing(6)
+        self.fetch_url_input = QLineEdit()
+        self.fetch_url_input.setPlaceholderText("URL (https://...) или DOI (10.xxxx/...)")
+        self.fetch_url_input.returnPressed.connect(self.fetch_metadata_from_input)
+        self.fetch_url_btn = QPushButton("Заполнить по URL / DOI")
+        self.fetch_url_btn.setToolTip(
+            "Разово загрузить метаданные источника (Crossref API для DOI или HTML-заголовки для URL). "
+            "Запрос выполняется только по нажатию этой кнопки."
+        )
+        self.fetch_url_btn.clicked.connect(self.fetch_metadata_from_input)
+        fetch_row.addWidget(self.fetch_url_input, 1)
+        fetch_row.addWidget(self.fetch_url_btn)
+        right_layout.addLayout(fetch_row)
+
+        self.fetch_status_label = QLabel("")
+        self.fetch_status_label.setWordWrap(True)
+        self.fetch_status_label.setVisible(False)
+        right_layout.addWidget(self.fetch_status_label)
 
         type_row = QHBoxLayout()
         type_row.setSpacing(8)
@@ -559,6 +606,88 @@ class BibliographyDialog(QDialog):
                 clipboard.setText(entry)
             self.validation_label.setText("✓ Строка скопирована в буфер обмена.")
             self.validation_label.setStyleSheet(f"color: {theme_colors()['text_info']};")
+
+    # ------------------------------------------------------------------
+    # Автозаполнение по URL / DOI (строго по явному клику)
+    # ------------------------------------------------------------------
+
+    def fetch_metadata_from_input(self) -> None:
+        query = self.fetch_url_input.text().strip()
+        if not query:
+            self.fetch_status_label.setText("Введите URL (http/https) или DOI (10.xxxx/...).")
+            self.fetch_status_label.setStyleSheet(f"color: {theme_colors()['text_warning']};")
+            self.fetch_status_label.setVisible(True)
+            return
+        if self._fetch_worker is not None and self._fetch_worker.isRunning():
+            return
+
+        self.fetch_url_btn.setEnabled(False)
+        self.fetch_url_btn.setText("Загрузка…")
+        self.fetch_status_label.setText("Загружаю метаданные источника…")
+        self.fetch_status_label.setStyleSheet(f"color: {theme_colors()['text_info']};")
+        self.fetch_status_label.setVisible(True)
+
+        worker = _BibFetchWorker(query, parent=self)
+        worker.fetched.connect(self._on_fetch_succeeded)
+        worker.failed.connect(self._on_fetch_failed)
+        worker.finished.connect(self._on_fetch_finished)
+        self._fetch_worker = worker
+        worker.start()
+
+    def _on_fetch_succeeded(self, meta: FetchedSourceMetadata) -> None:
+        self.apply_fetched_metadata(meta)
+        if meta.resolved_from == "url->crossref":
+            msg = f"✓ Заполнено по Crossref (на странице найден DOI: {meta.doi}). Проверьте поля перед добавлением."
+        elif meta.resolved_from == "crossref":
+            msg = f"✓ Заполнено по Crossref (DOI: {meta.doi}). Проверьте поля перед добавлением."
+        else:
+            msg = "✓ Заполнено по метаданным страницы (URL). Проверьте поля перед добавлением."
+        self.fetch_status_label.setText(msg)
+        self.fetch_status_label.setStyleSheet(f"color: {theme_colors()['text_ok']};")
+        self.fetch_status_label.setVisible(True)
+
+    def _on_fetch_failed(self, message: str) -> None:
+        self.fetch_status_label.setText(f"✗ {message}")
+        self.fetch_status_label.setStyleSheet(f"color: {theme_colors()['text_error']};")
+        self.fetch_status_label.setVisible(True)
+
+    def _on_fetch_finished(self) -> None:
+        self.fetch_url_btn.setEnabled(True)
+        self.fetch_url_btn.setText("Заполнить по URL / DOI")
+        self._fetch_worker = None
+
+    def apply_fetched_metadata(self, meta: FetchedSourceMetadata) -> None:
+        """Переключить тип/подтип источника и заполнить поля формы из ``meta``."""
+        type_idx = self.type_combo.findData(meta.source_type)
+        if type_idx >= 0:
+            self.type_combo.blockSignals(True)
+            try:
+                self.type_combo.setCurrentIndex(type_idx)
+            finally:
+                self.type_combo.blockSignals(False)
+            self._current_type_id = meta.source_type
+            self._current_subtype_id = ""
+            self._rebuild_form()
+
+        if meta.subtype:
+            sub_idx = self.subtype_combo.findData(meta.subtype)
+            if sub_idx >= 0:
+                self.subtype_combo.blockSignals(True)
+                try:
+                    self.subtype_combo.setCurrentIndex(sub_idx)
+                finally:
+                    self.subtype_combo.blockSignals(False)
+                self._current_subtype_id = meta.subtype
+                self._rebuild_fields_only(preserve_values=False)
+
+        for key, value in meta.fields.items():
+            self.set_field_value(key, value)
+        self._update_preview()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._fetch_worker is not None and self._fetch_worker.isRunning():
+            self._fetch_worker.wait(1500)
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     # Применение изменений в отчёт

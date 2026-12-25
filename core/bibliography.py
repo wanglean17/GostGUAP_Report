@@ -8,9 +8,19 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from datetime import date
+import html
+from html.parser import HTMLParser
+import json
+import re
+from typing import Any, Callable, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from core.security import UnsafeURLError, safe_urlopen
+from core.version import APP_VERSION
 
 # --------------------------------------------------------------------------
 # Константы и справочники
@@ -528,6 +538,7 @@ SOURCE_TYPES: tuple[SourceTypeSpec, ...] = (
             FieldSpec("publisher", "Издательство", "Издательский сервис"),
             FieldSpec("year", "Год", "2024", required=True),
             FieldSpec("pages", "Страниц", "320"),
+            FieldSpec("doi", "DOI (опц.)", "10.1000/xyz123"),
         ),
     ),
     SourceTypeSpec(
@@ -543,6 +554,7 @@ SOURCE_TYPES: tuple[SourceTypeSpec, ...] = (
             FieldSpec("publisher", "Издательство (опц.)", ""),
             FieldSpec("year", "Год", "2020", required=True),
             FieldSpec("pages", "Страниц (опц.)", "120"),
+            FieldSpec("doi", "DOI (опц.)", "10.1000/xyz123"),
         ),
     ),
     SourceTypeSpec(
@@ -603,6 +615,7 @@ SOURCE_TYPES: tuple[SourceTypeSpec, ...] = (
             FieldSpec("number", "Номер журнала (№)", "12", subtypes=("journal",)),
             FieldSpec("date", "Дата выхода газеты", "25 апреля", subtypes=("newspaper",)),
             FieldSpec("page_range", "Диапазон страниц", "11–16", subtypes=("journal", "collection", "untitled_collection", "collected_works")),
+            FieldSpec("doi", "DOI (опц.)", "10.1000/xyz123"),
         ),
     ),
     SourceTypeSpec(
@@ -718,6 +731,7 @@ SOURCE_TYPES: tuple[SourceTypeSpec, ...] = (
             FieldSpec("city", "Город", "Санкт-Петербург"),
             FieldSpec("year", "Год", "2024", required=True),
             FieldSpec("page_range", "Диапазон страниц (опц.)", "45–49"),
+            FieldSpec("doi", "DOI (опц.)", "10.1000/xyz123"),
         ),
     ),
     SourceTypeSpec(
@@ -812,6 +826,7 @@ SOURCE_TYPES: tuple[SourceTypeSpec, ...] = (
             FieldSpec("number", "Issue (No.)", "4", subtypes=("article",)),
             FieldSpec("pages", "Total pages", "165", subtypes=("book",)),
             FieldSpec("page_range", "Page range", "10–18", subtypes=("article",)),
+            FieldSpec("doi", "DOI (опц.)", "10.1000/xyz123"),
         ),
     ),
 )
@@ -930,6 +945,20 @@ def format_bibliography_entry(source_type: str, data: dict[str, Any]) -> str:
     raise ValueError(f"Неподдерживаемый тип источника: {source_type!r}")
 
 
+def _append_doi(entry: str, raw_doi: Any) -> str:
+    """Добавить ``DOI: <doi>.`` в конец записи, если поле DOI заполнено."""
+    doi = _clean_text(raw_doi)
+    if not doi or not entry:
+        return entry
+    norm = extract_doi(doi) or doi.strip().rstrip(".")
+    base = entry.rstrip()
+    if f"doi: {norm}".lower() in base.lower():
+        return base
+    if not base.endswith("."):
+        base += "."
+    return f"{base} DOI: {norm}."
+
+
 def _fmt_book_author(d: dict[str, Any]) -> str:
     heading, resp_authors = format_authors(d.get("authors"))
     title_part = _ensure_title_with_subtitle(d.get("title", ""), d.get("subtitle", ""))
@@ -950,7 +979,7 @@ def _fmt_book_author(d: dict[str, Any]) -> str:
     first_area = f"{head} / {resp}" if (head and resp) else (head or resp)
     pub_area = _build_city_pub_year(d.get("city", ""), d.get("publisher", ""), d.get("year", ""))
     pages_area = _normalize_pages(d.get("pages", ""))
-    return _finish_entry([first_area, pub_area, pages_area])
+    return _append_doi(_finish_entry([first_area, pub_area, pages_area]), d.get("doi"))
 
 
 def _fmt_book_no_author(d: dict[str, Any]) -> str:
@@ -959,7 +988,7 @@ def _fmt_book_no_author(d: dict[str, Any]) -> str:
     first_area = f"{title_part} / {org}" if (title_part and org) else (title_part or org)
     pub_area = _build_city_pub_year(d.get("city", ""), d.get("publisher", ""), d.get("year", ""))
     pages_area = _normalize_pages(d.get("pages", ""))
-    return _finish_entry([first_area, pub_area, pages_area])
+    return _append_doi(_finish_entry([first_area, pub_area, pages_area]), d.get("doi"))
 
 
 def _fmt_book_translated(d: dict[str, Any]) -> str:
@@ -1077,8 +1106,8 @@ def _fmt_part_document(d: dict[str, Any], subtype: str) -> str:
         right = _finish_entry([container, year, num_area, page_range])
 
     if left and right:
-        return f"{left} // {right}"
-    return left or right
+        return _append_doi(f"{left} // {right}", d.get("doi"))
+    return _append_doi(left or right, d.get("doi"))
 
 
 def _fmt_patent(d: dict[str, Any], subtype: str) -> str:
@@ -1237,8 +1266,8 @@ def _fmt_conference(d: dict[str, Any]) -> str:
     page_range = _normalize_page_range(d.get("page_range", ""))
     right = _finish_entry([c_head, pub_area, page_range])
     if left and right:
-        return f"{left} // {right}"
-    return left or right
+        return _append_doi(f"{left} // {right}", d.get("doi"))
+    return _append_doi(left or right, d.get("doi"))
 
 
 def _fmt_electronic(d: dict[str, Any], subtype: str) -> str:
@@ -1349,7 +1378,7 @@ def _fmt_foreign(d: dict[str, Any], subtype: str) -> str:
         if num:
             num_parts.append(f"No. {num}")
         right = _finish_entry([container, yr, ". ".join(num_parts), pr])
-        return f"{left} // {right}" if (left and right) else (left or right)
+        return _append_doi(f"{left} // {right}" if (left and right) else (left or right), d.get("doi"))
 
     pub_area = _build_city_pub_year(
         d.get("city", ""),
@@ -1358,7 +1387,7 @@ def _fmt_foreign(d: dict[str, Any], subtype: str) -> str:
         foreign=True,
     )
     pages_area = _normalize_pages(d.get("pages", ""), foreign=True)
-    return _finish_entry([left, pub_area, pages_area])
+    return _append_doi(_finish_entry([left, pub_area, pages_area]), d.get("doi"))
 
 
 # --------------------------------------------------------------------------
@@ -1857,3 +1886,499 @@ def upsert_bibliography_section(markdown_text: str, entries: Sequence[str]) -> s
     if not base:
         return block + "\n"
     return f"{base}\n\n{block}\n"
+
+
+# --------------------------------------------------------------------------
+# Автозаполнение метаданных по DOI (Crossref) и URL (HTML meta) — строго по клику
+# --------------------------------------------------------------------------
+
+DEFAULT_FETCH_TIMEOUT_S = 12.0
+DEFAULT_FETCH_MAX_BYTES = 2 * 1024 * 1024  # 2 МБ
+
+_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>\]}]+)", re.IGNORECASE)
+_CYRILLIC_CHECK_RE = re.compile(r"[А-ЯЁа-яё]")
+_YEAR_4D_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_CHARSET_HEADER_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9_\-]+)", re.IGNORECASE)
+_CHARSET_META_RE = re.compile(
+    rb"<meta[^>]+charset\s*=\s*['\"]?([A-Za-z0-9_\-]+)",
+    re.IGNORECASE,
+)
+
+
+class BibliographyFetchError(Exception):
+    """Ошибка загрузки или разбора библиографических метаданных по URL / DOI."""
+
+
+@dataclass
+class FetchedSourceMetadata:
+    """Нормализованные метаданные источника для подстановки в форму конструктора."""
+
+    source_type: str
+    subtype: str = ""
+    fields: dict[str, str] = field(default_factory=dict)
+    resolved_from: str = ""  # "crossref" | "url" | "url->crossref"
+    doi: str = ""
+    url: str = ""
+
+
+def extract_doi(raw: str) -> str:
+    """Извлечь чистый DOI из строки ``10.xxxx/...``, ``doi:...`` или ``https://doi.org/...``."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^(?:doi\s*:\s*)", "", text, flags=re.IGNORECASE).strip()
+    if re.match(r"^https?://(?:dx\.)?doi\.org/", text, re.IGNORECASE):
+        text = urllib.parse.unquote(re.sub(r"^https?://(?:dx\.)?doi\.org/", "", text, flags=re.IGNORECASE))
+    m = _DOI_RE.search(text)
+    if not m:
+        return ""
+    doi = m.group(1).rstrip(".,;:)]}>")
+    return doi
+
+
+def _has_cyrillic(*parts: str) -> bool:
+    return any(_CYRILLIC_CHECK_RE.search(p or "") for p in parts)
+
+
+def _format_crossref_authors(raw_authors: Any, *, foreign: bool) -> str:
+    if not isinstance(raw_authors, list):
+        return ""
+    out: list[str] = []
+    for item in raw_authors:
+        if not isinstance(item, dict):
+            continue
+        family = str(item.get("family") or "").strip()
+        given = str(item.get("given") or "").strip()
+        if not family and not given:
+            name = str(item.get("name") or "").strip()
+            if name:
+                out.append(name)
+            continue
+        if given:
+            parts = [p for p in re.split(r"[\s.]+", given) if p]
+            initials = " ".join(f"{p[0].upper()}." for p in parts if p)
+            out.append(f"{family} {initials}".strip())
+        else:
+            out.append(family)
+    return "\n".join(out)
+
+
+def _extract_crossref_year(msg: dict[str, Any]) -> str:
+    for key in ("published-print", "published-online", "issued", "created"):
+        block = msg.get(key)
+        if not isinstance(block, dict):
+            continue
+        date_parts = block.get("date-parts")
+        if isinstance(date_parts, list) and date_parts and isinstance(date_parts[0], list) and date_parts[0]:
+            yr = str(date_parts[0][0]).strip()
+            if re.fullmatch(r"\d{4}", yr):
+                return yr
+    return ""
+
+
+def parse_crossref_message(
+    msg: dict[str, Any],
+    *,
+    doi_fallback: str = "",
+) -> FetchedSourceMetadata:
+    """Преобразовать ``message`` из Crossref REST API в категорию ГОСТ Р 7.0.100-2018."""
+    if not isinstance(msg, dict):
+        raise BibliographyFetchError("Некорректный формат ответа Crossref API.")
+
+    titles = msg.get("title") or []
+    title = html.unescape(str(titles[0]).strip()) if isinstance(titles, list) and titles else ""
+    if not title:
+        raise BibliographyFetchError("В ответе Crossref отсутствует название публикации.")
+
+    containers = msg.get("container-title") or []
+    container = html.unescape(str(containers[0]).strip()) if isinstance(containers, list) and containers else ""
+
+    raw_authors = msg.get("author") or []
+    authors_preview = " ".join(
+        f"{a.get('family', '')} {a.get('given', '')}"
+        for a in raw_authors
+        if isinstance(a, dict)
+    )
+    is_ru = _has_cyrillic(title, container, authors_preview)
+    authors_str = _format_crossref_authors(raw_authors, foreign=not is_ru)
+
+    doi = extract_doi(str(msg.get("DOI") or doi_fallback or "")) or (doi_fallback or "").strip()
+    year = _extract_crossref_year(msg)
+    volume = str(msg.get("volume") or "").strip()
+    issue = str(msg.get("issue") or "").strip()
+    page_raw = str(msg.get("page") or "").strip()
+    page_range = re.sub(r"\s*-\s*", "–", page_raw) if page_raw else ""
+    publisher = html.unescape(str(msg.get("publisher") or "").strip())
+    location = html.unescape(str(msg.get("publisher-location") or "").strip())
+    city = location.split(",", 1)[0].strip() if location else ""
+    cr_type = str(msg.get("type") or "").strip().lower()
+
+    fields: dict[str, str] = {}
+    if authors_str:
+        fields["authors"] = authors_str
+    fields["title"] = title
+    if year:
+        fields["year"] = year
+    if doi:
+        fields["doi"] = doi
+
+    if is_ru:
+        if cr_type == "proceedings-article":
+            source_type = "conference"
+            subtype = ""
+            if container:
+                fields["conf_title"] = container
+            if city:
+                fields["city"] = city
+            if page_range:
+                fields["page_range"] = page_range
+        elif cr_type == "book-chapter":
+            source_type = "part_document"
+            subtype = "collection"
+            if container:
+                fields["container_title"] = container
+            if city:
+                fields["city"] = city
+            if publisher:
+                fields["publisher"] = publisher
+            if issue:
+                fields["issue"] = issue
+            if page_range:
+                fields["page_range"] = page_range
+        elif cr_type in ("book", "monograph", "edited-book", "reference-book"):
+            source_type = "book_author" if authors_str else "book_no_author"
+            subtype = ""
+            if city:
+                fields["city"] = city
+            if publisher:
+                fields["publisher"] = publisher
+            if page_raw.isdigit():
+                fields["pages"] = page_raw
+        else:
+            source_type = "part_document"
+            subtype = "journal"
+            if container:
+                fields["container_title"] = container
+            if volume:
+                fields["volume"] = volume
+            if issue:
+                fields["number"] = issue
+            if page_range:
+                fields["page_range"] = page_range
+    else:
+        source_type = "foreign"
+        if cr_type in ("book", "monograph", "edited-book", "reference-book"):
+            subtype = "book"
+            if city:
+                fields["city"] = city
+            if publisher:
+                fields["publisher"] = publisher
+            if page_raw.isdigit():
+                fields["pages"] = page_raw
+        else:
+            subtype = "article"
+            if container:
+                fields["container_title"] = container
+            if volume:
+                fields["volume"] = volume
+            if issue:
+                fields["number"] = issue
+            if page_range:
+                fields["page_range"] = page_range
+
+    return FetchedSourceMetadata(
+        source_type=source_type,
+        subtype=subtype,
+        fields=fields,
+        resolved_from="crossref",
+        doi=doi,
+    )
+
+
+class _MetaHTMLParser(HTMLParser):
+    """Лёгкий stdlib-парсер ``<title>`` и ``<meta>`` тегов HTML-страницы."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.meta: dict[str, list[str]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l == "title":
+            self._in_title = True
+            return
+        if tag_l != "meta":
+            return
+        attr_map = {(k or "").lower(): (v or "").strip() for k, v in attrs}
+        content = attr_map.get("content", "")
+        if not content:
+            return
+        key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+        if key:
+            self.meta.setdefault(key, []).append(content)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and data:
+            self.title_parts.append(data)
+
+
+def _decode_html_bytes(raw: bytes, content_type: str = "") -> str:
+    """Корректно декодировать HTML-байты (UTF-8 / Windows-1251 / KOI8-R)."""
+    candidates: list[str] = []
+    m_hdr = _CHARSET_HEADER_RE.search(content_type or "")
+    if m_hdr:
+        candidates.append(m_hdr.group(1))
+    m_meta = _CHARSET_META_RE.search(raw[:4096])
+    if m_meta:
+        try:
+            candidates.append(m_meta.group(1).decode("ascii"))
+        except UnicodeDecodeError:
+            pass
+    for enc in (*candidates, "utf-8", "windows-1251", "koi8-r"):
+        norm_enc = enc.strip().lower()
+        if not norm_enc:
+            continue
+        try:
+            return raw.decode(norm_enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def extract_doi_from_html(html_text: str) -> str:
+    """Найти DOI в мета-тегах HTML-страницы (``citation_doi``, ``dc.identifier``, ``prism.doi``)."""
+    if not html_text:
+        return ""
+    parser = _MetaHTMLParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        return ""
+    for key in ("citation_doi", "bepress_citation_doi", "prism.doi", "dc.identifier", "dcterms.identifier"):
+        for val in parser.meta.get(key, ()):
+            doi = extract_doi(val)
+            if doi:
+                return doi
+    return ""
+
+
+def parse_html_metadata(
+    html_text: str,
+    url: str,
+    *,
+    access_date: str = "",
+) -> FetchedSourceMetadata:
+    """Извлечь метаданные веб-ресурса из HTML для категории ``electronic`` (ГОСТ Р 7.0.100-2018)."""
+    parser = _MetaHTMLParser()
+    try:
+        parser.feed(html_text or "")
+    except Exception:
+        pass
+
+    def _first(*keys: str) -> str:
+        for k in keys:
+            vals = parser.meta.get(k)
+            if vals and vals[0].strip():
+                return re.sub(r"\s+", " ", html.unescape(vals[0])).strip()
+        return ""
+
+    page_title = re.sub(r"\s+", " ", html.unescape("".join(parser.title_parts))).strip()
+    title = _first("og:title", "twitter:title", "citation_title", "dc.title") or page_title
+    domain = urllib.parse.urlsplit(url).hostname or ""
+    if domain.startswith("www."):
+        domain = domain[4:]
+    site_name = _first("og:site_name", "application-name", "citation_journal_title") or domain
+
+    authors_list: list[str] = []
+    for k in ("citation_author", "author", "article:author", "dc.creator"):
+        for val in parser.meta.get(k, ()):
+            cleaned = re.sub(r"\s+", " ", html.unescape(val)).strip()
+            if cleaned and not cleaned.lower().startswith(("http://", "https://")) and cleaned not in authors_list:
+                authors_list.append(cleaned)
+    authors_str = "\n".join(authors_list)
+
+    year = ""
+    for k in (
+        "citation_publication_date",
+        "citation_online_date",
+        "article:published_time",
+        "dc.date",
+        "dcterms.issued",
+        "date",
+    ):
+        val = _first(k)
+        if val:
+            ym = _YEAR_4D_RE.search(val)
+            if ym:
+                year = ym.group(1)
+                break
+
+    eff_access_date = (access_date or "").strip() or date.today().strftime("%d.%m.%Y")
+    fields: dict[str, str] = {
+        "title": title or site_name or url,
+        "site_name": site_name,
+        "url": url,
+        "access_date": eff_access_date,
+    }
+    if authors_str:
+        fields["authors"] = authors_str
+    if year:
+        fields["year"] = year
+
+    return FetchedSourceMetadata(
+        source_type="electronic",
+        subtype="web",
+        fields=fields,
+        resolved_from="url",
+        url=url,
+    )
+
+
+def _read_url_bytes(
+    url: str,
+    *,
+    accept: str,
+    timeout: float,
+    max_bytes: int,
+    opener: Callable[..., Any] | None = None,
+) -> tuple[bytes, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"GostGUAP-Report/{APP_VERSION} (+https://github.com/wanglean17/GostGUAP_Report)",
+            "Accept": accept,
+        },
+        method="GET",
+    )
+    open_fn = opener if opener is not None else safe_urlopen
+    try:
+        resp = open_fn(req, timeout=timeout, allow_local=False)
+    except UnsafeURLError as exc:
+        raise BibliographyFetchError(f"URL заблокирован политикой безопасности: {exc}") from exc
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise BibliographyFetchError(f"Ресурс не найден (HTTP 404): {url}") from exc
+        if exc.code >= 500:
+            raise BibliographyFetchError(f"Ошибка сервера (HTTP {exc.code}): {url}") from exc
+        raise BibliographyFetchError(f"Ошибка HTTP {exc.code} при обращении к {url}") from exc
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
+        msg = str(exc)
+        if isinstance(exc, TimeoutError) or "timed out" in msg.lower():
+            raise BibliographyFetchError(f"Превышено время ожидания ({timeout:.0f} с): {url}") from exc
+        raise BibliographyFetchError(f"Не удалось выполнить запрос к {url}: {exc}") from exc
+
+    try:
+        with resp:
+            headers = getattr(resp, "headers", None)
+            content_type = ""
+            if headers is not None:
+                content_type = str(headers.get("Content-Type") or "")
+            raw = resp.read(max_bytes + 1)
+    except TimeoutError as exc:
+        raise BibliographyFetchError(f"Превышено время ожидания ({timeout:.0f} с): {url}") from exc
+    except OSError as exc:
+        raise BibliographyFetchError(f"Ошибка чтения ответа от {url}: {exc}") from exc
+
+    if len(raw) > max_bytes:
+        limit_mb = max_bytes / (1024 * 1024)
+        raise BibliographyFetchError(
+            f"Ответ сервера превышает допустимый размер ({limit_mb:.1f} МБ)."
+        )
+    return raw, content_type
+
+
+def _fetch_crossref_by_doi(
+    doi: str,
+    *,
+    timeout: float,
+    max_bytes: int,
+    opener: Callable[..., Any] | None = None,
+) -> FetchedSourceMetadata:
+    encoded = urllib.parse.quote(doi, safe="")
+    api_url = f"https://api.crossref.org/works/{encoded}"
+    raw, _ctype = _read_url_bytes(
+        api_url,
+        accept="application/json",
+        timeout=timeout,
+        max_bytes=max_bytes,
+        opener=opener,
+    )
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BibliographyFetchError(f"Некорректный JSON от Crossref для DOI {doi}.") from exc
+    msg = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(msg, dict):
+        raise BibliographyFetchError(f"Crossref вернул пустые метаданные для DOI {doi}.")
+    return parse_crossref_message(msg, doi_fallback=doi)
+
+
+def fetch_url_or_doi_metadata(
+    query: str,
+    *,
+    timeout: float = DEFAULT_FETCH_TIMEOUT_S,
+    max_bytes: int = DEFAULT_FETCH_MAX_BYTES,
+    access_date: str = "",
+    opener: Callable[..., Any] | None = None,
+) -> FetchedSourceMetadata:
+    """Загрузить метаданные источника по DOI или URL (строго по явному вызову).
+
+    Для URL дополнительно проверяются мета-теги страницы на наличие DOI; если
+    DOI найден, выполняется попытка обогащения через Crossref с мягким fallback
+    на метаданные HTML.
+    """
+    raw_query = (query or "").strip()
+    if not raw_query:
+        raise BibliographyFetchError("Введите URL (http/https) или DOI (10.xxxx/...).")
+
+    # 1. Прямой DOI (10.xxxx/..., doi:10.xxxx/..., https://doi.org/10.xxxx/...)
+    is_doi_url = bool(re.match(r"^https?://(?:dx\.)?doi\.org/", raw_query, re.IGNORECASE))
+    is_http_url = bool(re.match(r"^https?://", raw_query, re.IGNORECASE))
+    if not is_http_url or is_doi_url:
+        doi = extract_doi(raw_query)
+        if doi:
+            return _fetch_crossref_by_doi(
+                doi,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                opener=opener,
+            )
+        if not is_http_url:
+            # Передаём в проверку безопасности для понятной ошибки о запрещённой схеме, если это URL
+            if "://" in raw_query:
+                _read_url_bytes(raw_query, accept="text/html", timeout=timeout, max_bytes=max_bytes, opener=opener)
+            raise BibliographyFetchError(
+                "Не удалось распознать URL или DOI. Укажите https://... или 10.xxxx/..."
+            )
+
+    # 2. HTTP/HTTPS URL -> HTML + автоматическая проверка DOI в meta-тегах
+    raw_html, content_type = _read_url_bytes(
+        raw_query,
+        accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+        timeout=timeout,
+        max_bytes=max_bytes,
+        opener=opener,
+    )
+    html_text = _decode_html_bytes(raw_html, content_type)
+    embedded_doi = extract_doi_from_html(html_text)
+    if embedded_doi:
+        try:
+            cr_meta = _fetch_crossref_by_doi(
+                embedded_doi,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                opener=opener,
+            )
+            cr_meta.resolved_from = "url->crossref"
+            cr_meta.url = raw_query
+            return cr_meta
+        except BibliographyFetchError:
+            # Мягкий fallback на HTML-метаданные, если Crossref недоступен или DOI не найден
+            pass
+    return parse_html_metadata(html_text, raw_query, access_date=access_date)

@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from core.bibliography import check_bibliography_consistency
+from core.cross_refs import (
+    KIND_RU_NOM,
+    PREFIX_TO_KIND,
+    block_anchor_kind,
+    get_block_anchor_id,
+    iter_xrefs,
+)
 from core.doc_types import get_doc_type_spec
 from core.code_highlighter import count_code_lines, validate_line_range
 from core.gost_flowchart import validate_gost_flow
@@ -890,7 +897,163 @@ def validate_report(
                     source_line=bib_issue.source_line,
                 )
             )
+
+    issues.extend(_validate_cross_references(doc.blocks))
     return issues
+
+
+def _iter_plain_text_spans(tokens: Sequence[Mapping[str, object]]) -> list[str]:
+    spans: list[str] = []
+    for tok in tokens:
+        t = tok.get("type")
+        if t in ("math", "hyperlink") or tok.get("code"):
+            continue
+        txt = tok.get("text")
+        if isinstance(txt, str) and txt:
+            spans.append(txt)
+    return spans
+
+
+def _validate_cross_references(blocks: Sequence[DocBlock]) -> list[ValidationIssue]:
+    """Проверить дубликаты ``{#id}``, несуществующие ссылки и несовпадение типов ``[тип:id]``."""
+    out: list[ValidationIssue] = []
+    anchors: dict[str, tuple[str, int | None]] = {}
+
+    for idx, block in enumerate(blocks):
+        aid = get_block_anchor_id(block)
+        if not aid:
+            continue
+        kind = block_anchor_kind(block)
+        if kind is None:
+            continue
+        if aid in anchors:
+            prev_line = anchors[aid][1]
+            where = f" (ранее на стр. {prev_line})" if prev_line else ""
+            out.append(
+                ValidationIssue(
+                    IssueLevel.ERROR,
+                    f"Дублирующаяся метка {{#{aid}}}{where}.",
+                    block_index=idx,
+                    target_tab="text",
+                    source_line=block.source_line,
+                )
+            )
+            continue
+        anchors[aid] = (kind, block.source_line)
+
+    def _check_text(
+        text: str,
+        *,
+        block_index: int,
+        source_line: int | None,
+    ) -> None:
+        for prefix, aid, _start, _end in iter_xrefs(text):
+            expected_kind = PREFIX_TO_KIND[prefix]
+            entry = anchors.get(aid)
+            if entry is None:
+                out.append(
+                    ValidationIssue(
+                        IssueLevel.ERROR,
+                        f"Кросс-ссылка [{prefix}:{aid}] указывает на несуществующую метку {{#{aid}}}.",
+                        block_index=block_index,
+                        target_tab="text",
+                        source_line=source_line,
+                    )
+                )
+                continue
+            actual_kind, _target_line = entry
+            if actual_kind != expected_kind:
+                out.append(
+                    ValidationIssue(
+                        IssueLevel.ERROR,
+                        f"Несовпадение типа ссылки [{prefix}:{aid}]: ожидается "
+                        f"{KIND_RU_NOM[expected_kind]}, но метка {{#{aid}}} относится к "
+                        f"объекту типа «{KIND_RU_NOM[actual_kind]}».",
+                        block_index=block_index,
+                        target_tab="text",
+                        source_line=source_line,
+                    )
+                )
+
+    for idx, block in enumerate(blocks):
+        bt = block.block_type
+        # Пропускаем блоки кода, формулы и библиографические элементы
+        if bt in (
+            BlockType.LISTING,
+            BlockType.EXTERNAL_LISTING,
+            BlockType.DIAGRAM,
+            BlockType.FORMULA_BLOCK,
+        ):
+            continue
+
+        if bt in (BlockType.PARAGRAPH, BlockType.LIST_ITEM):
+            inlines = block.meta.get("inlines")
+            if isinstance(inlines, list) and inlines:
+                for span in _iter_plain_text_spans(inlines):
+                    _check_text(span, block_index=idx, source_line=block.source_line)
+            else:
+                _check_text(block.text, block_index=idx, source_line=block.source_line)
+            continue
+
+        if bt == BlockType.NOTE:
+            mode = block.meta.get("mode", "single")
+            if mode == "group":
+                for item in block.items or []:
+                    inlines = item.get("inlines")
+                    line = item.get("source_line") or block.source_line
+                    if isinstance(inlines, list) and inlines:
+                        for span in _iter_plain_text_spans(inlines):
+                            _check_text(span, block_index=idx, source_line=line)
+                    else:
+                        _check_text(str(item.get("text", "")), block_index=idx, source_line=line)
+            else:
+                inlines = block.meta.get("inlines")
+                if isinstance(inlines, list) and inlines:
+                    for span in _iter_plain_text_spans(inlines):
+                        _check_text(span, block_index=idx, source_line=block.source_line)
+                else:
+                    _check_text(block.text, block_index=idx, source_line=block.source_line)
+            continue
+
+        if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+            raw_rows = block.meta.get("raw_rows")
+            rows_src = raw_rows if isinstance(raw_rows, list) else block.rows
+            for row in rows_src:
+                for cell in row:
+                    if isinstance(cell, str) and ":" in cell and "[" in cell:
+                        # Простая защита от инлайн-кода/формул внутри ячейки
+                        stripped = re.sub(r"`[^`\n]+`|\$[^$\n]+\$", "", cell)
+                        _check_text(stripped, block_index=idx, source_line=block.source_line)
+            for note_item in block.meta.get("notes") or []:
+                inlines = note_item.get("inlines") if isinstance(note_item, dict) else None
+                line = (note_item.get("source_line") if isinstance(note_item, dict) else None) or block.source_line
+                if isinstance(inlines, list) and inlines:
+                    for span in _iter_plain_text_spans(inlines):
+                        _check_text(span, block_index=idx, source_line=line)
+                elif isinstance(note_item, dict):
+                    _check_text(str(note_item.get("text", "")), block_index=idx, source_line=line)
+            continue
+
+        if bt == BlockType.TERM_TABLE:
+            for row in block.rows:
+                for cell in row:
+                    if isinstance(cell, str) and ":" in cell and "[" in cell:
+                        stripped = re.sub(r"`[^`\n]+`|\$[^$\n]+\$", "", cell)
+                        _check_text(stripped, block_index=idx, source_line=block.source_line)
+            continue
+
+        if bt in (BlockType.FIGURE, BlockType.DIAGRAM):
+            fig_note = block.meta.get("fig_note")
+            if isinstance(fig_note, dict):
+                inlines = fig_note.get("inlines")
+                line = fig_note.get("source_line") or block.source_line
+                if isinstance(inlines, list) and inlines:
+                    for span in _iter_plain_text_spans(inlines):
+                        _check_text(span, block_index=idx, source_line=line)
+                else:
+                    _check_text(str(fig_note.get("text", "")), block_index=idx, source_line=line)
+
+    return out
 
 
 def has_errors(issues: Sequence[ValidationIssue]) -> bool:

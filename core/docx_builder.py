@@ -26,6 +26,7 @@ from docx.shared import Cm, Mm, Pt, RGBColor, Twips
 from PIL import Image
 
 from core.blank_generator import build_assignment_document, export_companion_blanks
+from core.cross_refs import block_anchor_kind, get_block_anchor_id, resolve_xrefs
 from core.doc_types import get_doc_type_spec, parse_extra_meta, suggest_output_filename
 from core.code_highlighter import (
     count_code_lines,
@@ -1246,6 +1247,7 @@ class _Builder:
         for old_lnum, new_lnum in self._moved_listing_map.items():
             if old_lnum and old_lnum != new_lnum:
                 self.listing_num_map[old_lnum] = new_lnum
+        self.anchor_targets: dict[str, tuple[str, str]] = self._build_anchor_targets()
 
     # -- состояние ---------------------------------------------------------
 
@@ -1487,14 +1489,14 @@ class _Builder:
                         new_num = self._format_object_number(l_idx, kind="listing")
                     if old_num and old_num != new_num and old_num not in listing_map:
                         listing_map[old_num] = new_num
-                elif bt == BlockType.FORMULA_BLOCK and old_num:
+                elif bt == BlockType.FORMULA_BLOCK and (old_num or get_block_anchor_id(block)):
                     if by_section and cur_sec is not None:
                         sec_f += 1
                         new_num = self._format_object_number(sec_f, kind="formula", section_num=cur_sec)
                     else:
                         f_idx += 1
                         new_num = self._format_object_number(f_idx, kind="formula")
-                    if old_num != new_num and old_num not in formula_map:
+                    if old_num and old_num != new_num and old_num not in formula_map:
                         formula_map[old_num] = new_num
                 elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
                     if by_section and cur_sec is not None:
@@ -1525,10 +1527,10 @@ class _Builder:
                     new_num = f"{final_lbl}.{al}"
                     if old_num and old_num != new_num and old_num not in listing_map:
                         listing_map[old_num] = new_num
-                elif bt == BlockType.FORMULA_BLOCK and old_num:
+                elif bt == BlockType.FORMULA_BLOCK and (old_num or get_block_anchor_id(block)):
                     af += 1
                     new_num = f"{final_lbl}.{af}"
-                    if old_num != new_num and old_num not in formula_map:
+                    if old_num and old_num != new_num and old_num not in formula_map:
                         formula_map[old_num] = new_num
                 elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
                     afig += 1
@@ -1537,6 +1539,112 @@ class _Builder:
                         figure_map[old_num] = new_num
 
         return table_map, listing_map, formula_map, figure_map
+
+    def _build_anchor_targets(self) -> dict[str, tuple[str, str]]:
+        """Единый финальный проход построения карты ``anchor_id -> (kind, value)``.
+
+        Выполняется ПОСЛЕ ``_prepare_layout()``, поэтому автоматически учитывает
+        автовынос длинных листингов кода в приложения, локальную нумерацию
+        приложений (``А.1``, ``Б.2``) и режим нумерации ``by_section``/``continuous``/``by_lab``.
+        """
+        targets: dict[str, tuple[str, str]] = {}
+        cur_sec: str | None = None
+        t_idx = l_idx = f_idx = fig_idx = 0
+        sec_t = sec_l = sec_f = sec_fig = 0
+        by_section = self.options.numbering_mode == "by_section"
+
+        def _register(block: DocBlock, value: str) -> None:
+            aid = get_block_anchor_id(block)
+            kind = block_anchor_kind(block)
+            if aid and kind and value and aid not in targets:
+                targets[aid] = (kind, value)
+
+        def _scan_main(blocks: Sequence[DocBlock]) -> None:
+            nonlocal cur_sec, t_idx, l_idx, f_idx, fig_idx
+            nonlocal sec_t, sec_l, sec_f, sec_fig
+            for block in blocks:
+                bt = block.block_type
+                if bt == BlockType.SECTION:
+                    cur_sec = (block.number or "").strip() or None
+                    sec_t = sec_l = sec_f = sec_fig = 0
+                    _register(block, (block.number or "").strip())
+                    continue
+                if bt in (BlockType.SUBSECTION, BlockType.ITEM_HEADING):
+                    _register(block, (block.number or "").strip())
+                    continue
+                if bt == BlockType.PAGE_BREAK_SECTION:
+                    if block.meta.get("kind") in (
+                        "abstract",
+                        "terms",
+                        "abbreviations",
+                        "introduction",
+                        "conclusions",
+                        "references",
+                    ):
+                        cur_sec = None
+                    sp_title = str(block.meta.get("canonical_title") or block.text or "").strip()
+                    _register(block, sp_title)
+                    continue
+
+                if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                    if by_section and cur_sec is not None:
+                        sec_t += 1
+                        new_num = self._format_object_number(sec_t, kind="table", section_num=cur_sec)
+                    else:
+                        t_idx += 1
+                        new_num = self._format_object_number(t_idx, kind="table")
+                    _register(block, new_num)
+                elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                    if by_section and cur_sec is not None:
+                        sec_l += 1
+                        new_num = self._format_object_number(sec_l, kind="listing", section_num=cur_sec)
+                    else:
+                        l_idx += 1
+                        new_num = self._format_object_number(l_idx, kind="listing")
+                    _register(block, new_num)
+                elif bt == BlockType.FORMULA_BLOCK and (
+                    (block.number or "").strip() or get_block_anchor_id(block)
+                ):
+                    if by_section and cur_sec is not None:
+                        sec_f += 1
+                        new_num = self._format_object_number(sec_f, kind="formula", section_num=cur_sec)
+                    else:
+                        f_idx += 1
+                        new_num = self._format_object_number(f_idx, kind="formula")
+                    _register(block, new_num)
+                elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+                    if by_section and cur_sec is not None:
+                        sec_fig += 1
+                        new_num = self._format_object_number(sec_fig, kind="figure", section_num=cur_sec)
+                    else:
+                        fig_idx += 1
+                        new_num = self._format_object_number(fig_idx, kind="figure")
+                    _register(block, new_num)
+
+        _scan_main(self._abstract_blocks)
+        _scan_main(self._main_blocks)
+
+        for final_lbl, hdr, children in self._resolved_appendices:
+            _register(hdr, final_lbl)
+            at = al = af = afig = 0
+            for block in children:
+                bt = block.block_type
+                if bt in (BlockType.TABLE, BlockType.EXTERNAL_TABLE):
+                    at += 1
+                    _register(block, f"{final_lbl}.{at}")
+                elif bt in (BlockType.LISTING, BlockType.EXTERNAL_LISTING):
+                    al += 1
+                    _register(block, f"{final_lbl}.{al}")
+                elif bt == BlockType.FORMULA_BLOCK and (
+                    (block.number or "").strip() or get_block_anchor_id(block)
+                ):
+                    af += 1
+                    _register(block, f"{final_lbl}.{af}")
+                elif bt in (BlockType.FIGURE, BlockType.FIGURE_GROUP, BlockType.DIAGRAM):
+                    afig += 1
+                    _register(block, f"{final_lbl}.{afig}")
+
+        return targets
 
     def _rewrite_appendix_refs(self, text: str) -> str:
         if not self.appendix_label_map:
@@ -1759,6 +1867,7 @@ class _Builder:
         *,
         bold: bool | None = None,
         rewrite_refs: bool = False,
+        resolve_anchors: bool = True,
     ) -> None:
         token_texts: list[str] = []
         if rewrite_refs:
@@ -1786,12 +1895,16 @@ class _Builder:
             else:
                 text = tok.get("text", "")
                 if not tok.get("code"):
+                    # Сначала старые ручные ссылки (пока [рис:id] ещё не раскрыт),
+                    # затем именованные кросс-ссылки — без двойного переписывания.
                     if rewrite_refs:
                         text = self._rewrite_references(
                             text,
                             prefix_before="".join(token_texts[:idx]),
                             suffix_after="".join(token_texts[idx + 1 :]),
                         )
+                    if resolve_anchors and self.anchor_targets:
+                        text = resolve_xrefs(text, self.anchor_targets)
                     text = self._fix_dashes(text)
                 self._run(
                     paragraph,
@@ -1807,11 +1920,18 @@ class _Builder:
         *,
         bold: bool | None = None,
         rewrite_refs: bool = False,
+        resolve_anchors: bool = True,
     ) -> None:
         tokens = block.meta.get("inlines")
         if not tokens:
             tokens = [{"type": "text", "text": block.text, "italic": False}]
-        self._add_inline_tokens(paragraph, tokens, bold=bold, rewrite_refs=rewrite_refs)
+        self._add_inline_tokens(
+            paragraph,
+            tokens,
+            bold=bold,
+            rewrite_refs=rewrite_refs,
+            resolve_anchors=resolve_anchors,
+        )
 
     def _add_cell_inlines(self, paragraph, raw_text: str) -> None:
         """Разобрать и вставить инлайн-разметку и формулы внутри ячейки таблицы."""
@@ -2185,7 +2305,12 @@ class _Builder:
         intro = block.text.rstrip().endswith(":")
         self._fmt(p, first_cm=self.first_line_cm, keep_next=intro)
         rewrite_refs = block.meta.get("kind") != "moved_code_stub"
-        self._add_inlines(p, block, rewrite_refs=rewrite_refs)
+        self._add_inlines(
+            p,
+            block,
+            rewrite_refs=rewrite_refs,
+            resolve_anchors=rewrite_refs,
+        )
         self._mark("paragraph")
 
     def list_item(self, block: DocBlock) -> None:
@@ -2230,7 +2355,7 @@ class _Builder:
             first_cm=self.first_line_cm,
         )
         self._run(p, f"{index}. ")
-        self._add_inlines(p, block, rewrite_refs=False)
+        self._add_inlines(p, block, rewrite_refs=False, resolve_anchors=False)
         self._mark("list")
 
     # -- формулы -----------------------------------------------------------
@@ -2238,7 +2363,7 @@ class _Builder:
     def formula(self, block: DocBlock) -> None:
         p = self._new_paragraph()
         self._fmt(p)
-        if block.number:
+        if block.number or get_block_anchor_id(block):
             number = self._next_object_number("formula")
             fill_numbered_formula_paragraph(p, block.text, number)
             _mark_font(p, size=self.body_font_size)

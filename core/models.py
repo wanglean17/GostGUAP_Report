@@ -623,6 +623,7 @@ class ReportDocument:
     references: list[str] = field(default_factory=list)
     doc_type: str = "lab"
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    source_project_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -676,6 +677,7 @@ class ProjectDraft:
     profile_overrides: dict[str, Any] = field(default_factory=dict)
     doc_type: str = "lab"
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    source_project_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         eff_profile_id = self.profile_id or self.options.profile_id or DEFAULT_PROFILE_ID
@@ -702,6 +704,8 @@ class ProjectDraft:
             payload["asset_sources"] = {
                 k: list(v) for k, v in self.asset_sources.items()
             }
+        if self.source_project_dir:
+            payload["source_project_dir"] = self.source_project_dir
         return payload
 
     @classmethod
@@ -767,6 +771,8 @@ class ProjectDraft:
         )
         raw_extra = data.get("extra_meta")
         extra_meta = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+        raw_src_dir = data.get("source_project_dir")
+        source_project_dir = raw_src_dir.strip() if isinstance(raw_src_dir, str) else ""
 
         return cls(
             version=int(data.get("version", 1)),
@@ -779,4 +785,5 @@ class ProjectDraft:
             profile_overrides=profile_overrides,
             doc_type=doc_type,
             extra_meta=extra_meta,
+            source_project_dir=source_project_dir,
         )

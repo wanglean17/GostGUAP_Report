@@ -29,6 +29,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from core.cross_refs import extract_anchor_id
 from core.models import (
     APPENDIX_FORBIDDEN_LABELS,
     AssetSlot,
@@ -215,8 +216,23 @@ _INSTR_RE = re.compile(r"^[\s*_>-]*Инструкция\s*[:：]", re.IGNORECASE
 _MARKER_RE = re.compile(r"^[\s*_>•-]*\[ВСТАВИТЬ\s+(.+?)\][\s*_]*$", re.IGNORECASE)
 _CAP_NUM_PATTERN = r"(?:[А-ЯЁA-Z]|\d+)(?:\.\d+)*"
 _CAPTION_RE = re.compile(
-    rf"^[\s*_]*(Таблица|Листинг|Рисунок)\s+({_CAP_NUM_PATTERN})\s*(?:[–—-]+\s*(.*?))?[\s*_]*$"
+    rf"^[\s*_]*(Таблица|Листинг|Рисунок)"
+    rf"(?:\s+({_CAP_NUM_PATTERN})(?:\s*[–—-]+\s*(.*?))?|\s+[–—-]+\s*(.*?))"
+    rf"[\s*_]*$"
 )
+
+
+def _match_caption(line: str) -> tuple[str, str | None, str, str] | None:
+    """Распознать подпись Таблица/Листинг/Рисунок с номером или без номера и меткой ``{#id}``."""
+    m = _CAPTION_RE.match(line)
+    if not m:
+        return None
+    kind = m.group(1)
+    explicit_num = m.group(2)
+    raw_title = (m.group(3) if explicit_num is not None else m.group(4)) or ""
+    raw_title, anchor_id = extract_anchor_id(raw_title)
+    title = strip_inline_markup(raw_title).rstrip(".").strip()
+    return kind, explicit_num, title, anchor_id
 _LIST_RE = re.compile(r"^(\s*)([-*+•]|\d+[.)])\s+(.*)$")
 _SEP_CELL_RE = re.compile(r"^:?-+:?$")
 _FILE_SLICE_RE = re.compile(
@@ -387,18 +403,19 @@ def _extract_title_hints(lines: list[str]) -> dict[str, str]:
     return hints
 
 
-def _parse_appendix_header(line: str) -> tuple[str, str] | None:
-    """Распознать заголовок приложения; вернуть ``(raw_label, title)`` или ``None``."""
-    m = _APPENDIX_PREFIX_RE.match(line.strip())
+def _parse_appendix_header_with_anchor(line: str) -> tuple[str, str, str] | None:
+    """Распознать заголовок приложения; вернуть ``(raw_label, title, anchor_id)`` или ``None``."""
+    cleaned_line, anchor_id = extract_anchor_id(line.strip())
+    m = _APPENDIX_PREFIX_RE.match(cleaned_line)
     if not m:
         return None
     rest = m.group("rest") or ""
     if not rest.strip():
-        return "", ""
+        return "", "", anchor_id
     m_to = _APPENDIX_TITLE_ONLY_RE.match(rest)
     if m_to:
         title = strip_inline_markup(m_to.group("title")).rstrip(".").strip()
-        return "", title
+        return "", title, anchor_id
     m_ls = _APPENDIX_LABEL_SEP_RE.match(rest)
     if m_ls:
         raw_lbl = m_ls.group("label").strip()
@@ -407,13 +424,21 @@ def _parse_appendix_header(line: str) -> tuple[str, str] | None:
         if not raw_title and len(raw_lbl) == 1 and raw_lbl.islower():
             return None
         title = strip_inline_markup(raw_title).rstrip(".").strip()
-        return raw_lbl.upper(), title
+        return raw_lbl.upper(), title, anchor_id
     m_sp = _APPENDIX_LABEL_SPACE_RE.match(rest)
     if m_sp:
         raw_lbl = m_sp.group("label").strip()
         title = strip_inline_markup(m_sp.group("title")).rstrip(".").strip()
-        return raw_lbl.upper(), title
+        return raw_lbl.upper(), title, anchor_id
     return None
+
+
+def _parse_appendix_header(line: str) -> tuple[str, str] | None:
+    """Распознать заголовок приложения; вернуть ``(raw_label, title)`` или ``None``."""
+    parsed = _parse_appendix_header_with_anchor(line)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
 
 
 def _looks_like_appendix_title_line(line: str) -> bool:
@@ -439,7 +464,8 @@ def _is_special_h1_line(line: str) -> bool:
     m = _H1_STRUCT_RE.match(line.strip())
     if not m:
         return False
-    title = strip_inline_markup(m.group(1)).rstrip(".").strip().lower()
+    raw_title, _anchor = extract_anchor_id(m.group(1))
+    title = strip_inline_markup(raw_title).rstrip(".").strip().lower()
     return title in SPECIAL_SECTIONS
 
 
@@ -838,13 +864,13 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         counters[kind] += 1
         return f"{work}.{counters[kind]}" if kind != "figure" else str(counters[kind])
 
-    def take_caption(prefix: str, j: int) -> tuple[tuple[str, str] | None, int]:
-        """Подпись `prefix N – ...` в строке j (после пропуска пустых)."""
+    def take_caption(prefix: str, j: int) -> tuple[tuple[str | None, str, str] | None, int]:
+        """Подпись ``prefix [N] – ... {#id}`` в строке j (после пропуска пустых)."""
         j = next_nonblank(j)
         if j < n:
-            m = _CAPTION_RE.match(lines[j].strip())
-            if m and m.group(1) == prefix:
-                return (m.group(2), strip_inline_markup(m.group(3) or "").rstrip(".")), j + 1
+            mc = _match_caption(lines[j].strip())
+            if mc and mc[0] == prefix:
+                return (mc[1], mc[2], mc[3]), j + 1
         return None, j
 
     i = 0
@@ -862,7 +888,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         if s.startswith("```"):
             flush_para()
             start_line = cur_line
-            lang = s[3:].strip().split()[0] if s[3:].strip() else ""
+            fence_info, fence_anchor = extract_anchor_id(s[3:].strip())
+            lang = fence_info.split()[0] if fence_info else ""
             diagram_engine = _DIAGRAM_LANGS.get(lang.lower())
             code_start_line = line_nos[i + 1] if (i + 1) < n else start_line + 1
             code: list[str] = []
@@ -891,13 +918,14 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         j_scan = k_scan + 1
                 cap_after, j_after = take_caption("Рисунок", j_scan)
                 cap_before = state["caption"]
+                cap_anchor = ""
                 if cap_after is not None:
-                    explicit, name = cap_after
+                    explicit, name, cap_anchor = cap_after
                     auto_cap = False
                     end_line = line_nos[min(max(j_after - 1, 0), n - 1)]
                     i = j_after
                 elif cap_before and cap_before[0] == "Рисунок":
-                    explicit, name = cap_before[1], cap_before[2]
+                    explicit, name, cap_anchor = cap_before[1], cap_before[2], cap_before[3]
                     auto_cap = False
                     i = j_scan
                 else:
@@ -916,6 +944,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     "auto_caption": auto_cap,
                     "is_grouped": False,
                 }
+                final_anchor = cap_anchor or fence_anchor
+                if final_anchor:
+                    diag_meta["anchor_id"] = final_anchor
                 _apply_fig_note(diag_meta, fig_note)
                 emit(
                     DocBlock(
@@ -932,8 +963,13 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 continue
 
             cap = state["caption"]
-            number = auto_number("listing", cap[1] if cap and cap[0] == "Листинг" else None)
-            name = cap[2] if cap and cap[0] == "Листинг" else ""
+            ok_cap = bool(cap and cap[0] == "Листинг")
+            number = auto_number("listing", cap[1] if ok_cap else None)
+            name = cap[2] if ok_cap else ""
+            lst_meta: dict[str, Any] = {"auto_caption": not ok_cap}
+            lst_anchor = (cap[3] if ok_cap else "") or fence_anchor
+            if lst_anchor:
+                lst_meta["anchor_id"] = lst_anchor
             emit(
                 DocBlock(
                     BlockType.LISTING,
@@ -941,7 +977,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     number=number,
                     caption=name,
                     language=lang,
-                    meta={"auto_caption": not (cap and cap[0] == "Листинг")},
+                    meta=lst_meta,
                     source_line=start_line,
                     source_end_line=end_line,
                 )
@@ -949,16 +985,19 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             continue
 
         # --- заголовки приложений ГОСТ 7.32 / пп. 7.1–7.7 ГУАП ---
-        app_hdr = _parse_appendix_header(s)
+        app_hdr = _parse_appendix_header_with_anchor(s)
         if app_hdr is not None:
             flush_para()
-            raw_lbl, app_title = app_hdr
+            raw_lbl, app_title, app_anchor = app_hdr
             end_line = cur_line
             next_i = i + 1
             if not app_title:
                 k = next_nonblank(i + 1)
                 if k < n and _looks_like_appendix_title_line(lines[k]):
-                    app_title = strip_inline_markup(lines[k]).rstrip(".").strip()
+                    t_clean, t_anchor = extract_anchor_id(lines[k])
+                    app_title = strip_inline_markup(t_clean).rstrip(".").strip()
+                    if not app_anchor and t_anchor:
+                        app_anchor = t_anchor
                     end_line = line_nos[k]
                     next_i = k + 1
             appendix_seq += 1
@@ -976,6 +1015,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 "appendix_label": assigned_lbl,
                 "auto_generated": False,
             }
+            if app_anchor:
+                app_meta["anchor_id"] = app_anchor
             if raw_lbl in APPENDIX_FORBIDDEN_LABELS:
                 app_meta["has_forbidden_label"] = True
             emit(
@@ -998,7 +1039,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             flush_para()
             current_special_kind = None
             explicit_num = m.group(1) or ""
-            title = strip_inline_markup(m.group(2)).rstrip(".")
+            raw_title, h_anchor = extract_anchor_id(m.group(2))
+            title = strip_inline_markup(raw_title).rstrip(".")
             if explicit_num:
                 item_num = explicit_num
                 tail = explicit_num.split(".")[-1]
@@ -1012,12 +1054,14 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 item_num = f"{current_h1_num}.{item_counter}"
             else:
                 item_num = ""
+            h_meta: dict[str, Any] = {"anchor_id": h_anchor} if h_anchor else {}
             emit(
                 DocBlock(
                     BlockType.ITEM_HEADING,
                     text=title,
                     number=item_num,
                     level=3,
+                    meta=h_meta,
                     source_line=cur_line,
                     source_end_line=cur_line,
                 )
@@ -1029,7 +1073,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             flush_para()
             current_special_kind = None
             num = m.group(1) or ""
-            title = strip_inline_markup(m.group(2)).rstrip(".")
+            raw_title, h_anchor = extract_anchor_id(m.group(2))
+            title = strip_inline_markup(raw_title).rstrip(".")
+            h_meta = {"anchor_id": h_anchor} if h_anchor else {}
             if num and num.count(".") >= 2:
                 # Явный трёхуровневый заголовок ### 2.1.1 Название -> уровень 3
                 tail = num.split(".")[-1]
@@ -1041,6 +1087,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         text=title,
                         number=num,
                         level=3,
+                        meta=h_meta,
                         source_line=cur_line,
                         source_end_line=cur_line,
                     )
@@ -1054,6 +1101,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                         text=title,
                         number=num,
                         level=2,
+                        meta=h_meta,
                         source_line=cur_line,
                         source_end_line=cur_line,
                     )
@@ -1063,7 +1111,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         m = _SECTION_RE.match(s)
         if m:
             flush_para()
-            title = strip_inline_markup(m.group(2)).rstrip(".")
+            raw_title, h_anchor = extract_anchor_id(m.group(2))
+            title = strip_inline_markup(raw_title).rstrip(".")
             kind = SPECIAL_SECTIONS.get(title.lower())
             if kind and not m.group(1):
                 current_h1_num = ""
@@ -1074,6 +1123,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 sp_meta: dict[str, Any] = {"kind": kind}
                 if kind in _SPECIAL_CANONICAL_TITLES:
                     sp_meta["canonical_title"] = _SPECIAL_CANONICAL_TITLES[kind]
+                if h_anchor:
+                    sp_meta["anchor_id"] = h_anchor
                 emit(
                     DocBlock(
                         BlockType.PAGE_BREAK_SECTION,
@@ -1089,11 +1140,13 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 item_counter = 0
                 current_appendix_label = ""
                 current_special_kind = None
+                h_meta = {"anchor_id": h_anchor} if h_anchor else {}
                 emit(
                     DocBlock(
                         BlockType.SECTION,
                         text=title,
                         number=current_h1_num,
+                        meta=h_meta,
                         source_line=cur_line,
                         source_end_line=cur_line,
                     )
@@ -1102,7 +1155,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             continue
         m = _H1_STRUCT_RE.match(s)
         if m:
-            title = strip_inline_markup(m.group(1)).rstrip(".")
+            raw_title, h_anchor = extract_anchor_id(m.group(1))
+            title = strip_inline_markup(raw_title).rstrip(".")
             kind = SPECIAL_SECTIONS.get(title.lower())
             if kind:
                 flush_para()
@@ -1114,6 +1168,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 sp_meta = {"kind": kind}
                 if kind in _SPECIAL_CANONICAL_TITLES:
                     sp_meta["canonical_title"] = _SPECIAL_CANONICAL_TITLES[kind]
+                if h_anchor:
+                    sp_meta["anchor_id"] = h_anchor
                 emit(
                     DocBlock(
                         BlockType.PAGE_BREAK_SECTION,
@@ -1259,7 +1315,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         # --- метки ВСТАВИТЬ ---
         mm = _MARKER_RE.match(s)
         if mm:
-            detail = mm.group(1).strip()
+            detail, marker_anchor = extract_anchor_id(mm.group(1).strip())
             up = detail.upper()
             rest = re.sub(
                 r"^[\s—–:-]+", "",
@@ -1293,24 +1349,28 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                             cap, j = cap2, j2
                             continue
                     break
+                cap_anchor = ""
                 if cap is None:
                     nm = re.search(rf"Рисунок\s+({_CAP_NUM_PATTERN})", detail, re.IGNORECASE)
                     explicit = nm.group(1) if nm else None
                     name = strip_inline_markup(
                         re.sub(
-                            rf"^Рисунок\s+{_CAP_NUM_PATTERN}\s*[–—:-]?\s*",
+                            rf"^Рисунок(?:\s+{_CAP_NUM_PATTERN})?\s*[–—:-]?\s*",
                             "",
                             rest,
                             flags=re.IGNORECASE,
                         )
                     )
                 else:
-                    explicit, name = cap
+                    explicit, name, cap_anchor = cap
                 number = auto_number("figure", explicit)
                 label = f"Рисунок {number}" + (f" – {name}" if name else "")
                 slot_id = new_slot("figure", label, s, source_line=start_line)
                 end_line = line_nos[min(max(j - 1, i), n - 1)]
                 fig_meta: dict[str, Any] = {"hint": hint, "is_grouped": False}
+                final_anchor = marker_anchor or cap_anchor
+                if final_anchor:
+                    fig_meta["anchor_id"] = final_anchor
                 _apply_fig_note(fig_meta, fig_note)
                 emit(
                     DocBlock(
@@ -1365,6 +1425,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     "auto_caption": cap is None,
                     "file_hint": file_name or rest,
                 }
+                final_anchor = marker_anchor or (cap[3] if cap else "")
+                if final_anchor:
+                    block_meta["anchor_id"] = final_anchor
                 if line_start is not None:
                     block_meta["line_start"] = line_start
                 if line_end is not None:
@@ -1407,6 +1470,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 table_notes, j = _consume_table_footers(j)
                 end_line = line_nos[min(max(j - 1, i), n - 1)]
                 ext_meta: dict[str, Any] = {"auto_caption": cap is None, "file_hint": rest}
+                final_anchor = marker_anchor or (cap[3] if cap else "")
+                if final_anchor:
+                    ext_meta["anchor_id"] = final_anchor
                 if table_notes:
                     ext_meta["notes"] = table_notes
                 emit(
@@ -1425,20 +1491,21 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             # неизвестная метка: оставляем текстом, валидатор сообщит
             add_warning(f"Нераспознанная метка вставки: {s}", source_line=cur_line)
         # --- подписи таблиц/листингов/диаграмм перед блоком ---
-        cm = _CAPTION_RE.match(s)
-        if cm and cm.group(1) in ("Таблица", "Листинг", "Рисунок"):
+        cm = _match_caption(s)
+        if cm and cm[0] in ("Таблица", "Листинг", "Рисунок"):
+            c_kind, c_num, c_title, c_anchor = cm
             j = next_nonblank(i + 1)
             nxt = lines[j].strip() if j < n else ""
             nm = _MARKER_RE.match(nxt)
             nxt_lang = nxt[3:].strip().split()[0].lower() if nxt.startswith("```") and nxt[3:].strip() else ""
             is_target = (
-                (cm.group(1) == "Таблица" and (nxt.startswith("|") or (nm and nm.group(1).upper().startswith("ТАБЛИЦ"))))
-                or (cm.group(1) == "Листинг" and ((nxt.startswith("```") and nxt_lang not in _DIAGRAM_LANGS) or (nm and nm.group(1).upper().startswith("ТЕКСТ"))))
-                or (cm.group(1) == "Рисунок" and nxt.startswith("```") and nxt_lang in _DIAGRAM_LANGS)
+                (c_kind == "Таблица" and (nxt.startswith("|") or (nm and nm.group(1).upper().startswith("ТАБЛИЦ"))))
+                or (c_kind == "Листинг" and ((nxt.startswith("```") and nxt_lang not in _DIAGRAM_LANGS) or (nm and nm.group(1).upper().startswith("ТЕКСТ"))))
+                or (c_kind == "Рисунок" and nxt.startswith("```") and nxt_lang in _DIAGRAM_LANGS)
             )
             if is_target:
                 flush_para()
-                state["caption"] = (cm.group(1), cm.group(2), strip_inline_markup(cm.group(3) or "").rstrip("."))
+                state["caption"] = (c_kind, c_num, c_title, c_anchor)
                 i = j
                 continue
 
@@ -1453,7 +1520,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             table_notes, i = _consume_table_footers(i)
             end_line = line_nos[i - 1]
             cap = state["caption"]
-            ok = cap and cap[0] == "Таблица"
+            ok = bool(cap and cap[0] == "Таблица")
             number = auto_number("table", cap[1] if ok else None)
             plain_rows, raw_rows = _parse_table(tbl)
             tbl_meta: dict[str, Any] = {
@@ -1461,6 +1528,8 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                 "header": True,
                 "raw_rows": raw_rows,
             }
+            if ok and cap[3]:
+                tbl_meta["anchor_id"] = cap[3]
             if table_notes:
                 tbl_meta["notes"] = table_notes
             emit(
@@ -1491,13 +1560,16 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
             fm = re.match(r"^\$\$(.*?)\$\$(.*)$", "\n".join(buf).strip(), re.S)
             if fm:
                 flush_para()
-                latex, number = _formula_number(fm.group(1).strip(), fm.group(2))
+                tail_clean, eq_anchor = extract_anchor_id(fm.group(2))
+                latex, number = _formula_number(fm.group(1).strip(), tail_clean)
+                eq_meta: dict[str, Any] = {"anchor_id": eq_anchor} if eq_anchor else {}
                 end_line = line_nos[min(j, n - 1)]
                 emit(
                     DocBlock(
                         BlockType.FORMULA_BLOCK,
                         text=latex,
                         number=number,
+                        meta=eq_meta,
                         source_line=start_line,
                         source_end_line=end_line,
                     )
