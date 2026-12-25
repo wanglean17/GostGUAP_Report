@@ -2128,7 +2128,7 @@ class MainWindow(QMainWindow):
             dirs.append(self._project_mermaid_cache_dir)
         return dirs
 
-    def _refresh_validation(self) -> list[ValidationIssue]:
+    def _refresh_validation(self, *, force_rerender: bool = False) -> list[ValidationIssue]:
         doc = self.current_document()
         if doc is None:
             self.issues_list.clear()
@@ -2177,7 +2177,7 @@ class MainWindow(QMainWindow):
             set_badge_style(self.validation_badge, "ok", "OK — ошибок нет")
             set_badge_style(self.export_summary_badge, "ok", "OK — ошибок нет")
 
-        if not same_issues_rendered:
+        if force_rerender or not same_issues_rendered:
             self.issues_list.clear()
             if not issues:
                 ok_item = QListWidgetItem("✓ Проверка пройдена без ошибок и предупреждений.")
@@ -3162,7 +3162,7 @@ class MainWindow(QMainWindow):
         # Перекрашиваем динамические элементы дерева, валидатора, линтера и открытых диалогов
         if self._parse_result is not None:
             self._populate_structure_tree(self._parse_result)
-        self._refresh_validation()
+        self._refresh_validation(force_rerender=True)
         for child_dlg in (
             self._title_window,
             self._pdf_extractor_dialog,

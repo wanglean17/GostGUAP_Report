@@ -169,7 +169,7 @@ class GostCheatsheetDialog(QDialog):
         self.example_heading_label.setStyleSheet(
             f"font-weight: 600; color: {c['text_group_title']};"
         )
-        set_badge_style(self.count_badge, "neutral")
+        set_badge_style(self.count_badge, "ok" if self._entries else "warning")
         set_badge_style(self.entry_category_badge, "neutral")
         if self.action_status_badge.isVisible():
             set_badge_style(self.action_status_badge, "ok")

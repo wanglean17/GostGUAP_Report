@@ -273,3 +273,97 @@ def test_light_theme_icons_and_fusion_switching(qapp: QApplication, tmp_path: Pa
     finally:
         win.close()
         apply_dark_theme(qapp)
+
+
+def test_live_theme_switch_recolors_validation_issues_list(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Регрессия QA-2: живое переключение темы перекрашивает issues_list без залипания."""
+    apply_dark_theme(qapp)
+    win = MainWindow(
+        presets_path=tmp_path / "presets.json",
+        imported_tables_dir=tmp_path / "tables",
+        autosave_path=tmp_path / "autosave" / "draft.gostrep",
+        recent_projects_path=tmp_path / "recent.json",
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    try:
+        win.markdown_edit.setPlainText(
+            "# 1 Введение\n\nТекст с битой ссылкой на рисунок 9.\n\n"
+            "[ВСТАВИТЬ СКРИНШОТ: Пустой слот]\n"
+        )
+        win.tabs.setCurrentIndex(3)
+        qapp.processEvents()
+        assert win.issues_list.count() >= 2
+
+        dark_expected = {
+            theme_colors("dark")["text_error"].lower(),
+            theme_colors("dark")["text_warning"].lower(),
+        }
+        dark_actual = {
+            win.issues_list.item(i).foreground().color().name().lower()
+            for i in range(win.issues_list.count())
+        }
+        assert dark_actual.issubset(dark_expected)
+
+        # Переключаем тему на светлую — цвета элементов обязаны обновиться на контрастные
+        win.set_ui_theme("light", persist=False)
+        qapp.processEvents()
+        light_expected = {
+            theme_colors("light")["text_error"].lower(),
+            theme_colors("light")["text_warning"].lower(),
+        }
+        light_actual = {
+            win.issues_list.item(i).foreground().color().name().lower()
+            for i in range(win.issues_list.count())
+        }
+        assert light_actual.issubset(light_expected)
+        assert light_actual.isdisjoint(dark_expected)
+
+        # Обратное переключение на тёмную — снова цвета тёмной темы
+        win.set_ui_theme("dark", persist=False)
+        qapp.processEvents()
+        dark_after = {
+            win.issues_list.item(i).foreground().color().name().lower()
+            for i in range(win.issues_list.count())
+        }
+        assert dark_after.issubset(dark_expected)
+    finally:
+        win.close()
+        apply_dark_theme(qapp)
+
+
+def test_live_theme_switch_preserves_cheatsheet_count_badge_status(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Регрессия QA-2: refresh_theme в Шпаргалке ГОСТ сохраняет статус счётчика ok/warning."""
+    apply_dark_theme(qapp)
+    win = MainWindow(
+        presets_path=tmp_path / "presets.json",
+        imported_tables_dir=tmp_path / "tables",
+        autosave_path=tmp_path / "autosave" / "draft.gostrep",
+        recent_projects_path=tmp_path / "recent.json",
+        ui_settings_path=tmp_path / "ui_settings.json",
+    )
+    cheat = None
+    try:
+        cheat = win.open_gost_cheatsheet_dialog()
+        qapp.processEvents()
+        assert cheat.count_badge.property("badge") == "ok"
+
+        win.set_ui_theme("light", persist=False)
+        qapp.processEvents()
+        assert cheat.count_badge.property("badge") == "ok"
+
+        cheat.search_edit.setText("несуществующий_запрос_xyz_12345")
+        qapp.processEvents()
+        assert cheat.count_badge.property("badge") == "warning"
+
+        win.set_ui_theme("dark", persist=False)
+        qapp.processEvents()
+        assert cheat.count_badge.property("badge") == "warning"
+    finally:
+        if cheat is not None:
+            cheat.close()
+        win.close()
+        apply_dark_theme(qapp)
