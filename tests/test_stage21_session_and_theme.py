@@ -192,17 +192,34 @@ def test_main_window_recovery_prompt_delete_choice(
 
 def test_ui_settings_persistence_and_fallback(tmp_path: Path) -> None:
     settings_path = tmp_path / "ui_settings.json"
-    assert load_ui_settings(settings_path) == {"theme": "dark"}
+    assert load_ui_settings(settings_path) == {
+        "theme": "dark",
+        "live_preview_enabled": False,
+        "spellcheck_enabled": True,
+    }
 
     save_ui_settings({"theme": "light"}, settings_path)
-    assert json.loads(settings_path.read_text(encoding="utf-8")) == {"theme": "light"}
-    assert load_ui_settings(settings_path) == {"theme": "light"}
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {
+        "theme": "light",
+        "live_preview_enabled": False,
+        "spellcheck_enabled": True,
+    }
+    assert load_ui_settings(settings_path)["theme"] == "light"
+
+    # Слияние настроек: изменение превью не затирает тему
+    save_ui_settings({"live_preview_enabled": True}, settings_path)
+    loaded = load_ui_settings(settings_path)
+    assert loaded == {
+        "theme": "light",
+        "live_preview_enabled": True,
+        "spellcheck_enabled": True,
+    }
 
     # Битый JSON или неизвестное значение безопасно откатываются на dark
     settings_path.write_text('{"theme": "neon"}', encoding="utf-8")
-    assert load_ui_settings(settings_path) == {"theme": "dark"}
+    assert load_ui_settings(settings_path)["theme"] == "dark"
     settings_path.write_text("{broken", encoding="utf-8")
-    assert load_ui_settings(settings_path) == {"theme": "dark"}
+    assert load_ui_settings(settings_path)["theme"] == "dark"
 
 
 def test_light_theme_icons_and_fusion_switching(qapp: QApplication, tmp_path: Path) -> None:
@@ -255,7 +272,7 @@ def test_light_theme_icons_and_fusion_switching(qapp: QApplication, tmp_path: Pa
         assert get_current_theme() == "light"
         assert win.action_theme_light.isChecked() is True
         assert win.action_theme_dark.isChecked() is False
-        assert load_ui_settings(settings_file) == {"theme": "light"}
+        assert load_ui_settings(settings_file)["theme"] == "light"
         assert theme_colors("light")["bg_window"] == "#F4F6FA"
 
         # Проверка вёрстки на компактных разрешениях (регрессии v2.0.3)
@@ -269,7 +286,7 @@ def test_light_theme_icons_and_fusion_switching(qapp: QApplication, tmp_path: Pa
         apply_light_theme(qapp)
         win.set_ui_theme("dark")
         assert get_current_theme() == "dark"
-        assert load_ui_settings(settings_file) == {"theme": "dark"}
+        assert load_ui_settings(settings_file)["theme"] == "dark"
     finally:
         win.close()
         apply_dark_theme(qapp)

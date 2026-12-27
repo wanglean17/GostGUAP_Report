@@ -20,8 +20,10 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QIcon,
+    QKeySequence,
     QPainter,
     QPixmap,
+    QShortcut,
     QTextCursor,
     QTextFormat,
 )
@@ -29,6 +31,8 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -47,6 +51,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QSystemTrayIcon,
     QTabWidget,
+    QTextBrowser,
     QTextEdit,
     QToolButton,
     QTreeWidget,
@@ -116,8 +121,21 @@ from core.project_io import (
 from core.validator import IssueLevel, ValidationIssue, has_errors, validate_report
 from core.version import APP_NAME, APP_VERSION
 from core.docx_importer import DocxImportResult
+from core.doc_stats import compute_doc_stats
+from core.ipynb_importer import (
+    DEFAULT_IMPORTED_IMAGES_DIR,
+    IpynbImportOptions,
+    import_ipynb_file,
+)
+from core.live_preview import render_preview_html
 from core.project_starter import ProjectStarterResult, merge_starter_into_markdown
 from core.prompt_pipeline import replace_section_in_markdown
+from core.spellcheck import DEFAULT_USER_DICT_PATH, add_to_user_dict, load_user_dict
+from core.table_markdown import find_table_at_line
+from ui.command_palette import CommandPaletteDialog, PaletteCommand
+from ui.formula_dialog import FormulaDialog
+from ui.spell_highlighter import SpellSyntaxHighlighter
+from ui.table_editor_dialog import TableEditorDialog
 from core.updater import GITHUB_REPO_URL, UpdateCheckResult, check_for_updates
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.bibliography_dialog import BibliographyDialog
@@ -382,6 +400,8 @@ class MainWindow(QMainWindow):
         profile_manager: ProfileManager | None = None,
         recent_projects_path: Path | str | None = None,
         ui_settings_path: Path | str | None = None,
+        user_dict_path: Path | str | None = None,
+        imported_images_dir: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -429,6 +449,22 @@ class MainWindow(QMainWindow):
             if ui_settings_path is not None
             else DEFAULT_UI_SETTINGS_PATH
         )
+        self._user_dict_path: Path = (
+            Path(user_dict_path)
+            if user_dict_path is not None
+            else DEFAULT_USER_DICT_PATH
+        )
+        self._imported_images_dir: Path = (
+            Path(imported_images_dir)
+            if imported_images_dir is not None
+            else DEFAULT_IMPORTED_IMAGES_DIR
+        )
+        _ui_cfg = load_ui_settings(self._ui_settings_path)
+        self._live_preview_enabled: bool = bool(_ui_cfg.get("live_preview_enabled", False))
+        self._spellcheck_enabled: bool = bool(_ui_cfg.get("spellcheck_enabled", True))
+        self._session_ignored_words: set[str] = set()
+        self._zen_mode: bool = False
+        self._zen_prev_state: dict[str, bool] = {}
         self._enable_autosave_recovery_prompt = enable_autosave_recovery_prompt
         self._confirm_on_close = confirm_on_close
 
@@ -459,9 +495,16 @@ class MainWindow(QMainWindow):
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(300)
+        self._preview_timer.timeout.connect(self._update_live_preview_and_stats)
+
         self._build_ui()
+        self._setup_shortcuts()
         self._sync_export_table_align_from_options()
         self._refresh_validation()
+        self._update_live_preview_and_stats()
         self._suppress_dirty = False
         self.set_dirty(False)
 
@@ -484,9 +527,11 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        root.addWidget(self._build_top_bar())
+        self.top_bar = self._build_top_bar()
+        root.addWidget(self.top_bar)
 
         content = QWidget()
+        self.content_widget = content
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(12, 10, 12, 10)
         content_layout.setSpacing(8)
@@ -501,6 +546,10 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.tabs, 1)
 
         root.addWidget(content, 1)
+        self.doc_stats_label = QLabel("≈ 1 стр. А4 | 100% текст / 0% код")
+        self.doc_stats_label.setObjectName("MutedLabel")
+        self.doc_stats_label.setContentsMargins(8, 0, 8, 0)
+        self.statusBar().addPermanentWidget(self.doc_stats_label)
         self.statusBar().showMessage("Готово к работе")
 
     def _build_menu_bar(self) -> None:
@@ -528,6 +577,12 @@ class MainWindow(QMainWindow):
         self.action_file_save_as = QAction("Сохранить как...", self)
         self.action_file_save_as.triggered.connect(self._on_save_project)
         self.file_menu.addAction(self.action_file_save_as)
+
+        self.file_menu.addSeparator()
+
+        self.action_import_ipynb = QAction("Импорт из Jupyter Notebook (.ipynb)...", self)
+        self.action_import_ipynb.triggered.connect(self.open_ipynb_import_dialog)
+        self.file_menu.addAction(self.action_import_ipynb)
 
         self.tools_menu = menu_bar.addMenu("Инструменты")
 
@@ -572,6 +627,32 @@ class MainWindow(QMainWindow):
         self.theme_action_group.addAction(self.action_theme_light)
         self.view_menu.addAction(self.action_theme_light)
         self._sync_theme_menu_checks()
+
+        self.view_menu.addSeparator()
+
+        self.action_toggle_live_preview = QAction("Живое превью (Ctrl+Shift+P)", self)
+        self.action_toggle_live_preview.setCheckable(True)
+        self.action_toggle_live_preview.setChecked(self._live_preview_enabled)
+        self.action_toggle_live_preview.triggered.connect(self.set_live_preview_enabled)
+        self.view_menu.addAction(self.action_toggle_live_preview)
+
+        self.action_toggle_spellcheck = QAction("Проверка орфографии", self)
+        self.action_toggle_spellcheck.setCheckable(True)
+        self.action_toggle_spellcheck.setChecked(self._spellcheck_enabled)
+        self.action_toggle_spellcheck.triggered.connect(self.set_spellcheck_enabled)
+        self.view_menu.addAction(self.action_toggle_spellcheck)
+
+        self.action_toggle_zen_mode = QAction("Zen-mode (F11)", self)
+        self.action_toggle_zen_mode.setCheckable(True)
+        self.action_toggle_zen_mode.setChecked(False)
+        self.action_toggle_zen_mode.triggered.connect(self.set_zen_mode)
+        self.view_menu.addAction(self.action_toggle_zen_mode)
+
+        self.view_menu.addSeparator()
+
+        self.action_command_palette = QAction("Палитра команд (Ctrl+K)...", self)
+        self.action_command_palette.triggered.connect(self.open_command_palette)
+        self.view_menu.addAction(self.action_command_palette)
 
         self.help_menu = menu_bar.addMenu("Справка")
 
@@ -743,37 +824,65 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        toolbar_top = QHBoxLayout()
-        toolbar_top.setSpacing(8)
-        toolbar_bottom = QHBoxLayout()
-        toolbar_bottom.setSpacing(8)
+        # Компактная плашка выхода из Zen-mode (скрыта в обычном режиме)
+        self.zen_exit_bar = QFrame()
+        zen_bar_layout = QHBoxLayout(self.zen_exit_bar)
+        zen_bar_layout.setContentsMargins(8, 4, 8, 4)
+        zen_bar_layout.setSpacing(8)
+        self.zen_info_label = QLabel("Zen-mode: фокусное редактирование")
+        self.zen_info_label.setObjectName("MutedLabel")
+        self.zen_exit_btn = QPushButton("Выйти из Zen-mode (Esc / F11)")
+        self.zen_exit_btn.clicked.connect(lambda: self.set_zen_mode(False))
+        zen_bar_layout.addWidget(self.zen_info_label)
+        zen_bar_layout.addStretch(1)
+        zen_bar_layout.addWidget(self.zen_exit_btn)
+        self.zen_exit_bar.setVisible(False)
+        layout.addWidget(self.zen_exit_bar)
 
-        self.load_md_btn = QPushButton("Загрузить .md / .txt")
+        self.md_toolbar_widget = QWidget()
+        tb_layout = QVBoxLayout(self.md_toolbar_widget)
+        tb_layout.setContentsMargins(0, 0, 0, 0)
+        tb_layout.setSpacing(6)
+
+        toolbar_top = QHBoxLayout()
+        toolbar_top.setSpacing(6)
+        toolbar_bottom = QHBoxLayout()
+        toolbar_bottom.setSpacing(6)
+
+        self.load_md_btn = QPushButton("Загрузить .md")
+        self.load_md_btn.setToolTip("Загрузить Markdown-файл (.md / .txt)")
         self.load_md_btn.clicked.connect(self._on_load_markdown_file)
 
         self.clear_md_btn = QPushButton("Очистить")
         self.clear_md_btn.clicked.connect(self._on_clear_markdown)
 
-        self.autofix_typography_btn = QPushButton("Автофикс типографики")
+        self.autofix_typography_btn = QPushButton("Автофикс")
         self.autofix_typography_btn.setToolTip(
             "Безопасно исправить неразрывные пробелы, лишние пробелы и прямые кавычки вне кода/LaTeX/URL"
         )
         self.autofix_typography_btn.clicked.connect(self.apply_typography_autofix)
 
-        self.bibliography_btn = QPushButton("Библиография (ГОСТ)")
+        self.bibliography_btn = QPushButton("Библиография")
         self.bibliography_btn.setToolTip(
             "Конструктор списка использованных источников по ГОСТ Р 7.0.100-2018 и проверка ссылок [N]"
         )
         self.bibliography_btn.clicked.connect(self.open_bibliography_dialog)
 
         self.insert_gost_btn = QToolButton()
-        self.insert_gost_btn.setText("Вставить ГОСТ-блок")
+        self.insert_gost_btn.setText("Вставка ▾")
         self.insert_gost_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.insert_gost_btn.setToolTip(
-            "Быстрая вставка шаблонов: Реферат, Термины, Сокращения, Примечание, Источник, Подрисуночный текст, Приложение"
+            "Вставка ГОСТ-блоков, LaTeX-формулы и визуальной таблицы Markdown"
         )
         gost_btn_menu = QMenu(self.insert_gost_btn)
         self._populate_gost_snippets_menu(gost_btn_menu)
+        gost_btn_menu.addSeparator()
+        self.action_insert_formula = QAction("Формула (LaTeX)...", gost_btn_menu)
+        self.action_insert_formula.triggered.connect(self.open_formula_dialog)
+        gost_btn_menu.addAction(self.action_insert_formula)
+        self.action_insert_table = QAction("Таблица Markdown...", gost_btn_menu)
+        self.action_insert_table.triggered.connect(self.open_table_editor_dialog)
+        gost_btn_menu.addAction(self.action_insert_table)
         self.insert_gost_btn.setMenu(gost_btn_menu)
 
         self.insert_skeleton_btn = QPushButton("Типовая структура")
@@ -781,6 +890,16 @@ class MainWindow(QMainWindow):
             "Вставить стартовый Markdown-каркас для активного типа работы"
         )
         self.insert_skeleton_btn.clicked.connect(self._on_insert_skeleton_clicked)
+
+        self.toggle_preview_btn = QPushButton("Превью")
+        self.toggle_preview_btn.setCheckable(True)
+        self.toggle_preview_btn.setChecked(self._live_preview_enabled)
+        self.toggle_preview_btn.setToolTip("Показать/скрыть быстрое офлайн-превью (Ctrl+Shift+P)")
+        self.toggle_preview_btn.toggled.connect(self.set_live_preview_enabled)
+
+        self.command_palette_btn = QPushButton("Команды")
+        self.command_palette_btn.setToolTip("Открыть палитру команд (Ctrl+K)")
+        self.command_palette_btn.clicked.connect(self.open_command_palette)
 
         self.parse_btn = QPushButton("Разобрать текст")
         self.parse_btn.setProperty("variant", "primary")
@@ -798,14 +917,17 @@ class MainWindow(QMainWindow):
 
         toolbar_bottom.addWidget(self.autofix_typography_btn)
         toolbar_bottom.addWidget(self.bibliography_btn)
+        toolbar_bottom.addWidget(self.toggle_preview_btn)
+        toolbar_bottom.addWidget(self.command_palette_btn)
         toolbar_bottom.addStretch(1)
         toolbar_bottom.addWidget(self.parse_btn)
 
-        layout.addLayout(toolbar_top)
-        layout.addLayout(toolbar_bottom)
+        tb_layout.addLayout(toolbar_top)
+        tb_layout.addLayout(toolbar_bottom)
+        layout.addWidget(self.md_toolbar_widget)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        layout.addWidget(splitter, 1)
+        self.md_splitter = QSplitter(Qt.Orientation.Horizontal)
+        layout.addWidget(self.md_splitter, 1)
 
         # Редактор Markdown
         left = QWidget()
@@ -822,21 +944,31 @@ class MainWindow(QMainWindow):
             "Вставьте сюда Markdown-текст отчёта (например, сгенерированный по промту с вкладки 5)\n"
             "и нажмите «Разобрать текст»."
         )
+        self.markdown_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.markdown_edit.customContextMenuRequested.connect(self._on_markdown_context_menu)
         self.markdown_edit.textChanged.connect(self._on_markdown_text_changed)
+        self._spell_highlighter = SpellSyntaxHighlighter(
+            self.markdown_edit.document(),
+            enabled=self._spellcheck_enabled,
+            user_dict=load_user_dict(self._user_dict_path),
+        )
         left_layout.addWidget(md_lbl)
         left_layout.addWidget(self.markdown_edit, 1)
-        splitter.addWidget(left)
+        self.md_splitter.addWidget(left)
 
-        # Дерево структуры и warnings парсера
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(6, 0, 0, 0)
+        # Правая панель QSplitter: мини-вкладки «Структура» / «Превью»
+        self.md_right_tabs = QTabWidget()
+        self.md_right_tabs.setDocumentMode(True)
+
+        struct_page = QWidget()
+        right_layout = QVBoxLayout(struct_page)
+        right_layout.setContentsMargins(6, 6, 0, 0)
         right_layout.setSpacing(6)
-        tree_lbl = QLabel("Распознанная структура документа (нажмите на элемент для перехода)")
+        tree_lbl = QLabel("Распознанная структура документа (нажмите для перехода)")
         tree_lbl.setObjectName("SectionHint")
         self.structure_tree = QTreeWidget()
         self.structure_tree.setHeaderLabels(["Элемент", "Детали"])
-        self.structure_tree.setColumnWidth(0, 260)
+        self.structure_tree.setColumnWidth(0, 220)
         self.structure_tree.setAlternatingRowColors(True)
         self.structure_tree.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         self.structure_tree.itemClicked.connect(self._on_structure_item_clicked)
@@ -854,8 +986,25 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(warn_lbl)
         right_layout.addWidget(self.parser_warnings_list, 1)
 
-        splitter.addWidget(right)
-        splitter.setSizes([640, 460])
+        self.md_right_tabs.addTab(struct_page, "Структура")
+
+        preview_page = QWidget()
+        preview_layout = QVBoxLayout(preview_page)
+        preview_layout.setContentsMargins(6, 6, 0, 0)
+        preview_layout.setSpacing(6)
+        preview_lbl = QLabel("Быстрое офлайн-превью (обновление с дебаунсом)")
+        preview_lbl.setObjectName("SectionHint")
+        self.live_preview_browser = QTextBrowser()
+        self.live_preview_browser.setOpenExternalLinks(True)
+        preview_layout.addWidget(preview_lbl)
+        preview_layout.addWidget(self.live_preview_browser, 1)
+
+        self.md_right_tabs.addTab(preview_page, "Превью")
+        self.md_right_tabs.setCurrentIndex(1 if self._live_preview_enabled else 0)
+        self.md_right_tabs.currentChanged.connect(self._on_md_right_tab_changed)
+
+        self.md_splitter.addWidget(self.md_right_tabs)
+        self.md_splitter.setSizes([600, 420])
 
         return page
 
@@ -1317,10 +1466,14 @@ class MainWindow(QMainWindow):
     def _on_markdown_text_changed(self) -> None:
         self._clear_markdown_highlight()
         self._mark_dirty()
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.start()
 
     def _on_assets_changed(self) -> None:
         self._mark_dirty()
         self._refresh_validation()
+        if hasattr(self, "_preview_timer") and self._live_preview_enabled:
+            self._preview_timer.start()
 
     def _sync_export_table_align_from_options(self) -> None:
         if not hasattr(self, "export_table_align_combo") or self._syncing_table_align:
@@ -2412,12 +2565,16 @@ class MainWindow(QMainWindow):
         self.markdown_edit.setFocus()
 
         selection = QTextEdit.ExtraSelection()
+        colors = theme_colors()
         if level == IssueLevel.ERROR:
-            bg = QColor(239, 68, 68, 72)
+            bg = QColor(colors["text_error"])
+            bg.setAlpha(68)
         elif level == IssueLevel.WARNING:
-            bg = QColor(245, 158, 11, 72)
+            bg = QColor(colors["text_warning"])
+            bg.setAlpha(68)
         else:
-            bg = QColor(59, 130, 246, 68)
+            bg = QColor(colors["accent"])
+            bg.setAlpha(58)
         selection.format.setBackground(bg)
         selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
         selection.cursor = cursor
@@ -3181,6 +3338,11 @@ class MainWindow(QMainWindow):
             self.prompt_tab.refresh_theme()
         if hasattr(self, "pdf_preview_panel") and hasattr(self.pdf_preview_panel, "refresh_theme"):
             self.pdf_preview_panel.refresh_theme()
+        if hasattr(self, "_spell_highlighter"):
+            self._spell_highlighter.refresh_theme()
+        if hasattr(self, "live_preview_browser"):
+            self.refresh_live_preview()
+        self._apply_zen_bar_style()
         self.update()
         label = "Светлая тема" if chosen == "light" else "Тёмная тема"
         self.statusBar().showMessage(f"Применена тема оформления: {label}", 3000)
@@ -3572,12 +3734,422 @@ class MainWindow(QMainWindow):
                 + details,
             )
 
+    # ------------------------------------------------------------------
+    # Этап 2.2-1: Живое превью (A4), статистика/орфография (N8),
+    # формулы/таблицы (N3), импорт .ipynb (N2), Zen-mode и Ctrl+K (N13)
+    # ------------------------------------------------------------------
+
+    def _setup_shortcuts(self) -> None:
+        self._sc_live_preview = QShortcut(QKeySequence("Ctrl+Shift+P"), self)
+        self._sc_live_preview.activated.connect(self.toggle_live_preview)
+
+        self._sc_palette = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._sc_palette.activated.connect(self.open_command_palette)
+
+        self._sc_zen_f11 = QShortcut(QKeySequence("F11"), self)
+        self._sc_zen_f11.activated.connect(self.toggle_zen_mode)
+
+        self._sc_zen_ctrl = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._sc_zen_ctrl.activated.connect(self.toggle_zen_mode)
+
+        self._sc_zen_esc = QShortcut(QKeySequence("Escape"), self)
+        self._sc_zen_esc.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._sc_zen_esc.activated.connect(self.exit_zen_mode_if_active)
+
+    def _apply_zen_bar_style(self) -> None:
+        if not hasattr(self, "zen_exit_bar"):
+            return
+        colors = theme_colors()
+        self.zen_exit_bar.setStyleSheet(
+            f"QFrame {{ background-color: {colors['bg_card']}; "
+            f"border: 1px solid {colors['border_card']}; border-radius: 6px; }}"
+        )
+
+    def _on_md_right_tab_changed(self, index: int) -> None:
+        is_preview = index == 1
+        self._live_preview_enabled = is_preview
+        if hasattr(self, "toggle_preview_btn") and self.toggle_preview_btn.isChecked() != is_preview:
+            self.toggle_preview_btn.blockSignals(True)
+            self.toggle_preview_btn.setChecked(is_preview)
+            self.toggle_preview_btn.blockSignals(False)
+        if hasattr(self, "action_toggle_live_preview"):
+            self.action_toggle_live_preview.setChecked(is_preview)
+        if is_preview:
+            self.refresh_live_preview()
+        try:
+            save_ui_settings({"live_preview_enabled": is_preview}, self._ui_settings_path)
+        except OSError:
+            pass
+
+    def toggle_live_preview(self) -> bool:
+        return self.set_live_preview_enabled(not self._live_preview_enabled)
+
+    def set_live_preview_enabled(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        self._live_preview_enabled = enabled
+        if hasattr(self, "md_right_tabs"):
+            target_idx = 1 if enabled else 0
+            if self.md_right_tabs.currentIndex() != target_idx:
+                self.md_right_tabs.blockSignals(True)
+                self.md_right_tabs.setCurrentIndex(target_idx)
+                self.md_right_tabs.blockSignals(False)
+        if hasattr(self, "toggle_preview_btn"):
+            self.toggle_preview_btn.blockSignals(True)
+            self.toggle_preview_btn.setChecked(enabled)
+            self.toggle_preview_btn.blockSignals(False)
+        if hasattr(self, "action_toggle_live_preview"):
+            self.action_toggle_live_preview.setChecked(enabled)
+        if enabled:
+            self.refresh_live_preview()
+        try:
+            save_ui_settings({"live_preview_enabled": enabled}, self._ui_settings_path)
+        except OSError:
+            pass
+        return enabled
+
+    def refresh_live_preview(self) -> None:
+        if not hasattr(self, "live_preview_browser"):
+            return
+        text = self.markdown_edit.toPlainText() if hasattr(self, "markdown_edit") else ""
+        opts = self.get_report_options()
+        assets = self.assets_panel.get_assets() if hasattr(self, "assets_panel") else {}
+        work_num = self.title_form.get_title_data().work_number if hasattr(self, "title_form") else "1"
+        html_doc = render_preview_html(
+            text,
+            options=opts,
+            assets=assets,
+            theme=get_current_theme(),
+            work_num=work_num or "1",
+            body_font_size=opts.body_font_size,
+        )
+        vbar = self.live_preview_browser.verticalScrollBar()
+        scroll_pos = vbar.value() if vbar is not None else 0
+        self.live_preview_browser.setHtml(html_doc)
+        if vbar is not None:
+            vbar.setValue(scroll_pos)
+
+    def refresh_doc_stats(self) -> None:
+        if not hasattr(self, "doc_stats_label") or not hasattr(self, "markdown_edit"):
+            return
+        text = self.markdown_edit.toPlainText()
+        opts = self.get_report_options()
+        stats = compute_doc_stats(text, body_font_size=opts.body_font_size)
+        self.doc_stats_label.setText(stats.format_summary())
+        self.doc_stats_label.setToolTip(
+            f"Слов: {stats.word_count} | Знаков (без пробелов): {stats.char_count_no_spaces} | "
+            f"Строк кода: {stats.code_lines} | Строк таблиц: {stats.table_rows} | "
+            f"Слотов рисунков: {stats.figure_slots} | Формул: {stats.formula_blocks}"
+        )
+
+    def _update_live_preview_and_stats(self) -> None:
+        self.refresh_doc_stats()
+        if self._live_preview_enabled:
+            self.refresh_live_preview()
+
+    def toggle_spellcheck(self) -> bool:
+        return self.set_spellcheck_enabled(not self._spellcheck_enabled)
+
+    def set_spellcheck_enabled(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        self._spellcheck_enabled = enabled
+        if hasattr(self, "action_toggle_spellcheck"):
+            self.action_toggle_spellcheck.setChecked(enabled)
+        if hasattr(self, "_spell_highlighter"):
+            self._spell_highlighter.set_enabled(enabled)
+        try:
+            save_ui_settings({"spellcheck_enabled": enabled}, self._ui_settings_path)
+        except OSError:
+            pass
+        state_lbl = "включена" if enabled else "выключена"
+        self.statusBar().showMessage(f"Офлайн-проверка орфографии {state_lbl}", 2500)
+        return enabled
+
+    def _on_markdown_context_menu(self, pos) -> None:  # noqa: ANN001
+        menu = self.markdown_edit.createStandardContextMenu()
+        if hasattr(self, "_spell_highlighter") and self._spellcheck_enabled:
+            cursor = self.markdown_edit.cursorForPosition(pos)
+            block = cursor.block()
+            col = cursor.positionInBlock()
+            issue = self._spell_highlighter.issue_at_position(block, col)
+            if issue is not None:
+                menu.addSeparator()
+                info_act = QAction(issue.message, menu)
+                info_act.setEnabled(False)
+                menu.addAction(info_act)
+
+                if issue.suggestion:
+                    def _apply_fix(_checked: bool = False, b=block, iss=issue) -> None:
+                        c = QTextCursor(b)
+                        c.setPosition(b.position() + iss.start)
+                        c.setPosition(b.position() + iss.end, QTextCursor.MoveMode.KeepAnchor)
+                        c.insertText(iss.suggestion)
+
+                    fix_act = QAction(f"Заменить на «{issue.suggestion}»", menu)
+                    fix_act.triggered.connect(_apply_fix)
+                    menu.addAction(fix_act)
+
+                def _ignore_word(_checked: bool = False, w=issue.word) -> None:
+                    self._session_ignored_words.add(w.lower())
+                    combined = load_user_dict(self._user_dict_path) | self._session_ignored_words
+                    self._spell_highlighter.set_user_dict(combined)
+
+                def _add_word(_checked: bool = False, w=issue.word) -> None:
+                    updated = add_to_user_dict(w, self._user_dict_path)
+                    self._spell_highlighter.set_user_dict(updated | self._session_ignored_words)
+                    self.statusBar().showMessage(f"Слово «{w}» добавлено в пользовательский словарь", 3000)
+
+                ign_act = QAction("Игнорировать в этой сессии", menu)
+                ign_act.triggered.connect(_ignore_word)
+                menu.addAction(ign_act)
+
+                add_act = QAction("Добавить в словарь", menu)
+                add_act.triggered.connect(_add_word)
+                menu.addAction(add_act)
+        menu.exec(self.markdown_edit.mapToGlobal(pos))
+
+    def open_formula_dialog(self) -> bool:
+        """Открыть визуальный конструктор LaTeX-формул (N3) и вставить результат."""
+        dlg = FormulaDialog(parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        md = dlg.build_markdown()
+        if not md:
+            return False
+        return self.insert_text_into_editor(md, status_message="Формула LaTeX вставлена в редактор")
+
+    def open_table_editor_dialog(self) -> bool:
+        """Открыть визуальный редактор Markdown-таблицы (N3).
+
+        Если курсор стоит внутри таблицы — загружает её и заменяет на месте.
+        """
+        text = self.markdown_edit.toPlainText()
+        cursor = self.markdown_edit.textCursor()
+        existing = find_table_at_line(text, cursor.blockNumber())
+        dlg = TableEditorDialog(initial_table=existing, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        md = dlg.build_markdown()
+        if not md:
+            return False
+
+        if existing is not None and existing.start_line is not None and existing.end_line is not None:
+            lines = text.splitlines()
+            updated_lines = lines[: existing.start_line] + md.splitlines() + lines[existing.end_line + 1 :]
+            trailing = "\n" if text.endswith("\n") else ""
+            new_text = "\n".join(updated_lines) + trailing
+            self.tabs.setCurrentIndex(1)
+            doc_cursor = self.markdown_edit.textCursor()
+            doc_cursor.beginEditBlock()
+            doc_cursor.select(QTextCursor.SelectionType.Document)
+            doc_cursor.insertText(new_text)
+            doc_cursor.endEditBlock()
+            self.statusBar().showMessage("Таблица Markdown обновлена", 3500)
+            return True
+
+        return self.insert_text_into_editor(md, status_message="Таблица Markdown вставлена в редактор")
+
+    def open_ipynb_import_dialog(self) -> bool:
+        """Выбрать файл Jupyter Notebook (.ipynb), задать опции и импортировать (N2)."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт из Jupyter Notebook (.ipynb)",
+            "",
+            "Jupyter Notebook (*.ipynb);;Все файлы (*)",
+        )
+        if not file_path:
+            return False
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Опции импорта .ipynb")
+        dlg_layout = QVBoxLayout(dlg)
+        dlg_layout.setContentsMargins(14, 14, 14, 14)
+        dlg_layout.setSpacing(8)
+        dlg_layout.addWidget(QLabel(f"Файл: {Path(file_path).name}"))
+
+        chk_text = QCheckBox("Включать текстовые выводы ячеек")
+        chk_text.setChecked(True)
+        chk_images = QCheckBox("Извлекать встроенные графики (PNG/JPEG) и привязывать к слотам")
+        chk_images.setChecked(True)
+        chk_tables = QCheckBox("Преобразовывать HTML-таблицы pandas в Markdown")
+        chk_tables.setChecked(True)
+        chk_replace = QCheckBox("Заменить текущий текст отчёта (иначе дописать в конец)")
+        chk_replace.setChecked(False)
+
+        for chk in (chk_text, chk_images, chk_tables, chk_replace):
+            dlg_layout.addWidget(chk)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        dlg_layout.addWidget(buttons)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        opts = IpynbImportOptions(
+            include_text_outputs=chk_text.isChecked(),
+            include_images=chk_images.isChecked(),
+            include_html_tables=chk_tables.isChecked(),
+        )
+        return self.import_ipynb_from_path(
+            file_path,
+            options=opts,
+            replace_existing=chk_replace.isChecked(),
+        )
+
+    def import_ipynb_from_path(
+        self,
+        path: str | Path,
+        *,
+        options: IpynbImportOptions | None = None,
+        replace_existing: bool = False,
+    ) -> bool:
+        """Импортировать ``.ipynb`` в редактор вкладки 2 и привязать извлечённые графики к слотам."""
+        try:
+            res = import_ipynb_file(
+                path,
+                options=options,
+                images_dir=self._imported_images_dir,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка импорта .ipynb", str(exc))
+            return False
+
+        if not res.markdown.strip():
+            QMessageBox.information(self, "Импорт .ipynb", "В выбранном ноутбуке нет содержимого для импорта.")
+            return False
+
+        current = self.markdown_edit.toPlainText().strip()
+        if replace_existing or not current:
+            new_text = res.markdown
+        else:
+            new_text = current + "\n\n" + res.markdown
+
+        self.tabs.setCurrentIndex(1)
+        self.markdown_edit.setPlainText(new_text)
+        parse_res = self.parse_current_markdown()
+
+        # Автоматическая привязка извлечённых PNG/JPEG к созданным слотам рисунков
+        attached = 0
+        if res.image_paths and parse_res is not None:
+            merged_assets = {k: list(v) for k, v in self.assets_panel.get_assets().items()}
+            for slot in parse_res.document.slots:
+                if slot.kind != "figure":
+                    continue
+                matched_path = res.image_paths.get(slot.label)
+                if matched_path is None:
+                    for key, img_path in res.image_paths.items():
+                        if f"[ВСТАВИТЬ СКРИНШОТ: {key}]" in (slot.raw_marker or ""):
+                            matched_path = img_path
+                            break
+                if matched_path:
+                    merged_assets[slot.slot_id] = [matched_path]
+                    attached += 1
+            if attached:
+                self.assets_panel.set_assets(merged_assets)
+                self._refresh_validation()
+                if self._live_preview_enabled:
+                    self.refresh_live_preview()
+
+        self.set_dirty(True)
+        self.statusBar().showMessage(
+            f"Импортирован .ipynb: ячеек кода {res.code_cells_count}, "
+            f"таблиц {res.tables_count}, графиков {res.images_count} (привязано {attached})",
+            5000,
+        )
+        return True
+
+    def toggle_zen_mode(self) -> bool:
+        return self.set_zen_mode(not self._zen_mode)
+
+    def exit_zen_mode_if_active(self) -> None:
+        if self._zen_mode:
+            self.set_zen_mode(False)
+
+    def set_zen_mode(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        if enabled == self._zen_mode:
+            return self._zen_mode
+        if enabled:
+            self._zen_prev_state = {
+                "top_bar": not self.top_bar.isHidden(),
+                "tab_bar": not self.tabs.tabBar().isHidden(),
+                "toolbar": not self.md_toolbar_widget.isHidden(),
+                "right_tabs": not self.md_right_tabs.isHidden(),
+                "status_bar": not self.statusBar().isHidden(),
+                "tab_index": self.tabs.currentIndex(),
+            }
+            self.tabs.setCurrentIndex(1)
+            self.top_bar.setVisible(False)
+            self.tabs.tabBar().setVisible(False)
+            self.md_toolbar_widget.setVisible(False)
+            self.md_right_tabs.setVisible(self._live_preview_enabled)
+            self.statusBar().setVisible(False)
+            self.zen_exit_bar.setVisible(True)
+            self._apply_zen_bar_style()
+            self.markdown_edit.setFocus()
+        else:
+            prev = self._zen_prev_state
+            self.top_bar.setVisible(bool(prev.get("top_bar", True)))
+            self.tabs.tabBar().setVisible(bool(prev.get("tab_bar", True)))
+            self.md_toolbar_widget.setVisible(bool(prev.get("toolbar", True)))
+            self.md_right_tabs.setVisible(bool(prev.get("right_tabs", True)))
+            self.statusBar().setVisible(bool(prev.get("status_bar", True)))
+            self.zen_exit_bar.setVisible(False)
+            self._zen_prev_state = {}
+
+        self._zen_mode = enabled
+        if hasattr(self, "action_toggle_zen_mode"):
+            self.action_toggle_zen_mode.setChecked(enabled)
+        return self._zen_mode
+
+    def _build_palette_commands(self) -> list[PaletteCommand]:
+        return [
+            PaletteCommand("tab_1", "Перейти на вкладку 1: Титульный лист", lambda: self.tabs.setCurrentIndex(0), category="Навигация"),
+            PaletteCommand("tab_2", "Перейти на вкладку 2: Текст отчёта", lambda: self.tabs.setCurrentIndex(1), category="Навигация"),
+            PaletteCommand("tab_3", "Перейти на вкладку 3: Вложения", lambda: self.tabs.setCurrentIndex(2), category="Навигация"),
+            PaletteCommand("tab_4", "Перейти на вкладку 4: Проверка и сборка DOCX", lambda: self.tabs.setCurrentIndex(3), category="Навигация"),
+            PaletteCommand("tab_5", "Перейти на вкладку 5: Промт для ИИ", lambda: self.tabs.setCurrentIndex(4), category="Навигация"),
+            PaletteCommand("toggle_preview", "Переключить живое превью (A4)", self.toggle_live_preview, shortcut="Ctrl+Shift+P", category="Вид"),
+            PaletteCommand("toggle_zen", "Переключить Zen-mode", self.toggle_zen_mode, shortcut="F11", category="Вид"),
+            PaletteCommand("toggle_spell", "Вкл/выкл офлайн-орфографию", self.toggle_spellcheck, category="Вид"),
+            PaletteCommand("theme_dark", "Включить тёмную тему", lambda: self.set_ui_theme("dark"), category="Вид"),
+            PaletteCommand("theme_light", "Включить светлую тему", lambda: self.set_ui_theme("light"), category="Вид"),
+            PaletteCommand("insert_formula", "Вставить формулу (LaTeX)...", self.open_formula_dialog, category="Вставка"),
+            PaletteCommand("insert_table", "Вставить / редактировать таблицу Markdown...", self.open_table_editor_dialog, category="Вставка"),
+            PaletteCommand("import_ipynb", "Импорт из Jupyter Notebook (.ipynb)...", self.open_ipynb_import_dialog, category="Файл"),
+            PaletteCommand("import_docx", "Переверстать .docx по ГОСТ...", self.open_docx_import_dialog, category="Инструменты"),
+            PaletteCommand("pdf_extractor", "PDF-методичка...", self.open_pdf_extractor_dialog, category="Инструменты"),
+            PaletteCommand("tree_dialog", "Сгенерировать дерево каталогов проекта...", self.assets_panel.open_directory_tree_dialog, category="Инструменты"),
+            PaletteCommand("sync_project", "Синхронизировать слоты с папкой проекта", self.assets_panel.sync_with_project, category="Инструменты"),
+            PaletteCommand("cheatsheet", "Шпаргалка ГОСТ ГУАП...", self.open_gost_cheatsheet_dialog, category="Справка"),
+            PaletteCommand("autofix", "Автофикс типографики", self.apply_typography_autofix, category="Текст"),
+            PaletteCommand("parse", "Разобрать текст отчёта", self.parse_current_markdown, category="Текст"),
+            PaletteCommand("build_docx", "Собрать итоговый DOCX", self._on_build_docx, category="Файл"),
+            PaletteCommand("save", "Сохранить проект", self._on_quick_save_project, shortcut="Ctrl+S", category="Файл"),
+        ]
+
+    def open_command_palette(self) -> bool:
+        """Открыть всплывающую палитру команд (Ctrl+K, N13)."""
+        dlg = CommandPaletteDialog(self._build_palette_commands(), parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        cmd = dlg.selected_command()
+        if cmd is not None:
+            cmd.callback()
+            return True
+        return False
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self._confirm_on_close and not self._confirm_discard_changes():
             event.ignore()
             return
         if hasattr(self, "_autosave_timer"):
             self._autosave_timer.stop()
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.stop()
         self._autosave_manager.mark_session_closed()
         if hasattr(self, "prompt_tab") and self.prompt_tab._gen_worker is not None:
             if self.prompt_tab._gen_worker.isRunning():

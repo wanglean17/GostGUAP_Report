@@ -27,6 +27,11 @@ MAX_RECENT_PROJECTS = 10
 DEFAULT_UI_SETTINGS_PATH = get_data_path("ui_settings.json")
 VALID_THEMES = ("dark", "light")
 DEFAULT_THEME = "dark"
+DEFAULT_UI_SETTINGS: dict[str, Any] = {
+    "theme": DEFAULT_THEME,
+    "live_preview_enabled": False,
+    "spellcheck_enabled": True,
+}
 
 
 def _atomic_write_json(path: Path, payload: Any) -> Path:
@@ -273,25 +278,39 @@ def clear_recent_projects(store_path: Path | str = DEFAULT_RECENT_PROJECTS_PATH)
 # ---------------------------------------------------------------------------
 
 
+def _normalize_ui_settings(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = dict(DEFAULT_UI_SETTINGS)
+    if isinstance(base, dict):
+        result.update(base)
+    if isinstance(raw, dict):
+        if "theme" in raw:
+            candidate = str(raw.get("theme", DEFAULT_THEME)).strip().lower()
+            result["theme"] = candidate if candidate in VALID_THEMES else result.get("theme", DEFAULT_THEME)
+        if "live_preview_enabled" in raw:
+            result["live_preview_enabled"] = bool(raw["live_preview_enabled"])
+        if "spellcheck_enabled" in raw:
+            result["spellcheck_enabled"] = bool(raw["spellcheck_enabled"])
+    # Финальная санитизация
+    if result.get("theme") not in VALID_THEMES:
+        result["theme"] = DEFAULT_THEME
+    result["live_preview_enabled"] = bool(result.get("live_preview_enabled", False))
+    result["spellcheck_enabled"] = bool(result.get("spellcheck_enabled", True))
+    return result
+
+
 def load_ui_settings(path: Path | str = DEFAULT_UI_SETTINGS_PATH) -> dict[str, Any]:
     """Загрузить настройки UI из ``data/ui_settings.json`` с безопасными дефолтами."""
     raw = _read_json_safe(Path(path))
-    theme = DEFAULT_THEME
-    if isinstance(raw, dict):
-        candidate = str(raw.get("theme", DEFAULT_THEME)).strip().lower()
-        if candidate in VALID_THEMES:
-            theme = candidate
-    return {"theme": theme}
+    return _normalize_ui_settings(raw)
 
 
 def save_ui_settings(
     settings: dict[str, Any],
     path: Path | str = DEFAULT_UI_SETTINGS_PATH,
 ) -> dict[str, Any]:
-    """Атомарно сохранить настройки UI в ``data/ui_settings.json``."""
-    theme = str(settings.get("theme", DEFAULT_THEME)).strip().lower()
-    if theme not in VALID_THEMES:
-        theme = DEFAULT_THEME
-    payload = {"theme": theme}
-    _atomic_write_json(Path(path), payload)
+    """Атомарно сохранить настройки UI в ``data/ui_settings.json`` (слияние с текущими)."""
+    target = Path(path)
+    existing = _read_json_safe(target)
+    payload = _normalize_ui_settings(settings, base=existing if isinstance(existing, dict) else None)
+    _atomic_write_json(target, payload)
     return payload
