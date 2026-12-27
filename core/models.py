@@ -613,6 +613,31 @@ class DocBlock:
 
 
 @dataclass
+class FootnoteDef:
+    """Определение сноски ГОСТ (``[^id]: Текст сноски``)."""
+
+    note_id: str
+    text: str
+    source_line: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "note_id": self.note_id,
+            "text": self.text,
+            "source_line": self.source_line,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FootnoteDef:
+        raw_line = data.get("source_line")
+        return cls(
+            note_id=str(data.get("note_id", "")),
+            text=str(data.get("text", "")),
+            source_line=int(raw_line) if raw_line is not None else None,
+        )
+
+
+@dataclass
 class ReportDocument:
     """Complete parsed report ready for DOCX generation."""
 
@@ -621,6 +646,7 @@ class ReportDocument:
     blocks: list[DocBlock] = field(default_factory=list)
     slots: list[AssetSlot] = field(default_factory=list)
     references: list[str] = field(default_factory=list)
+    footnotes: list[FootnoteDef] = field(default_factory=list)
     doc_type: str = "lab"
     extra_meta: dict[str, Any] = field(default_factory=dict)
     source_project_dir: str = ""
@@ -632,6 +658,7 @@ class ReportDocument:
             "blocks": [b.to_dict() for b in self.blocks],
             "slots": [s.to_dict() for s in self.slots],
             "references": list(self.references),
+            "footnotes": [fn.to_dict() for fn in self.footnotes],
             "doc_type": self.doc_type or "lab",
             "extra_meta": dict(self.extra_meta),
         }
@@ -654,6 +681,11 @@ class ReportDocument:
             blocks=[DocBlock.from_dict(b) for b in data.get("blocks", [])],
             slots=[AssetSlot.from_dict(s) for s in data.get("slots", [])],
             references=[str(r) for r in data.get("references", [])],
+            footnotes=[
+                FootnoteDef.from_dict(fn)
+                for fn in data.get("footnotes", [])
+                if isinstance(fn, dict) and fn.get("note_id")
+            ],
             doc_type=doc_type,
             extra_meta=extra_meta,
         )

@@ -13,6 +13,7 @@ from core.security import validate_zip_archive
 from docx import Document as DocxDocument
 from docx.document import Document as DocumentType
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -1211,8 +1212,70 @@ class _ExtractedImage:
     is_floating: bool  # True для wp:anchor, False для wp:inline
 
 
+def _load_docx_footnotes(doc: DocumentType) -> dict[str, str]:
+    """Прочитать пользовательские сноски из ``word/footnotes.xml`` (``w:id -> текст``)."""
+    fn_part = None
+    try:
+        for rel in doc.part.rels.values():
+            if rel.reltype == RT.FOOTNOTES and not rel.is_external:
+                fn_part = rel.target_part
+                break
+    except Exception:  # noqa: BLE001
+        return {}
+    if fn_part is None:
+        return {}
+    blob = getattr(fn_part, "blob", b"")
+    if not blob:
+        return {}
+    try:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, dtd_validation=False)
+        root = etree.fromstring(blob, parser=parser)
+    except etree.XMLSyntaxError:
+        return {}
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    result: dict[str, str] = {}
+    for fn_el in root.findall(f"{{{w_ns}}}footnote"):
+        fn_type = (fn_el.get(f"{{{w_ns}}}type") or "").strip().lower()
+        fn_id = (fn_el.get(f"{{{w_ns}}}id") or "").strip()
+        if not fn_id or fn_id in ("-1", "0") or fn_type in ("separator", "continuationseparator"):
+            continue
+        p_texts: list[str] = []
+        for p_el in fn_el.findall(f"{{{w_ns}}}p"):
+            buf: list[str] = []
+            for child in p_el:
+                ln = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
+                if ln == "r":
+                    for r_ch in child:
+                        r_ln = r_ch.tag.rsplit("}", 1)[-1] if isinstance(r_ch.tag, str) else ""
+                        if r_ln == "t" and r_ch.text:
+                            buf.append(r_ch.text)
+                        elif r_ln == "tab":
+                            buf.append(" ")
+                        elif r_ln == "br":
+                            buf.append(" ")
+                        # footnoteRef пропускаем, чтобы не дублировать номер
+                elif ln == "hyperlink":
+                    link_buf: list[str] = []
+                    for r_el in child.findall(f"{{{w_ns}}}r"):
+                        for r_ch in r_el:
+                            r_ln = r_ch.tag.rsplit("}", 1)[-1] if isinstance(r_ch.tag, str) else ""
+                            if r_ln == "t" and r_ch.text:
+                                link_buf.append(r_ch.text)
+                    if link_buf:
+                        buf.append("".join(link_buf))
+            joined = "".join(buf).strip()
+            if joined:
+                p_texts.append(joined)
+        full_text = " ".join(p_texts).strip()
+        if full_text:
+            result[fn_id] = full_text
+    return result
+
+
 def _extract_paragraph_contents(
     paragraph: Paragraph,
+    footnote_resolver: Any = None,
 ) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], list[_ExtractedImage], list[str]]:
     """Разобрать содержимое ``<w:p>``:
 
@@ -1254,7 +1317,14 @@ def _extract_paragraph_contents(
                 _inspect_drawing(child)
             elif ln == "pict":
                 _inspect_pict(child)
-            elif ln in ("footnoteReference", "endnoteReference"):
+            elif ln == "footnoteReference":
+                fn_id = (child.get(qn("w:id")) or "").strip()
+                marker = footnote_resolver(fn_id) if (footnote_resolver is not None and fn_id) else None
+                if marker:
+                    buf.append(marker)
+                else:
+                    _add_risky("сноска")
+            elif ln == "endnoteReference":
                 _add_risky("сноска")
         return "".join(buf)
 
@@ -1601,6 +1671,19 @@ def import_docx_for_gost(
 
     doc = DocxDocument(str(src_path))
     default_font, default_size = _get_doc_defaults_font(doc)
+    docx_fn_texts = _load_docx_footnotes(doc)
+    used_fn_map: dict[str, int] = {}
+    ordered_fn_defs: list[tuple[int, str]] = []
+
+    def _resolve_footnote(fn_id: str) -> str | None:
+        if fn_id not in docx_fn_texts:
+            return None
+        seq = used_fn_map.get(fn_id)
+        if seq is None:
+            seq = len(ordered_fn_defs) + 1
+            used_fn_map[fn_id] = seq
+            ordered_fn_defs.append((seq, docx_fn_texts[fn_id]))
+        return f"[^{seq}]"
 
     audit_entries: list[AuditEntry] = []
     manual_items: list[AuditEntry] = []
@@ -2092,7 +2175,9 @@ def import_docx_for_gost(
         st_name = _style_name(p)
         st_low = st_name.lower()
         st_id_low = _style_id_low(p)
-        raw_text, formulas, hyperlinks, images, risky_objects = _extract_paragraph_contents(p)
+        raw_text, formulas, hyperlinks, images, risky_objects = _extract_paragraph_contents(
+            p, footnote_resolver=_resolve_footnote
+        )
         text = raw_text.strip()
         plain_text = p.text.strip()
 
@@ -2852,6 +2937,12 @@ def import_docx_for_gost(
         md_lines.pop()
 
     # Убираем ведущие пустые строки и синхронизируем номера строк в аудите
+    if ordered_fn_defs:
+        _ensure_blank_line()
+        for seq, fn_text in ordered_fn_defs:
+            _emit_line(f"[^{seq}]: {fn_text}")
+        stats["footnotes"] = len(ordered_fn_defs)
+
     leading_blanks = 0
     while leading_blanks < len(md_lines) and md_lines[leading_blanks] == "":
         leading_blanks += 1

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from typing import Mapping, Sequence
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -60,8 +62,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.ai_client import AIConfigStore
+from core.ai_client import AICancelledError, AIConfig, AIConfigStore, sanitize_secret
+from core.inline_ai import (
+    INLINE_AI_ACTIONS,
+    InlinePromptSpec,
+    build_inline_prompt,
+    run_inline_ai_action,
+)
 from core.blank_generator import export_companion_blanks
+from core.cross_refs import get_block_anchor_id
 from core.doc_types import (
     get_doc_type_spec,
     list_doc_types,
@@ -132,6 +141,8 @@ from core.project_starter import ProjectStarterResult, merge_starter_into_markdo
 from core.prompt_pipeline import replace_section_in_markdown
 from core.spellcheck import DEFAULT_USER_DICT_PATH, add_to_user_dict, load_user_dict
 from core.table_markdown import find_table_at_line
+from ui.ai_diff_dialog import AIDiffDialog, AIOfflinePromptDialog
+from ui.ai_settings_dialog import AISettingsDialog
 from ui.command_palette import CommandPaletteDialog, PaletteCommand
 from ui.formula_dialog import FormulaDialog
 from ui.spell_highlighter import SpellSyntaxHighlighter
@@ -141,6 +152,7 @@ from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
 from ui.bibliography_dialog import BibliographyDialog
 from ui.cheatsheet_dialog import GostCheatsheetDialog
 from ui.docx_import_dialog import DocxImportDialog
+from ui.experiment_wizard_dialog import ExperimentWizardDialog
 from ui.pdf_extractor_dialog import PdfExtractorDialog
 from ui.pdf_preview_widget import PdfPreviewPanel
 from ui.profile_editor_dialog import ProfileEditorDialog
@@ -338,6 +350,45 @@ class BuildReportWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             cleanup_preview_path(preview_dir)
             self.failed.emit(f"Непредвиденная ошибка сборки: {exc}")
+
+
+class InlineAIWorker(QThread):
+    """Фоновый поток точечного ИИ-помощника на вкладке 2 (с поддержкой отмены)."""
+
+    finished_ok = Signal(str)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        config: AIConfig,
+        spec: InlinePromptSpec,
+        cancel_event: threading.Event,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._spec = spec
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        try:
+            text = run_inline_ai_action(
+                self._config,
+                self._spec,
+                cancel_event=self._cancel_event,
+            )
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+                return
+            self.finished_ok.emit(text)
+        except AICancelledError:
+            self.cancelled.emit()
+        except Exception as exc:  # noqa: BLE001
+            if self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                self.failed.emit(sanitize_secret(str(exc), self._config.api_key))
 
 
 class VkrBundleWorker(QThread):
@@ -883,6 +934,11 @@ class MainWindow(QMainWindow):
         self.action_insert_table = QAction("Таблица Markdown...", gost_btn_menu)
         self.action_insert_table.triggered.connect(self.open_table_editor_dialog)
         gost_btn_menu.addAction(self.action_insert_table)
+        self.action_experiment_wizard = QAction(
+            "Замеры (Excel/CSV) → таблица + график...", gost_btn_menu
+        )
+        self.action_experiment_wizard.triggered.connect(self.open_experiment_wizard_dialog)
+        gost_btn_menu.addAction(self.action_experiment_wizard)
         self.insert_gost_btn.setMenu(gost_btn_menu)
 
         self.insert_skeleton_btn = QPushButton("Типовая структура")
@@ -3905,7 +3961,203 @@ class MainWindow(QMainWindow):
                 add_act = QAction("Добавить в словарь", menu)
                 add_act.triggered.connect(_add_word)
                 menu.addAction(add_act)
+
+        menu.addSeparator()
+        ai_menu = menu.addMenu("ИИ-помощник")
+        for action in INLINE_AI_ACTIONS:
+            act = QAction(action.label, ai_menu)
+            act.setToolTip(action.description)
+            act.triggered.connect(
+                lambda _checked=False, k=action.key: self.trigger_inline_ai_action(k)
+            )
+            ai_menu.addAction(act)
+        ai_menu.addSeparator()
+        ai_cfg_act = QAction("Настройки API / Ollama / LM Studio...", ai_menu)
+        ai_cfg_act.triggered.connect(self._open_ai_settings_from_editor)
+        ai_menu.addAction(ai_cfg_act)
+
         menu.exec(self.markdown_edit.mapToGlobal(pos))
+
+    def _open_ai_settings_from_editor(self) -> bool:
+        store = self._ai_config_store or AIConfigStore()
+        dlg = AISettingsDialog(store=store, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.statusBar().showMessage("Настройки API нейросети сохранены", 3000)
+            return True
+        return False
+
+    def _apply_inline_ai_result(self, spec: InlinePromptSpec, new_text: str) -> None:
+        cleaned = (new_text or "").strip()
+        if not cleaned:
+            return
+        cursor = self.markdown_edit.textCursor()
+        full_text = self.markdown_edit.toPlainText()
+        cursor.beginEditBlock()
+        try:
+            if spec.insert_mode == "insert_after":
+                ins_pos = max(0, min(len(full_text), spec.replace_end))
+                cursor.setPosition(ins_pos)
+                prefix = "\n\n" if ins_pos > 0 else ""
+                cursor.insertText(f"{prefix}{cleaned}")
+            else:
+                s_pos = max(0, min(len(full_text), spec.replace_start))
+                e_pos = max(s_pos, min(len(full_text), spec.replace_end))
+                cursor.setPosition(s_pos)
+                cursor.setPosition(e_pos, QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(cleaned)
+        finally:
+            cursor.endEditBlock()
+        self.markdown_edit.setTextCursor(cursor)
+        self.statusBar().showMessage(f"ИИ-помощник: применён результат ({spec.action_label})", 4000)
+
+    def _run_inline_ai_worker(self, config: AIConfig, spec: InlinePromptSpec) -> None:
+        if getattr(self, "_inline_ai_worker", None) is not None and self._inline_ai_worker.isRunning():
+            self.statusBar().showMessage("Дождитесь завершения текущего запроса ИИ-помощника", 3000)
+            return
+
+        cancel_event = threading.Event()
+        worker = InlineAIWorker(config, spec, cancel_event, parent=self)
+        self._inline_ai_worker = worker
+
+        progress = QProgressDialog(
+            f"ИИ-помощник: {spec.action_label}…",
+            "Отмена",
+            0,
+            0,
+            self,
+        )
+        progress.setWindowTitle("ИИ-помощник")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+
+        def _cancel() -> None:
+            cancel_event.set()
+            progress.setLabelText("Отмена запроса…")
+
+        progress.canceled.connect(_cancel)
+
+        def _finish_cleanup() -> None:
+            progress.close()
+            progress.deleteLater()
+            if getattr(self, "_inline_ai_worker", None) is worker:
+                self._inline_ai_worker = None
+            worker.deleteLater()
+
+        def _on_ok(result_text: str) -> None:
+            _finish_cleanup()
+            dlg = AIDiffDialog(spec, result_text, parent=self)
+            dlg.exec()
+            if dlg.outcome == AIDiffDialog.RESULT_APPLY:
+                self._apply_inline_ai_result(spec, dlg.result_text())
+            elif dlg.outcome == AIDiffDialog.RESULT_RETRY:
+                self._run_inline_ai_worker(config, spec)
+
+        def _on_cancelled() -> None:
+            _finish_cleanup()
+            self.statusBar().showMessage("Запрос к ИИ-помощнику отменён", 3000)
+
+        def _on_failed(err: str) -> None:
+            _finish_cleanup()
+            self.statusBar().showMessage(f"Ошибка ИИ-помощника: {err}", 6000)
+
+        worker.finished_ok.connect(_on_ok)
+        worker.cancelled.connect(_on_cancelled)
+        worker.failed.connect(_on_failed)
+        progress.show()
+        worker.start()
+
+    def trigger_inline_ai_action(self, action_key: str, *, lint_message: str = "") -> bool:
+        """Запустить точечное действие ИИ-помощника на вкладке 2 (строго по клику)."""
+        md_text = self.markdown_edit.toPlainText()
+        cursor = self.markdown_edit.textCursor()
+        sel_text = cursor.selectedText().replace("\u2029", "\n")
+        sel_start = cursor.selectionStart() if cursor.hasSelection() else None
+        sel_end = cursor.selectionEnd() if cursor.hasSelection() else None
+
+        try:
+            spec = build_inline_prompt(
+                action_key,
+                markdown_text=md_text,
+                cursor_pos=cursor.position(),
+                selected_text=sel_text,
+                selection_start=sel_start,
+                selection_end=sel_end,
+                lint_message=lint_message,
+            )
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc), 5000)
+            return False
+
+        store = self._ai_config_store or AIConfigStore()
+        cfg = store.load()
+        if not cfg.is_ready():
+            dlg = AIOfflinePromptDialog(spec, parent=self)
+            dlg.exec()
+            if dlg.chosen_action == AIOfflinePromptDialog.ACTION_COPIED:
+                self.statusBar().showMessage(
+                    "Промт скопирован в буфер обмена (офлайн-режим)",
+                    4000,
+                )
+            elif dlg.chosen_action == AIOfflinePromptDialog.ACTION_OPEN_SETTINGS:
+                if self._open_ai_settings_from_editor():
+                    cfg_after = store.load()
+                    if cfg_after.is_ready():
+                        self._run_inline_ai_worker(cfg_after, spec)
+            return False
+
+        self._run_inline_ai_worker(cfg, spec)
+        return True
+
+    def open_experiment_wizard_dialog(self) -> bool:
+        """Открыть мастер «Excel/CSV замеров → ГОСТ-таблица + график 300 DPI» (N6)."""
+        dlg = ExperimentWizardDialog(output_dir=DEFAULT_IMPORTED_IMAGES_DIR, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        if not dlg.generated_markdown:
+            return False
+
+        self.insert_text_into_editor(
+            dlg.generated_markdown,
+            status_message="Таблица замеров и слот графика вставлены",
+        )
+        parse_res = self.parse_current_markdown()
+        doc = parse_res.document
+
+        attached = False
+        if dlg.saved_chart_path is not None and dlg.saved_chart_path.is_file():
+            target_slot_id = ""
+            if doc is not None:
+                for b in doc.blocks:
+                    if b.block_type == BlockType.FIGURE and b.slot_id:
+                        aid = get_block_anchor_id(b) or ""
+                        if dlg.figure_anchor and aid == dlg.figure_anchor:
+                            target_slot_id = b.slot_id
+                            break
+                if not target_slot_id and dlg.figure_caption:
+                    for s in doc.slots:
+                        if s.kind == "figure" and s.label.strip() == dlg.figure_caption:
+                            target_slot_id = s.slot_id
+                            break
+            if target_slot_id:
+                cards = self.assets_panel.slot_cards()
+                card = cards.get(target_slot_id)
+                if card is not None and hasattr(card, "append_managed_file"):
+                    card.append_managed_file(dlg.saved_chart_path)
+                    attached = True
+
+        if attached:
+            self.statusBar().showMessage(
+                "Таблица замеров вставлена, график 300 DPI прикреплён на вкладке «Вложения»",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Таблица замеров вставлена; график 300 DPI сохранён: {dlg.saved_chart_path.name if dlg.saved_chart_path else ''}",
+                5000,
+            )
+        return True
 
     def open_formula_dialog(self) -> bool:
         """Открыть визуальный конструктор LaTeX-формул (N3) и вставить результат."""
@@ -4119,6 +4371,18 @@ class MainWindow(QMainWindow):
             PaletteCommand("theme_light", "Включить светлую тему", lambda: self.set_ui_theme("light"), category="Вид"),
             PaletteCommand("insert_formula", "Вставить формулу (LaTeX)...", self.open_formula_dialog, category="Вставка"),
             PaletteCommand("insert_table", "Вставить / редактировать таблицу Markdown...", self.open_table_editor_dialog, category="Вставка"),
+            PaletteCommand("experiment_wizard", "Замеры (Excel/CSV) → таблица + график 300 DPI...", self.open_experiment_wizard_dialog, category="Вставка"),
+            PaletteCommand("composite_figure", "Составной рисунок ГОСТ (а, б, в, г)...", self.assets_panel.open_composite_figure_dialog, category="Вложения"),
+            *[
+                PaletteCommand(
+                    f"ai_{act.key}",
+                    f"ИИ-помощник: {act.label}",
+                    lambda k=act.key: self.trigger_inline_ai_action(k),
+                    category="ИИ-помощник",
+                )
+                for act in INLINE_AI_ACTIONS
+            ],
+            PaletteCommand("ai_settings", "Настройки API / Ollama / LM Studio...", self._open_ai_settings_from_editor, category="ИИ-помощник"),
             PaletteCommand("import_ipynb", "Импорт из Jupyter Notebook (.ipynb)...", self.open_ipynb_import_dialog, category="Файл"),
             PaletteCommand("import_docx", "Переверстать .docx по ГОСТ...", self.open_docx_import_dialog, category="Инструменты"),
             PaletteCommand("pdf_extractor", "PDF-методичка...", self.open_pdf_extractor_dialog, category="Инструменты"),

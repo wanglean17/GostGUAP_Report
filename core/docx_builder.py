@@ -19,15 +19,19 @@ from docx.document import Document as DocxDocument
 from docx.enum.section import WD_ORIENT
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
-from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Mm, Pt, RGBColor, Twips
+from lxml import etree
 from PIL import Image
 
 from core.blank_generator import build_assignment_document, export_companion_blanks
 from core.cross_refs import block_anchor_kind, get_block_anchor_id, resolve_xrefs
 from core.doc_types import get_doc_type_spec, parse_extra_meta, suggest_output_filename
+from core.footnotes import assign_footnote_numbers, split_text_and_footnotes
 from core.code_highlighter import (
     count_code_lines,
     fill_cell_with_code,
@@ -1248,6 +1252,11 @@ class _Builder:
             if old_lnum and old_lnum != new_lnum:
                 self.listing_num_map[old_lnum] = new_lnum
         self.anchor_targets: dict[str, tuple[str, str]] = self._build_anchor_targets()
+        fn_probe = ReportDocument(
+            blocks=self._all_final_blocks,
+            footnotes=list(getattr(report, "footnotes", None) or []),
+        )
+        self.footnote_id_map, self._ordered_footnotes = assign_footnote_numbers(fn_probe)
 
     # -- состояние ---------------------------------------------------------
 
@@ -1860,6 +1869,224 @@ class _Builder:
         link.append(run._r)  # переносим run внутрь w:hyperlink
         paragraph._p.append(link)
 
+    def _ensure_footnote_styles(self) -> None:
+        """Создать (при необходимости) встроенные стили FootnoteText и FootnoteReference."""
+        styles = self.doc.styles
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+        def _find_style_by_id(style_id: str):
+            for el in styles.element.findall(f"{{{w_ns}}}style"):
+                if el.get(f"{{{w_ns}}}styleId") == style_id:
+                    return el
+            return None
+
+        if _find_style_by_id("FootnoteText") is None:
+            st_el = OxmlElement("w:style")
+            st_el.set(qn("w:type"), "paragraph")
+            st_el.set(qn("w:styleId"), "FootnoteText")
+            name_el = OxmlElement("w:name")
+            name_el.set(qn("w:val"), "footnote text")
+            st_el.append(name_el)
+            based = OxmlElement("w:basedOn")
+            based.set(qn("w:val"), "Normal")
+            st_el.append(based)
+            ppr = OxmlElement("w:pPr")
+            spacing = OxmlElement("w:spacing")
+            spacing.set(qn("w:before"), "0")
+            spacing.set(qn("w:after"), "0")
+            spacing.set(qn("w:line"), "240")
+            spacing.set(qn("w:lineRule"), "auto")
+            ppr.append(spacing)
+            ind = OxmlElement("w:ind")
+            ind.set(qn("w:left"), "0")
+            ind.set(qn("w:firstLine"), "0")
+            ppr.append(ind)
+            jc = OxmlElement("w:jc")
+            jc.set(qn("w:val"), "both")
+            ppr.append(jc)
+            st_el.append(ppr)
+            rpr = OxmlElement("w:rPr")
+            _set_rfonts(rpr, self.font_name)
+            sz = OxmlElement("w:sz")
+            sz.set(qn("w:val"), "20")
+            rpr.append(sz)
+            sz_cs = OxmlElement("w:szCs")
+            sz_cs.set(qn("w:val"), "20")
+            rpr.append(sz_cs)
+            st_el.append(rpr)
+            styles.element.append(st_el)
+
+        if _find_style_by_id("FootnoteReference") is None:
+            st_el = OxmlElement("w:style")
+            st_el.set(qn("w:type"), "character")
+            st_el.set(qn("w:styleId"), "FootnoteReference")
+            name_el = OxmlElement("w:name")
+            name_el.set(qn("w:val"), "footnote reference")
+            st_el.append(name_el)
+            rpr = OxmlElement("w:rPr")
+            _set_rfonts(rpr, self.font_name)
+            va = OxmlElement("w:vertAlign")
+            va.set(qn("w:val"), "superscript")
+            rpr.append(va)
+            st_el.append(rpr)
+            styles.element.append(st_el)
+
+    def _add_footnote_ref(self, paragraph, num: int) -> None:
+        """Вставить нативный ``<w:footnoteReference w:id="N"/>`` со стилем верхнего индекса."""
+        r = OxmlElement("w:r")
+        rpr = OxmlElement("w:rPr")
+        rstyle = OxmlElement("w:rStyle")
+        rstyle.set(qn("w:val"), "FootnoteReference")
+        rpr.append(rstyle)
+        _set_rfonts(rpr, self.font_name)
+        va = OxmlElement("w:vertAlign")
+        va.set(qn("w:val"), "superscript")
+        rpr.append(va)
+        r.append(rpr)
+        fref = OxmlElement("w:footnoteReference")
+        fref.set(qn("w:id"), str(num))
+        r.append(fref)
+        paragraph._p.append(r)
+
+    def _build_footnote_run_rpr(self, *, italic: bool = False, color_hex: str | None = None, underline: bool = False):
+        rpr = OxmlElement("w:rPr")
+        _set_rfonts(rpr, self.font_name)
+        if italic:
+            rpr.append(OxmlElement("w:i"))
+            rpr.append(OxmlElement("w:iCs"))
+        if color_hex:
+            col = OxmlElement("w:color")
+            col.set(qn("w:val"), color_hex)
+            rpr.append(col)
+        if underline:
+            u = OxmlElement("w:u")
+            u.set(qn("w:val"), "single")
+            rpr.append(u)
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), "20")  # 10 пт
+        rpr.append(sz)
+        sz_cs = OxmlElement("w:szCs")
+        sz_cs.set(qn("w:val"), "20")
+        rpr.append(sz_cs)
+        return rpr
+
+    def _write_footnotes_part(self) -> None:
+        """Создать и подключить валидную часть OOXML ``word/footnotes.xml``."""
+        if not self._ordered_footnotes:
+            return
+        self._ensure_footnote_styles()
+
+        w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        xml_ns = "http://www.w3.org/XML/1998/namespace"
+        nsmap = {"w": w_ns, "r": r_ns}
+
+        root = etree.Element(f"{{{w_ns}}}footnotes", nsmap=nsmap)
+
+        def _append_separator_node(fn_type: str, fn_id: str, tag: str) -> None:
+            fn = etree.SubElement(root, f"{{{w_ns}}}footnote")
+            fn.set(f"{{{w_ns}}}type", fn_type)
+            fn.set(f"{{{w_ns}}}id", fn_id)
+            p = etree.SubElement(fn, f"{{{w_ns}}}p")
+            ppr = etree.SubElement(p, f"{{{w_ns}}}pPr")
+            sp = etree.SubElement(ppr, f"{{{w_ns}}}spacing")
+            sp.set(f"{{{w_ns}}}after", "0")
+            sp.set(f"{{{w_ns}}}line", "240")
+            sp.set(f"{{{w_ns}}}lineRule", "auto")
+            r = etree.SubElement(p, f"{{{w_ns}}}r")
+            etree.SubElement(r, f"{{{w_ns}}}{tag}")
+
+        # Обязательные системные разделители для MS Word и LibreOffice
+        _append_separator_node("separator", "-1", "separator")
+        _append_separator_node("continuationSeparator", "0", "continuationSeparator")
+
+        def _add_fn_text_run(p_el, text: str, *, italic: bool = False) -> None:
+            if not text:
+                return
+            r = etree.SubElement(p_el, f"{{{w_ns}}}r")
+            r.append(self._build_footnote_run_rpr(italic=italic))
+            t = etree.SubElement(r, f"{{{w_ns}}}t")
+            t.set(f"{{{xml_ns}}}space", "preserve")
+            t.text = text
+
+        for idx, fn_def in enumerate(self._ordered_footnotes, start=1):
+            fn = etree.SubElement(root, f"{{{w_ns}}}footnote")
+            fn.set(f"{{{w_ns}}}id", str(idx))
+            p = etree.SubElement(fn, f"{{{w_ns}}}p")
+            ppr = etree.SubElement(p, f"{{{w_ns}}}pPr")
+            ps = etree.SubElement(ppr, f"{{{w_ns}}}pStyle")
+            ps.set(f"{{{w_ns}}}val", "FootnoteText")
+            sp = etree.SubElement(ppr, f"{{{w_ns}}}spacing")
+            sp.set(f"{{{w_ns}}}before", "0")
+            sp.set(f"{{{w_ns}}}after", "0")
+            sp.set(f"{{{w_ns}}}line", "240")
+            sp.set(f"{{{w_ns}}}lineRule", "auto")
+            ind = etree.SubElement(ppr, f"{{{w_ns}}}ind")
+            ind.set(f"{{{w_ns}}}left", "0")
+            ind.set(f"{{{w_ns}}}firstLine", "0")
+            jc = etree.SubElement(ppr, f"{{{w_ns}}}jc")
+            jc.set(f"{{{w_ns}}}val", "both")
+
+            # Маркер номера сноски в самой сноске
+            ref_r = etree.SubElement(p, f"{{{w_ns}}}r")
+            ref_rpr = etree.SubElement(ref_r, f"{{{w_ns}}}rPr")
+            rs = etree.SubElement(ref_rpr, f"{{{w_ns}}}rStyle")
+            rs.set(f"{{{w_ns}}}val", "FootnoteReference")
+            _set_rfonts(ref_rpr, self.font_name)
+            va = etree.SubElement(ref_rpr, f"{{{w_ns}}}vertAlign")
+            va.set(f"{{{w_ns}}}val", "superscript")
+            etree.SubElement(ref_r, f"{{{w_ns}}}footnoteRef")
+
+            # Пробел после номера сноски
+            _add_fn_text_run(p, " ")
+
+            tokens = [tok.to_dict() for tok in tokenize_inline(fn_def.text)]
+            for tok in tokens:
+                kind = tok.get("type")
+                if kind == "hyperlink":
+                    url = str(tok.get("url", ""))
+                    label = str(tok.get("text") or url)
+                    # Для гиперссылки внутри footnotes.xml оставляем читаемый текст с синим подчёркиванием
+                    # (относительный rels footnotes.xml.rels можно добавить при наличии части).
+                    r = etree.SubElement(p, f"{{{w_ns}}}r")
+                    r.append(self._build_footnote_run_rpr(color_hex="0563C1", underline=True))
+                    t = etree.SubElement(r, f"{{{w_ns}}}t")
+                    t.set(f"{{{xml_ns}}}space", "preserve")
+                    t.text = label
+                    if label != url and url:
+                        _add_fn_text_run(p, f" ({url})")
+                elif kind == "math":
+                    render = render_inline_math(str(tok.get("latex", "")))
+                    if render.kind == "omml":
+                        p.append(render.element)
+                    else:
+                        _add_fn_text_run(p, render.text)
+                else:
+                    txt = str(tok.get("text", ""))
+                    if not tok.get("code"):
+                        txt = self._rewrite_references(txt)
+                        if self.anchor_targets:
+                            txt = resolve_xrefs(txt, self.anchor_targets)
+                        txt = self._fix_dashes(txt)
+                    _add_fn_text_run(p, txt, italic=bool(tok.get("italic")))
+
+        xml_bytes = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        existing_rel = None
+        for rel in self.doc.part.rels.values():
+            if rel.reltype == RT.FOOTNOTES and not rel.is_external:
+                existing_rel = rel
+                break
+        if existing_rel is not None:
+            existing_rel.target_part._blob = xml_bytes
+        else:
+            part = Part(
+                PackURI("/word/footnotes.xml"),
+                CT.WML_FOOTNOTES,
+                xml_bytes,
+                self.doc.part.package,
+            )
+            self.doc.part.relate_to(part, RT.FOOTNOTES)
+
     def _add_inline_tokens(
         self,
         paragraph,
@@ -1868,6 +2095,7 @@ class _Builder:
         bold: bool | None = None,
         rewrite_refs: bool = False,
         resolve_anchors: bool = True,
+        allow_footnotes: bool = True,
     ) -> None:
         token_texts: list[str] = []
         if rewrite_refs:
@@ -1895,23 +2123,48 @@ class _Builder:
             else:
                 text = tok.get("text", "")
                 if not tok.get("code"):
-                    # Сначала старые ручные ссылки (пока [рис:id] ещё не раскрыт),
-                    # затем именованные кросс-ссылки — без двойного переписывания.
-                    if rewrite_refs:
-                        text = self._rewrite_references(
-                            text,
-                            prefix_before="".join(token_texts[:idx]),
-                            suffix_after="".join(token_texts[idx + 1 :]),
-                        )
-                    if resolve_anchors and self.anchor_targets:
-                        text = resolve_xrefs(text, self.anchor_targets)
-                    text = self._fix_dashes(text)
-                self._run(
-                    paragraph,
-                    text,
-                    italic=True if tok.get("italic") else None,
-                    bold=bold,
-                )
+                    if allow_footnotes and self.footnote_id_map and "[^" in text:
+                        segments = split_text_and_footnotes(text)
+                    else:
+                        segments = [("text", text)]
+                    for seg_kind, seg_val in segments:
+                        if seg_kind == "footnote":
+                            fn_num = self.footnote_id_map.get(seg_val)
+                            if fn_num is not None:
+                                self._add_footnote_ref(paragraph, fn_num)
+                            else:
+                                self._run(
+                                    paragraph,
+                                    f"[^{seg_val}]",
+                                    italic=True if tok.get("italic") else None,
+                                    bold=bold,
+                                )
+                        else:
+                            # Сначала старые ручные ссылки (пока [рис:id] ещё не раскрыт),
+                            # затем именованные кросс-ссылки — без двойного переписывания.
+                            seg_text = seg_val
+                            if rewrite_refs:
+                                seg_text = self._rewrite_references(
+                                    seg_text,
+                                    prefix_before="".join(token_texts[:idx]),
+                                    suffix_after="".join(token_texts[idx + 1 :]),
+                                )
+                            if resolve_anchors and self.anchor_targets:
+                                seg_text = resolve_xrefs(seg_text, self.anchor_targets)
+                            seg_text = self._fix_dashes(seg_text)
+                            self._run(
+                                paragraph,
+                                seg_text,
+                                italic=True if tok.get("italic") else None,
+                                bold=bold,
+                            )
+                else:
+                    self._run(
+                        paragraph,
+                        text,
+                        italic=True if tok.get("italic") else None,
+                        bold=bold,
+                    )
 
     def _add_inlines(
         self,
@@ -2892,6 +3145,9 @@ class _Builder:
             self.appendix_heading(final_lbl, hdr)
             self._run_sequence(children, include_refs=False)
         self.current_appendix = None
+
+        if self._ordered_footnotes:
+            self._write_footnotes_part()
 
     def _dispatch(self, block: DocBlock) -> None:
         bt = block.block_type

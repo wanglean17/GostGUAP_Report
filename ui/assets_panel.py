@@ -48,6 +48,7 @@ from core.tables_import import (
     load_table_from_xlsx,
 )
 from ui.chart_dialog import ChartBuilderDialog
+from ui.composite_figure_dialog import CompositeFigureDialog
 from ui.flowchart_dialog import FlowchartDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style, theme_colors
@@ -974,6 +975,12 @@ class AssetsPanel(QWidget):
         )
         self.create_flowchart_btn.clicked.connect(lambda: self.open_flowchart_dialog())
 
+        self.composite_figure_btn = QPushButton("Составной (а, б)...")
+        self.composite_figure_btn.setToolTip(
+            "Склеить 2–4 изображения в составной рисунок ГОСТ с подписями а), б), в), г)"
+        )
+        self.composite_figure_btn.clicked.connect(lambda: self.open_composite_figure_dialog())
+
         self.open_editor_on_paste_check = QCheckBox("Открывать редактор после Ctrl+V")
         self.open_editor_on_paste_check.setChecked(False)
         self.open_editor_on_paste_check.setToolTip(
@@ -984,6 +991,7 @@ class AssetsPanel(QWidget):
         header_actions.addWidget(self.refresh_from_disk_btn)
         header_actions.addWidget(self.chart_from_md_btn)
         header_actions.addWidget(self.create_flowchart_btn)
+        header_actions.addWidget(self.composite_figure_btn)
         header_actions.addStretch(1)
         header_actions.addWidget(self.open_editor_on_paste_check)
 
@@ -1531,3 +1539,59 @@ class AssetsPanel(QWidget):
             return saved_path
 
         return None
+
+    # ------------------------------------------------------------------
+    # Составные рисунки ГОСТ (а, б, в, г)
+    # ------------------------------------------------------------------
+
+    def open_composite_figure_dialog(
+        self,
+        target_slot_id: str | None = None,
+        initial_images: Sequence[str | Path] = (),
+    ) -> Path | None:
+        """Открыть сборщик составных рисунков и прикрепить PNG к выбранному слоту."""
+        body_fs = 12.0
+        if self._current_doc is not None:
+            raw_fs = getattr(self._current_doc.options, "body_font_size", 12)
+            body_fs = float(raw_fs) if raw_fs in (12, 14) else 12.0
+
+        init_imgs = list(initial_images)
+        if not init_imgs and target_slot_id and target_slot_id in self._cards:
+            card = self._cards[target_slot_id]
+            if isinstance(card, FigureSlotCard) and 2 <= len(card.files()) <= 4:
+                init_imgs = list(card.files())
+
+        dialog = CompositeFigureDialog(
+            initial_images=init_imgs,
+            default_font_pt=body_fs,
+            output_dir=self._pasted_images_dir,
+            figure_slots=self._list_figure_slots(),
+            initial_slot_id=target_slot_id or self.active_slot_id(),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.saved_path is None:
+            return None
+
+        final_path = dialog.saved_path
+        if dialog.open_in_editor:
+            img = QImage(str(final_path))
+            if not img.isNull():
+                editor = ScreenshotEditorDialog(img, parent=self)
+                if editor.exec() == QDialog.DialogCode.Accepted and editor.has_changes():
+                    edited = editor.result_image()
+                    edited.save(str(final_path), "PNG")
+
+        slot_id = dialog.selected_slot_id
+        if slot_id and slot_id in self._cards:
+            card = self._cards[slot_id]
+            if isinstance(card, FigureSlotCard):
+                card.append_managed_file(final_path)
+                self.focus_slot(slot_id)
+                self.status_message.emit(
+                    f"Составной рисунок ГОСТ сохранён и прикреплён к «{card.title_label.text()}»"
+                )
+                return final_path
+
+        self.insert_figure_placeholder_requested.emit("Составной рисунок", str(final_path))
+        self.status_message.emit(f"Составной рисунок ГОСТ сохранён: {final_path.name}")
+        return final_path

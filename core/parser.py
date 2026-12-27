@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.cross_refs import extract_anchor_id
+from core.footnotes import extract_footnote_definitions
 from core.models import (
     APPENDIX_FORBIDDEN_LABELS,
     AssetSlot,
@@ -717,6 +718,7 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     """Разобрать Markdown-отчёт. ``work_num`` — номер работы для подписей."""
     work = str(work_num)
     numbered_lines, hints = _clean_ai_noise_with_lines(text)
+    numbered_lines, footnotes, fn_warnings = extract_footnote_definitions(numbered_lines)
     lines = [ln for _, ln in numbered_lines]
     line_nos = [no for no, _ in numbered_lines]
     n = len(lines)
@@ -747,6 +749,9 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
         item = ParserWarning(message=message, source_line=source_line)
         warning_items.append(item)
         warnings.append(str(item))
+
+    for fn_msg, fn_line in fn_warnings:
+        add_warning(fn_msg, source_line=fn_line)
 
     def new_slot(
         kind: str,
@@ -1634,7 +1639,11 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
     _group_figures(blocks)
     references = _collect_references(blocks)
     doc = ReportDocument(
-        title=TitleData(work_number=work), blocks=blocks, slots=slots, references=references
+        title=TitleData(work_number=work),
+        blocks=blocks,
+        slots=slots,
+        references=references,
+        footnotes=footnotes,
     )
     return ParseResult(doc, hints, warnings, warning_items)
 

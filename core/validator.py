@@ -17,6 +17,7 @@ from core.cross_refs import (
     iter_xrefs,
 )
 from core.doc_types import get_doc_type_spec
+from core.footnotes import collect_document_footnote_refs
 from core.code_highlighter import count_code_lines, validate_line_range
 from core.gost_flowchart import validate_gost_flow
 from core.mermaid_renderer import (
@@ -922,7 +923,44 @@ def validate_report(
             )
 
     issues.extend(_validate_cross_references(doc.blocks))
+    issues.extend(_validate_footnotes(doc))
     return issues
+
+
+def _validate_footnotes(doc: ReportDocument) -> list[ValidationIssue]:
+    """Проверить ссылки ``[^id]`` без определения и неиспользуемые определения сносок."""
+    out: list[ValidationIssue] = []
+    defs = list(getattr(doc, "footnotes", None) or [])
+    defs_by_id = {fn.note_id: fn for fn in defs}
+    refs = collect_document_footnote_refs(doc)
+    used_ids: set[str] = set()
+    reported_missing: set[str] = set()
+
+    for note_id, src_line in refs:
+        if note_id in defs_by_id:
+            used_ids.add(note_id)
+        elif note_id not in reported_missing:
+            reported_missing.add(note_id)
+            out.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Сноска [^{note_id}] не имеет определения вида [^{note_id}]: Текст.",
+                    target_tab="text",
+                    source_line=src_line,
+                )
+            )
+
+    for fn in defs:
+        if fn.note_id not in used_ids:
+            out.append(
+                ValidationIssue(
+                    IssueLevel.WARNING,
+                    f"Определение сноски [^{fn.note_id}] не используется в тексте отчёта.",
+                    target_tab="text",
+                    source_line=fn.source_line,
+                )
+            )
+    return out
 
 
 def _iter_plain_text_spans(tokens: Sequence[Mapping[str, object]]) -> list[str]:

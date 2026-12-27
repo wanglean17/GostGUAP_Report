@@ -24,6 +24,7 @@ from core.ai_client import (
     AIConfigStore,
     get_provider_preset,
     is_dpapi_available,
+    normalize_provider_preset_key,
     test_connection,
 )
 from ui.theme import set_badge_style
@@ -169,7 +170,8 @@ class AISettingsDialog(QDialog):
     def _populate_from_config(self, cfg: AIConfig) -> None:
         self._loading = True
         try:
-            idx = self.provider_combo.findData(cfg.provider_preset)
+            preset_key = normalize_provider_preset_key(cfg.provider_preset)
+            idx = self.provider_combo.findData(preset_key)
             if idx < 0:
                 idx = self.provider_combo.findData("custom")
             if idx >= 0:
@@ -200,16 +202,33 @@ class AISettingsDialog(QDialog):
     def _on_base_url_changed(self, new_text: str) -> None:
         if self._loading or self._applying_preset:
             return
+        stripped = new_text.strip()
         current_key = str(self.provider_combo.currentData() or "custom")
         if current_key == "custom":
+            for p in AI_PROVIDER_PRESETS:
+                if p.base_url and stripped == p.base_url.strip():
+                    p_idx = self.provider_combo.findData(p.key)
+                    if p_idx >= 0:
+                        self.provider_combo.blockSignals(True)
+                        try:
+                            self.provider_combo.setCurrentIndex(p_idx)
+                        finally:
+                            self.provider_combo.blockSignals(False)
+                    break
             return
         preset = get_provider_preset(current_key)
-        if new_text.strip() != (preset.base_url or "").strip():
-            custom_idx = self.provider_combo.findData("custom")
-            if custom_idx >= 0:
+        if stripped != (preset.base_url or "").strip():
+            # Если пользователь ввёл адрес другого известного пресета — выбираем его.
+            target_key = "custom"
+            for p in AI_PROVIDER_PRESETS:
+                if p.base_url and stripped == p.base_url.strip():
+                    target_key = p.key
+                    break
+            target_idx = self.provider_combo.findData(target_key)
+            if target_idx >= 0:
                 self.provider_combo.blockSignals(True)
                 try:
-                    self.provider_combo.setCurrentIndex(custom_idx)
+                    self.provider_combo.setCurrentIndex(target_idx)
                 finally:
                     self.provider_combo.blockSignals(False)
 

@@ -106,10 +106,17 @@ AI_PROVIDER_PRESETS: tuple[AIProviderPreset, ...] = (
         requires_api_key=True,
     ),
     AIProviderPreset(
-        key="local",
-        label="Локальная LLM (Ollama / LM Studio)",
+        key="ollama",
+        label="Локальная модель (Ollama)",
         base_url="http://localhost:11434/v1",
         default_model="qwen2.5:7b",
+        requires_api_key=False,
+    ),
+    AIProviderPreset(
+        key="lmstudio",
+        label="Локальная модель (LM Studio)",
+        base_url="http://localhost:1234/v1",
+        default_model="local-model",
         requires_api_key=False,
     ),
     AIProviderPreset(
@@ -125,10 +132,40 @@ AI_PROVIDER_PRESETS_BY_KEY: dict[str, AIProviderPreset] = {
     preset.key: preset for preset in AI_PROVIDER_PRESETS
 }
 
+_LEGACY_PRESET_ALIASES: dict[str, str] = {
+    "local": "ollama",
+}
+
+
+def normalize_provider_preset_key(key: str) -> str:
+    """Преобразовать устаревший ключ пресета (например ``local`` → ``ollama``)."""
+    clean = (key or "").strip()
+    return _LEGACY_PRESET_ALIASES.get(clean, clean)
+
 
 def get_provider_preset(key: str) -> AIProviderPreset:
     """Вернуть пресет провайдера по ключу (fallback — custom)."""
-    return AI_PROVIDER_PRESETS_BY_KEY.get(key, AI_PROVIDER_PRESETS_BY_KEY["custom"])
+    norm = normalize_provider_preset_key(key)
+    return AI_PROVIDER_PRESETS_BY_KEY.get(norm, AI_PROVIDER_PRESETS_BY_KEY["custom"])
+
+
+def is_local_ai_url(base_url: str) -> bool:
+    """Проверить, указывает ли URL на локальный loopback-адрес (Ollama / LM Studio).
+
+    Используется исключительно в ``core/ai_client.py``; внешний SSRF-валидатор
+    ``core/security.py`` (``allow_local=False``) этим не ослабляется.
+    """
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in ("localhost", "127.0.0.1", "::1")
 
 
 @dataclass
@@ -146,6 +183,8 @@ class AIConfig:
         """Проверить, достаточно ли параметров для отправки запроса."""
         if not self.base_url.strip() or not self.model.strip():
             return False
+        if is_local_ai_url(self.base_url):
+            return True
         preset = get_provider_preset(self.provider_preset)
         if preset.requires_api_key and not self.api_key.strip():
             return False
@@ -342,7 +381,7 @@ class AIConfigStore:
         if not isinstance(data, dict):
             return AIConfig()
 
-        preset_key = str(data.get("provider_preset", "gemini"))
+        preset_key = normalize_provider_preset_key(str(data.get("provider_preset", "gemini")))
         preset = get_provider_preset(preset_key)
         base_url = str(data.get("base_url", preset.base_url))
         model = str(data.get("model", preset.default_model))
@@ -573,7 +612,7 @@ def _build_request_spec(
         raise AIError("Не указано имя модели.")
 
     preset = get_provider_preset(config.provider_preset)
-    if preset.requires_api_key and not key:
+    if preset.requires_api_key and not key and not is_local_ai_url(base):
         raise AIError("Не указан API-ключ для выбранного провайдера.")
 
     headers: dict[str, str] = {
@@ -842,6 +881,8 @@ def generate_report_markdown(
     system_prompt: str,
     user_message: str,
     cancel_event: threading.Event | None = None,
+    *,
+    max_tokens: int | None = None,
 ) -> AIGenerationResult:
     """Отправить запрос к нейросети и вернуть готовый Markdown черновика отчёта."""
     try:
@@ -849,6 +890,7 @@ def generate_report_markdown(
             config,
             system_prompt=system_prompt,
             user_message=user_message,
+            max_tokens=max_tokens,
         )
         data = _perform_json_request(
             url,

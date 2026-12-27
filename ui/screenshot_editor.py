@@ -291,6 +291,18 @@ class ScreenshotCanvas(QWidget):
         self.state_changed.emit()
         self.update()
 
+    def replace_base_image(self, image: QImage) -> None:
+        """Заменить базовое изображение (например, на собранный составной рисунок) с сохранением undo."""
+        self._push_undo()
+        self._base_image = image.convertToFormat(QImage.Format.Format_ARGB32)
+        self._annotations.clear()
+        self._crop_rect = None
+        self._crop_mode = None
+        self._invalidate_preview()
+        self.crop_selection_changed.emit(False)
+        self.state_changed.emit()
+        self.update()
+
     def can_undo(self) -> bool:
         return bool(self._undo_stack)
 
@@ -778,6 +790,12 @@ class ScreenshotEditorDialog(QDialog):
         self.reset_btn.setEnabled(False)
         self.reset_btn.clicked.connect(self.reset_all)
 
+        self.composite_btn = QPushButton("а) б) Склеить...")
+        self.composite_btn.setToolTip(
+            "Объединить текущее изображение с другими в составной рисунок ГОСТ (а, б, в, г)"
+        )
+        self.composite_btn.clicked.connect(self._on_open_composite)
+
         tb_layout.addWidget(self.crop_btn)
         tb_layout.addWidget(self.rect_btn)
         tb_layout.addWidget(self.arrow_btn)
@@ -789,6 +807,7 @@ class ScreenshotEditorDialog(QDialog):
         tb_layout.addSpacing(8)
         tb_layout.addWidget(self.border_check)
         tb_layout.addStretch(1)
+        tb_layout.addWidget(self.composite_btn)
         tb_layout.addWidget(self.undo_btn)
         tb_layout.addWidget(self.reset_btn)
         root.addWidget(toolbar)
@@ -894,6 +913,17 @@ class ScreenshotEditorDialog(QDialog):
     # ------------------------------------------------------------------
     # Обработчики
     # ------------------------------------------------------------------
+
+    def _on_open_composite(self) -> None:
+        from ui.composite_figure_dialog import CompositeFigureDialog, _qimage_to_pil
+
+        pil_current = _qimage_to_pil(self.result_image())
+        dlg = CompositeFigureDialog(initial_images=[pil_current], parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved_path is not None:
+            new_img = QImage(str(dlg.saved_path))
+            if not new_img.isNull():
+                self.canvas.replace_base_image(new_img)
+                self.info_label.setText(f"Собран составной рисунок: {dlg.saved_path.name}")
 
     def _on_thickness_changed(self) -> None:
         preset = str(self.thickness_combo.currentData() or "medium")

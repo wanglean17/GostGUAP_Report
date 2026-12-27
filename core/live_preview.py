@@ -17,6 +17,7 @@ from core.cross_refs import (
     block_anchor_kind,
     get_block_anchor_id,
 )
+from core.footnotes import assign_footnote_numbers, split_text_and_footnotes
 from core.formula_omml import latex_to_unicode
 from core.models import BlockType, DocBlock, ReportDocument, ReportOptions
 from core.parser import (
@@ -165,6 +166,7 @@ def _render_inlines_html(
     raw_or_tokens: str | list[InlineToken] | list[dict[str, Any]],
     anchor_targets: Mapping[str, tuple[str, str]],
     palette: Mapping[str, str],
+    footnote_nums: Mapping[str, int] | None = None,
 ) -> str:
     if isinstance(raw_or_tokens, str):
         tokens = tokenize_inline(raw_or_tokens)
@@ -191,7 +193,22 @@ def _render_inlines_html(
     parts: list[str] = []
     for tok in tokens:
         if isinstance(tok, TextToken):
-            esc = _render_xrefs_html(_esc(tok.text), anchor_targets, palette)
+            if footnote_nums and not tok.code and "[^" in tok.text:
+                seg_parts: list[str] = []
+                for seg_kind, seg_val in split_text_and_footnotes(tok.text):
+                    if seg_kind == "footnote":
+                        fnum = footnote_nums.get(seg_val)
+                        if fnum is not None:
+                            seg_parts.append(
+                                f'<sup style="color:{palette["link"]};font-size:7.5pt;">{fnum}</sup>'
+                            )
+                        else:
+                            seg_parts.append(_esc(f"[^{seg_val}]"))
+                    else:
+                        seg_parts.append(_render_xrefs_html(_esc(seg_val), anchor_targets, palette))
+                esc = "".join(seg_parts)
+            else:
+                esc = _render_xrefs_html(_esc(tok.text), anchor_targets, palette)
             if tok.italic:
                 esc = f"<i>{esc}</i>"
             parts.append(esc)
@@ -215,11 +232,12 @@ def _block_inlines_html(
     block: DocBlock,
     anchor_targets: Mapping[str, tuple[str, str]],
     palette: Mapping[str, str],
+    footnote_nums: Mapping[str, int] | None = None,
 ) -> str:
     raw_inlines = block.meta.get("inlines") if isinstance(block.meta, dict) else None
     if isinstance(raw_inlines, list) and raw_inlines:
-        return _render_inlines_html(raw_inlines, anchor_targets, palette)
-    return _render_inlines_html(block.text, anchor_targets, palette)
+        return _render_inlines_html(raw_inlines, anchor_targets, palette, footnote_nums)
+    return _render_inlines_html(block.text, anchor_targets, palette, footnote_nums)
 
 
 def _bullet_glyph(bullet_style: str) -> str:
@@ -285,6 +303,7 @@ def _render_table_html(
     anchor_targets: Mapping[str, tuple[str, str]],
     options: ReportOptions,
     palette: Mapping[str, str],
+    footnote_nums: Mapping[str, int] | None = None,
 ) -> str:
     align = "right" if options.table_caption_align == "right" else "left"
     cap = f"Таблица {block.number}" if block.number else "Таблица"
@@ -304,7 +323,7 @@ def _render_table_html(
             bg = f' style="background-color:{palette["table_head_bg"]};"' if r_idx == 0 else ""
             parts.append(f"<tr{bg}>")
             for cell in row:
-                cell_html = _render_inlines_html(str(cell), anchor_targets, palette)
+                cell_html = _render_inlines_html(str(cell), anchor_targets, palette, footnote_nums)
                 parts.append(
                     f'<td style="border:1px solid {palette["table_border"]};'
                     f'font-size:9pt;padding:3px 5px;">{cell_html}</td>'
@@ -316,7 +335,7 @@ def _render_table_html(
         for note in notes:
             parts.append(
                 f'<p style="margin:2px 0 6px 0;font-size:8.5pt;color:{palette["muted"]};">'
-                f"{_render_inlines_html(str(note), anchor_targets, palette)}</p>"
+                f"{_render_inlines_html(str(note), anchor_targets, palette, footnote_nums)}</p>"
             )
     return "".join(parts)
 
@@ -351,6 +370,7 @@ def render_preview_html(
     parsed = parse_markdown(markdown_text, work_num=work_num)
     doc = parsed.document
     anchor_targets = _build_anchor_targets(doc)
+    footnote_nums, ordered_footnotes = assign_footnote_numbers(doc)
 
     body_parts: list[str] = []
     formula_counter = 0
@@ -404,7 +424,7 @@ def render_preview_html(
             )
 
         elif bt == BlockType.PARAGRAPH:
-            content = _block_inlines_html(block, anchor_targets, palette)
+            content = _block_inlines_html(block, anchor_targets, palette, footnote_nums)
             body_parts.append(
                 f'<p align="justify" style="text-indent:24px;margin:2px 0 4px 0;'
                 f'line-height:135%;">{content}</p>'
@@ -416,7 +436,7 @@ def render_preview_html(
                 marker = f"{block.list_index})" if block.list_index else "1)"
             else:
                 marker = _bullet_glyph(opts.bullet_style)
-            content = _block_inlines_html(block, anchor_targets, palette)
+            content = _block_inlines_html(block, anchor_targets, palette, footnote_nums)
             body_parts.append(
                 f'<p align="justify" style="margin:1px 0 2px {indent}px;line-height:130%;">'
                 f"{_esc(marker)}&nbsp;&nbsp;{content}</p>"
@@ -433,10 +453,10 @@ def render_preview_html(
                     if isinstance(it, dict):
                         idx = it.get("index", "")
                         inl = it.get("inlines") or it.get("text", "")
-                        lines.append(f"{idx}. {_render_inlines_html(inl, anchor_targets, palette)}")
+                        lines.append(f"{idx}. {_render_inlines_html(inl, anchor_targets, palette, footnote_nums)}")
                 note_body = "<br/>".join(lines)
             else:
-                note_body = f"Примечание – {_block_inlines_html(block, anchor_targets, palette)}"
+                note_body = f"Примечание – {_block_inlines_html(block, anchor_targets, palette, footnote_nums)}"
             body_parts.append(
                 f'<table width="100%" cellspacing="0" cellpadding="5" '
                 f'style="background-color:{palette["note_bg"]};'
@@ -445,7 +465,7 @@ def render_preview_html(
             )
 
         elif bt == BlockType.TABLE:
-            body_parts.append(_render_table_html(block, anchor_targets, opts, palette))
+            body_parts.append(_render_table_html(block, anchor_targets, opts, palette, footnote_nums))
 
         elif bt == BlockType.TERM_TABLE:
             rows = block.rows or []
@@ -453,7 +473,7 @@ def render_preview_html(
                 body_parts.append('<table width="100%" cellspacing="0" cellpadding="3" style="margin:4px 0;">')
                 for row in rows:
                     left = _esc(str(row[0])) if len(row) > 0 else ""
-                    right = _render_inlines_html(str(row[1]), anchor_targets, palette) if len(row) > 1 else ""
+                    right = _render_inlines_html(str(row[1]), anchor_targets, palette, footnote_nums) if len(row) > 1 else ""
                     body_parts.append(
                         f'<tr><td width="35%" valign="top"><b>{left}</b></td>'
                         f'<td valign="top">{right}</td></tr>'
@@ -509,7 +529,7 @@ def render_preview_html(
             if fig_note:
                 body_parts.append(
                     f'<p align="center" style="font-size:8.5pt;color:{palette["muted"]};margin:-4px 0 6px 0;">'
-                    f"{_render_inlines_html(str(fig_note), anchor_targets, palette)}</p>"
+                    f"{_render_inlines_html(str(fig_note), anchor_targets, palette, footnote_nums)}</p>"
                 )
 
         elif bt == BlockType.DIAGRAM:
@@ -560,6 +580,19 @@ def render_preview_html(
                     show_image_thumb=False,
                 )
             )
+
+    if ordered_footnotes:
+        fn_items: list[str] = []
+        for idx, fn in enumerate(ordered_footnotes, start=1):
+            fn_html = _render_inlines_html(fn.text, anchor_targets, palette)
+            fn_items.append(
+                f'<p style="margin:2px 0;font-size:8.5pt;color:{palette["muted"]};">'
+                f"<sup>{idx}</sup> {fn_html}</p>"
+            )
+        body_parts.append(
+            f'<hr style="border:0;border-top:1px solid {palette["hr"]};margin:14px 0 6px 0;" width="35%" align="left"/>'
+            + "".join(fn_items)
+        )
 
     content_html = "\n".join(body_parts)
     return (
