@@ -44,6 +44,16 @@ from core.normcontrol import (
     run_normcontrol,
 )
 from core.parser import parse_markdown
+from core.pptx_builder import (
+    GUAP_INSTITUTES,
+    PresentationBuildError,
+    PresentationSpec,
+    SUPPORTED_FONTS,
+    SUPPORTED_LANGUAGES,
+    build_presentation,
+    build_sample_presentation_spec,
+    list_institutes,
+)
 from core.profiles import ProfileError, ProfileManager, StyleProfile
 from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
 from core.validator import IssueLevel, validate_report
@@ -147,6 +157,13 @@ def _print_doc_types_list() -> None:
         )
 
 
+def _print_institutes_list() -> None:
+    institutes = list_institutes()
+    print(f"Подразделения ГУАП ({len(institutes)}):")
+    for info in institutes:
+        print(f"  {info.code:<8} {info.name_ru}  |  {info.name_en}")
+
+
 def _apply_common_build_flags(options: ReportOptions, args: argparse.Namespace) -> None:
     if args.font_size is not None:
         options.body_font_size = int(args.font_size)
@@ -178,6 +195,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--list-doc-types",
         action="store_true",
         help="Вывести доступные типы работ (10 видов) и завершиться",
+    )
+    parser.add_argument(
+        "--list-institutes",
+        action="store_true",
+        help="Вывести таблицу всех 12 подразделений ГУАП (код и название) и завершиться",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=False)
@@ -297,6 +319,50 @@ def _build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help="Завершиться с кодом 1 при наличии замечаний уровня error",
+    )
+
+    # --- build-pptx ---
+    p_pptx = subparsers.add_parser(
+        "build-pptx",
+        help="Собрать фирменную презентацию ГУАП (.pptx) из JSON-спецификации или демо-пресета",
+    )
+    p_pptx.add_argument(
+        "input",
+        nargs="?",
+        default=None,
+        help="Путь к JSON-файлу спецификации ({config, slides}); можно опустить при --demo",
+    )
+    p_pptx.add_argument(
+        "-o", "--output",
+        required=True,
+        help="Путь к выходному файлу .pptx",
+    )
+    p_pptx.add_argument(
+        "--demo",
+        action="store_true",
+        help="Собрать встроенную демо-презентацию со всеми 9 типами слайдов",
+    )
+    p_pptx.add_argument(
+        "--institute",
+        default=None,
+        help=f"Код подразделения ГУАП ({', '.join(GUAP_INSTITUTES.keys())})",
+    )
+    p_pptx.add_argument(
+        "--lang",
+        choices=SUPPORTED_LANGUAGES,
+        default=None,
+        help="Язык оформления презентации (ru | en)",
+    )
+    p_pptx.add_argument(
+        "--font",
+        choices=SUPPORTED_FONTS,
+        default=None,
+        help="Шрифт презентации (Arial | Roboto)",
+    )
+    p_pptx.add_argument(
+        "--no-round-corners",
+        action="store_true",
+        help="Отключить фирменное скругление верхнего левого угла изображений",
     )
 
     return parser
@@ -818,6 +884,68 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_build_pptx(args: argparse.Namespace) -> int:
+    out_path = Path(args.output)
+    base_dir: Path | None = None
+
+    if args.demo:
+        if args.input:
+            _print_err("При использовании --demo не указывайте входной JSON-файл.")
+            return EXIT_USAGE_OR_IO_ERROR
+        spec = build_sample_presentation_spec(
+            language=args.lang or "ru",
+            institute_code=args.institute if args.institute is not None else "i04",
+            font_family=args.font or "Arial",
+            round_image_corner=not args.no_round_corners,
+        )
+    else:
+        if not args.input:
+            _print_err("Укажите путь к JSON-спецификации презентации или используйте флаг --demo.")
+            return EXIT_USAGE_OR_IO_ERROR
+        in_path = Path(args.input)
+        if not in_path.is_file():
+            _print_err(f"Файл спецификации презентации не найден: {in_path}")
+            return EXIT_USAGE_OR_IO_ERROR
+        base_dir = in_path.parent
+        try:
+            raw_text = _read_utf8(in_path)
+            payload = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError) as exc:
+            _print_err(f"Не удалось прочитать файл спецификации '{in_path}': {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+        except json.JSONDecodeError as exc:
+            _print_err(f"Некорректный JSON в '{in_path}': {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+
+        try:
+            spec = PresentationSpec.from_dict(payload)
+        except PresentationBuildError as exc:
+            _print_err(str(exc))
+            return EXIT_USAGE_OR_IO_ERROR
+
+        if args.institute is not None:
+            spec.config.institute_code = args.institute
+        if args.lang is not None:
+            spec.config.language = args.lang
+        if args.font is not None:
+            spec.config.font_family = args.font
+        if args.no_round_corners:
+            spec.config.round_image_corner = False
+
+    try:
+        saved = build_presentation(spec, out_path, base_dir=base_dir)
+    except (PresentationBuildError, OSError, ValueError) as exc:
+        _print_err(str(exc))
+        return EXIT_USAGE_OR_IO_ERROR
+
+    print(
+        f"Презентация собрана: {saved} "
+        f"(слайдов: {len(spec.slides)}, язык: {spec.config.language}, "
+        f"шрифт: {spec.config.font_family}, подразделение: {spec.config.institute_code or '—'})"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа headless CLI. Возвращает код выхода (0 / 1 / 2)."""
     configure_utf8_stdio()
@@ -832,18 +960,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             return code
         return EXIT_USAGE_OR_IO_ERROR
 
-    if args.list_profiles or args.list_doc_types:
+    if args.list_profiles or args.list_doc_types or args.list_institutes:
+        printed = False
         if args.list_profiles:
             _print_profiles_list()
+            printed = True
         if args.list_doc_types:
-            if args.list_profiles:
+            if printed:
                 print()
             _print_doc_types_list()
+            printed = True
+        if args.list_institutes:
+            if printed:
+                print()
+            _print_institutes_list()
         return EXIT_OK
 
     if not args.command:
         parser.print_usage(sys.stderr)
-        _print_err("Укажите подкоманду (build, lint, bib-check, import-docx, audit) или информационный флаг.")
+        _print_err(
+            "Укажите подкоманду (build, lint, bib-check, import-docx, audit, build-pptx) "
+            "или информационный флаг."
+        )
         return EXIT_USAGE_OR_IO_ERROR
 
     if args.command == "build":
@@ -856,6 +994,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_import_docx(args)
     if args.command == "audit":
         return _cmd_audit(args)
+    if args.command == "build-pptx":
+        return _cmd_build_pptx(args)
 
     _print_err(f"Неизвестная команда: {args.command}")
     return EXIT_USAGE_OR_IO_ERROR

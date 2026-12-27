@@ -1,5 +1,6 @@
 PySide6
 python-docx
+python-pptx
 lxml
 Pygments
 openpyxl
