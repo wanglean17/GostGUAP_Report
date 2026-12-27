@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -196,7 +197,7 @@ class CompositeFigureDialog(QDialog):
         self.border_check = QCheckBox("Рамка 0.5 pt (#808080) вокруг подрисунков")
         self.border_check.setChecked(True)
         self.border_check.toggled.connect(self._refresh_preview)
-        opts_form.addRow("", self.border_check)
+        opts_form.addRow(self.border_check)
 
         self.slot_combo: QComboBox | None = None
         if figure_slots:
@@ -228,6 +229,10 @@ class CompositeFigureDialog(QDialog):
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setWordWrap(True)
         self.preview_label.setMinimumSize(360, 320)
+        self.preview_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Ignored,
+        )
         right_lay.addWidget(self.preview_label, 1)
 
         self.status_label = QLabel("")
@@ -371,16 +376,29 @@ class CompositeFigureDialog(QDialog):
             self.status_label.setText(str(exc))
             return
         self._last_composed = composed
-        pm = _pil_to_qpixmap(composed)
-        target_size = self.preview_label.size()
-        w = max(320, target_size.width() - 16)
-        h = max(240, target_size.height() - 16)
-        self.preview_label.setPixmap(
-            pm.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        )
+        self._update_preview_pixmap()
         self.status_label.setText(
             f"Итог: {composed.width}×{composed.height} px · подписи TNR {self.font_pt_spin.value():.0f} пт при 16,5 см"
         )
+
+    def _update_preview_pixmap(self) -> None:
+        if self._last_composed is None:
+            return
+        pm = _pil_to_qpixmap(self._last_composed)
+        rect = self.preview_label.contentsRect()
+        w = max(200, rect.width() - 16)
+        h = max(180, rect.height() - 16)
+        self.preview_label.setPixmap(
+            pm.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_preview_pixmap()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_preview_pixmap()
 
     def _save_to_disk(self) -> Path | None:
         if self._last_composed is None:

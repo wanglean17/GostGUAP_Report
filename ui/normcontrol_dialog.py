@@ -252,7 +252,7 @@ class NormControlDialog(QDialog):
                 self.badge_warnings,
                 self.badge_infos,
             ):
-                set_badge_style(lbl, "neutral", theme_name)
+                set_badge_style(lbl, "neutral")
             return
 
         s = report.summary
@@ -263,13 +263,13 @@ class NormControlDialog(QDialog):
         self.badge_infos.setText(f"Инфо: {s.infos}")
 
         score_kind = "ok" if s.errors == 0 and s.score_percent >= 80 else (
-            "warn" if s.score_percent >= 60 else "err"
+            "warning" if s.score_percent >= 60 else "error"
         )
-        set_badge_style(self.badge_score, score_kind, theme_name)
-        set_badge_style(self.badge_verdict, score_kind, theme_name)
-        set_badge_style(self.badge_errors, "err" if s.errors > 0 else "ok", theme_name)
-        set_badge_style(self.badge_warnings, "warn" if s.warnings > 0 else "neutral", theme_name)
-        set_badge_style(self.badge_infos, "neutral", theme_name)
+        set_badge_style(self.badge_score, score_kind)
+        set_badge_style(self.badge_verdict, score_kind)
+        set_badge_style(self.badge_errors, "error" if s.errors > 0 else "ok")
+        set_badge_style(self.badge_warnings, "warning" if s.warnings > 0 else "neutral")
+        set_badge_style(self.badge_infos, "neutral")
 
     def _refresh_table(self, *_args: object, theme_name: str | None = None) -> None:
         self.table.setRowCount(0)

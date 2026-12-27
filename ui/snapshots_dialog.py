@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTextBrowser,
     QVBoxLayout,
@@ -134,10 +135,17 @@ class SnapshotsDialog(QDialog):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Unified Diff", "unified")
         self.mode_combo.addItem("Рядом (Side-by-Side)", "sbs")
+        self.mode_combo.setMaximumWidth(175)
         self.mode_combo.currentIndexChanged.connect(lambda _i: self._refresh_diff())
         diff_ctrl.addWidget(self.mode_combo)
 
         self.diff_stats_badge = QLabel("Без изменений")
+        self.diff_stats_badge.setSizePolicy(
+            QSizePolicy.Policy.Minimum,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.diff_stats_badge.setMinimumWidth(110)
+        self.diff_stats_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         diff_ctrl.addWidget(self.diff_stats_badge)
         right_lay.addLayout(diff_ctrl)
 
@@ -277,7 +285,7 @@ class SnapshotsDialog(QDialog):
                 "</p>"
             )
             self.diff_stats_badge.setText("Нет снимков")
-            set_badge_style(self.diff_stats_badge, "neutral", theme_name)
+            set_badge_style(self.diff_stats_badge, "neutral")
             return
 
         target_key = str(self.compare_combo.currentData() or _COMPARE_CURRENT_KEY)
@@ -293,12 +301,12 @@ class SnapshotsDialog(QDialog):
         total_chg = stats["added"] + stats["removed"] + stats["changed"]
         if total_chg == 0:
             self.diff_stats_badge.setText("Идентичны")
-            set_badge_style(self.diff_stats_badge, "ok", theme_name)
+            set_badge_style(self.diff_stats_badge, "ok")
         else:
             self.diff_stats_badge.setText(
                 f"+{stats['added']} / -{stats['removed']} / ~{stats['changed']}"
             )
-            set_badge_style(self.diff_stats_badge, "warn", theme_name)
+            set_badge_style(self.diff_stats_badge, "warning")
 
         mode = str(self.mode_combo.currentData() or "unified")
         esc = html_mod.escape

@@ -119,7 +119,6 @@ class DiagramGeneratorDialog(QDialog):
         left_lay.setSpacing(8)
 
         self.tabs = QTabWidget()
-        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # Вкладка 1: UML из Python
         uml_tab = QWidget()
@@ -198,6 +197,7 @@ class DiagramGeneratorDialog(QDialog):
         cap_row = QHBoxLayout()
         cap_row.addWidget(QLabel("Подпись:"))
         self.caption_edit = QLineEdit("Диаграмма классов программного модуля")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.render_btn = QPushButton("Обновить превью")
         self.render_btn.clicked.connect(self.render_preview)
         cap_row.addWidget(self.caption_edit, 1)
@@ -254,6 +254,8 @@ class DiagramGeneratorDialog(QDialog):
         self.preview_status.setStyleSheet(f"color: {colors['text_muted']};")
 
     def _on_tab_changed(self, idx: int) -> None:
+        if not hasattr(self, "caption_edit"):
+            return
         cur_cap = self.caption_edit.text().strip()
         if idx == 0 and cur_cap in ("", "ER-диаграмма базы данных"):
             self.caption_edit.setText("Диаграмма классов программного модуля")

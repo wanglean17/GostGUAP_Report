@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -153,11 +154,16 @@ class ExperimentWizardDialog(QDialog):
         col_round_row = QHBoxLayout()
         col_round_row.setSpacing(6)
         self.col_round_combo = QComboBox()
+        self.col_round_combo.setMinimumWidth(80)
         self.col_round_combo.currentIndexChanged.connect(self._sync_col_decimal_spin)
         self.col_round_spin = QSpinBox()
         self.col_round_spin.setRange(0, 6)
         self.col_round_spin.setValue(2)
-        self.col_round_apply_btn = QPushButton("Для столбца")
+        self.col_round_spin.setFixedWidth(56)
+        self.col_round_apply_btn = QPushButton("Задать")
+        self.col_round_apply_btn.setToolTip("Применить точность округления к выбранному столбцу")
+        self.col_round_apply_btn.setMinimumWidth(72)
+        self.col_round_apply_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.col_round_apply_btn.clicked.connect(self._on_apply_col_decimal)
         col_round_row.addWidget(self.col_round_combo, 1)
         col_round_row.addWidget(self.col_round_spin)
@@ -191,11 +197,11 @@ class ExperimentWizardDialog(QDialog):
 
         self.intro_check = QCheckBox("Добавить вводную фразу со ссылками [табл:...] и [рис:...]")
         self.intro_check.setChecked(True)
-        form.addRow("", self.intro_check)
+        form.addRow(self.intro_check)
 
         left_lay.addLayout(form)
         left_lay.addStretch(1)
-        left.setMinimumWidth(340)
+        left.setMinimumWidth(370)
         splitter.addWidget(left)
 
         # Правая колонка: превью таблицы + превью графика
@@ -230,7 +236,7 @@ class ExperimentWizardDialog(QDialog):
         right_split.setSizes([200, 290])
 
         splitter.addWidget(right_split)
-        splitter.setSizes([380, 540])
+        splitter.setSizes([400, 520])
         root.addWidget(splitter, 1)
 
         # Низ: статус + кнопки

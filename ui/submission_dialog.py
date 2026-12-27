@@ -200,9 +200,9 @@ class SubmissionPackDialog(QDialog):
 
     def apply_theme(self, theme_name: str | None = None) -> None:
         colors = theme_colors(theme_name)
-        set_badge_style(self.badge_files, "ok" if (self._plan and self._plan.items) else "warn", theme_name)
-        set_badge_style(self.badge_size, "neutral", theme_name)
-        set_badge_style(self.badge_skipped, "neutral", theme_name)
+        set_badge_style(self.badge_files, "ok" if (self._plan and self._plan.items) else "warning")
+        set_badge_style(self.badge_size, "neutral")
+        set_badge_style(self.badge_skipped, "neutral")
         self.result_label.setStyleSheet(f"color: {colors['text_ok']}; font-weight: 600;")
 
     def current_plan(self) -> SubmissionPlan | None:
@@ -234,7 +234,7 @@ class SubmissionPackDialog(QDialog):
         self.badge_files.setText(f"Файлов: {len(plan.items)}")
         self.badge_size.setText(f"Исходный размер: {format_size_human(plan.total_bytes)}")
         self.badge_skipped.setText(f"Исключено: {plan.skipped_count}")
-        set_badge_style(self.badge_files, "ok" if plan.items else "warn")
+        set_badge_style(self.badge_files, "ok" if plan.items else "warning")
 
         self.table.setRowCount(len(plan.items))
         for row_idx, item in enumerate(plan.items):
