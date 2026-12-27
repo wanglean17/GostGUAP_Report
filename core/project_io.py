@@ -29,6 +29,14 @@ from core.mermaid_renderer import (
     mermaid_cache_key,
 )
 from core.models import ProjectDraft
+from core.snapshots import (
+    MAX_SNAPSHOTS,
+    SNAPSHOTS_INDEX_NAME,
+    SNAPSHOTS_PREFIX,
+    ProjectSnapshot,
+    is_valid_snapshot_id,
+    sanitize_snapshot_id,
+)
 from core.version import APP_VERSION
 
 
@@ -409,6 +417,44 @@ def save_project_bundle(
             for src_path, arcpath in files_to_write:
                 zf.write(src_path, arcname=arcpath)
 
+            # Упаковка именованных снимков версий (N9) в snapshots/
+            raw_snaps = list(getattr(draft, "snapshots", None) or [])
+            if raw_snaps:
+                trimmed = raw_snaps[-MAX_SNAPSHOTS:]
+                index_entries: list[dict[str, object]] = []
+                used_snap_ids: set[str] = set()
+                for item in trimmed:
+                    if isinstance(item, ProjectSnapshot):
+                        snap = item
+                    elif isinstance(item, dict):
+                        snap = ProjectSnapshot.from_meta_dict(
+                            item, str(item.get("markdown", ""))
+                        )
+                    else:
+                        continue
+                    sid = sanitize_snapshot_id(snap.id)
+                    while sid in used_snap_ids:
+                        sid = sanitize_snapshot_id(f"{sid}_1")
+                    used_snap_ids.add(sid)
+                    snap.id = sid
+                    meta = snap.to_meta_dict()
+                    meta["file"] = f"{SNAPSHOTS_PREFIX}{sid}.md"
+                    index_entries.append(meta)
+                    zf.writestr(
+                        f"{SNAPSHOTS_PREFIX}{sid}.md",
+                        (snap.markdown or "").encode("utf-8"),
+                    )
+                if index_entries:
+                    zf.writestr(
+                        SNAPSHOTS_INDEX_NAME,
+                        json.dumps(
+                            {"version": 1, "snapshots": index_entries},
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                        + "\n",
+                    )
+
         os.replace(tmp_path, file_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -465,6 +511,32 @@ def _load_zip_project(
         if not isinstance(raw_project, dict):
             raise ProjectIOError(f"Некорректный {PROJECT_JSON_NAME} в {file_path}")
         draft = ProjectDraft.from_dict(raw_project)
+
+        # Загрузка снимков версий (N9), если папка snapshots/ присутствует
+        loaded_snapshots: list[ProjectSnapshot] = []
+        if SNAPSHOTS_INDEX_NAME in names_set:
+            try:
+                raw_idx = json.loads(zf.read(SNAPSHOTS_INDEX_NAME).decode("utf-8"))
+                entries = (
+                    raw_idx.get("snapshots", [])
+                    if isinstance(raw_idx, dict)
+                    else (raw_idx if isinstance(raw_idx, list) else [])
+                )
+                for meta in entries[:MAX_SNAPSHOTS]:
+                    if not isinstance(meta, dict):
+                        continue
+                    sid = str(meta.get("id", "")).strip()
+                    if not is_valid_snapshot_id(sid):
+                        continue
+                    md_arc = f"{SNAPSHOTS_PREFIX}{sid}.md"
+                    if md_arc in names_set:
+                        md_text = zf.read(md_arc).decode("utf-8", errors="replace")
+                    else:
+                        md_text = ""
+                    loaded_snapshots.append(ProjectSnapshot.from_meta_dict(meta, md_text))
+            except (ValueError, KeyError, UnicodeDecodeError) as exc:
+                warnings.append(f"Не удалось прочитать снимки версий в архиве: {exc}")
+        draft.snapshots = loaded_snapshots
 
         if extract_dir is not None:
             target_root = Path(extract_dir).resolve()

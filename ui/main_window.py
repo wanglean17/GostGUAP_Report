@@ -139,13 +139,18 @@ from core.ipynb_importer import (
 from core.live_preview import render_preview_html
 from core.project_starter import ProjectStarterResult, merge_starter_into_markdown
 from core.prompt_pipeline import replace_section_in_markdown
+from core.snapshots import ProjectSnapshot
 from core.spellcheck import DEFAULT_USER_DICT_PATH, add_to_user_dict, load_user_dict
 from core.table_markdown import find_table_at_line
 from ui.ai_diff_dialog import AIDiffDialog, AIOfflinePromptDialog
 from ui.ai_settings_dialog import AISettingsDialog
 from ui.command_palette import CommandPaletteDialog, PaletteCommand
+from ui.diagram_dialog import DiagramGeneratorDialog
 from ui.formula_dialog import FormulaDialog
+from ui.normcontrol_dialog import NormControlDialog
+from ui.snapshots_dialog import SnapshotsDialog
 from ui.spell_highlighter import SpellSyntaxHighlighter
+from ui.submission_dialog import SubmissionPackDialog
 from ui.table_editor_dialog import TableEditorDialog
 from core.updater import GITHUB_REPO_URL, UpdateCheckResult, check_for_updates
 from ui.assets_panel import IMPORTED_TABLES_DIR, AssetsPanel
@@ -541,8 +546,10 @@ class MainWindow(QMainWindow):
         self._pdf_extractor_dialog: PdfExtractorDialog | None = None
         self._bibliography_dialog: BibliographyDialog | None = None
         self._docx_import_dialog: DocxImportDialog | None = None
+        self._normcontrol_dialog: NormControlDialog | None = None
         self._profile_editor_dialog: ProfileEditorDialog | None = None
         self._cheatsheet_dialog: GostCheatsheetDialog | None = None
+        self._snapshots: list[ProjectSnapshot] = []
         self._is_dirty: bool = False
         self._suppress_dirty: bool = True
 
@@ -635,6 +642,14 @@ class MainWindow(QMainWindow):
         self.action_import_ipynb.triggered.connect(self.open_ipynb_import_dialog)
         self.file_menu.addAction(self.action_import_ipynb)
 
+        self.action_snapshots = QAction("Снимки версий (Snapshots)...", self)
+        self.action_snapshots.triggered.connect(self.open_snapshots_dialog)
+        self.file_menu.addAction(self.action_snapshots)
+
+        self.action_submission_zip = QAction("Собрать ZIP для сдачи...", self)
+        self.action_submission_zip.triggered.connect(self.open_submission_pack_dialog)
+        self.file_menu.addAction(self.action_submission_zip)
+
         self.tools_menu = menu_bar.addMenu("Инструменты")
 
         self.action_bibliography = QAction("Библиография (ГОСТ)...", self)
@@ -648,6 +663,14 @@ class MainWindow(QMainWindow):
         self.action_docx_import = QAction("Переверстать .docx по ГОСТ...", self)
         self.action_docx_import.triggered.connect(self.open_docx_import_dialog)
         self.tools_menu.addAction(self.action_docx_import)
+
+        self.action_normcontrol = QAction("Нормоконтроль чужого .docx...", self)
+        self.action_normcontrol.triggered.connect(self.open_normcontrol_dialog)
+        self.tools_menu.addAction(self.action_normcontrol)
+
+        self.action_diagram_generator = QAction("Генератор UML / ER-диаграмм...", self)
+        self.action_diagram_generator.triggered.connect(self.open_diagram_generator_dialog)
+        self.tools_menu.addAction(self.action_diagram_generator)
 
         self.action_profile_editor = QAction("Редактор профилей оформления...", self)
         self.action_profile_editor.triggered.connect(self.open_profile_editor_dialog)
@@ -939,6 +962,11 @@ class MainWindow(QMainWindow):
         )
         self.action_experiment_wizard.triggered.connect(self.open_experiment_wizard_dialog)
         gost_btn_menu.addAction(self.action_experiment_wizard)
+        self.action_insert_diagram = QAction(
+            "UML / ER-диаграмма (Python / SQL)...", gost_btn_menu
+        )
+        self.action_insert_diagram.triggered.connect(self.open_diagram_generator_dialog)
+        gost_btn_menu.addAction(self.action_insert_diagram)
         self.insert_gost_btn.setMenu(gost_btn_menu)
 
         self.insert_skeleton_btn = QPushButton("Типовая структура")
@@ -1277,11 +1305,18 @@ class MainWindow(QMainWindow):
         self.open_folder_btn.setEnabled(False)
         self.open_folder_btn.clicked.connect(self._open_last_folder)
 
+        self.pack_submission_zip_btn = QPushButton("Собрать ZIP для сдачи...")
+        self.pack_submission_zip_btn.setToolTip(
+            "Упаковать отчёт (.docx, .pdf, бланки) и очищенные исходники проекта в ZIP для преподавателя"
+        )
+        self.pack_submission_zip_btn.clicked.connect(self.open_submission_pack_dialog)
+
         actions.addWidget(self.build_docx_btn)
         actions.addWidget(self.build_vkr_bundle_btn)
         actions.addWidget(self.save_pdf_btn)
         actions.addWidget(self.open_docx_btn)
         actions.addWidget(self.open_folder_btn)
+        actions.addWidget(self.pack_submission_zip_btn)
         actions.addStretch(1)
         layout.addLayout(actions)
 
@@ -1584,6 +1619,80 @@ class MainWindow(QMainWindow):
         self._docx_import_dialog.raise_()
         self._docx_import_dialog.activateWindow()
         return self._docx_import_dialog
+
+    def open_normcontrol_dialog(self) -> NormControlDialog:
+        """Открыть немодальный диалог «Нормоконтроль чужого .docx» (C3)."""
+        opts = self.get_report_options()
+        default_pid = opts.profile_id or "guap_gost_14"
+        if self._normcontrol_dialog is None:
+            self._normcontrol_dialog = NormControlDialog(
+                profile_manager=self._profile_manager,
+                default_profile_id=default_pid,
+                on_open_rebuild=self._open_docx_import_for_path,
+                parent=self,
+            )
+        self._normcontrol_dialog.show()
+        self._normcontrol_dialog.raise_()
+        self._normcontrol_dialog.activateWindow()
+        return self._normcontrol_dialog
+
+    def _open_docx_import_for_path(self, docx_path: str) -> None:
+        dlg = self.open_docx_import_dialog()
+        dlg.set_docx_path(docx_path)
+
+    def open_diagram_generator_dialog(self) -> Path | None:
+        """Открыть офлайн-генератор UML/ER-диаграмм (N7)."""
+        return self.assets_panel.open_diagram_dialog()
+
+    def open_snapshots_dialog(self) -> SnapshotsDialog:
+        """Открыть диалог снимков версий и Diff внутри .gostrep (N9)."""
+        dlg = SnapshotsDialog(
+            snapshots=self._snapshots,
+            current_markdown_provider=lambda: self.markdown_edit.toPlainText(),
+            current_title_provider=lambda: self.title_form.get_title_data(),
+            on_restore=self._on_snapshot_restored,
+            on_changed=lambda: self.set_dirty(True),
+            parent=self,
+        )
+        dlg.exec()
+        return dlg
+
+    def _on_snapshot_restored(self, markdown_text: str) -> None:
+        self.markdown_edit.setPlainText(markdown_text)
+        self.parse_current_markdown()
+        self.set_dirty(True)
+        self.statusBar().showMessage("Текст отчёта восстановлен из снимка (создан авто-бэкап)", 5000)
+
+    def open_submission_pack_dialog(self) -> SubmissionPackDialog:
+        """Открыть диалог сборки ZIP-архива для сдачи преподавателю (N11)."""
+        attached_code = self._get_attached_code_files()
+        extra_meta = (
+            self.title_form.get_extra_meta()
+            if hasattr(self, "title_form")
+            else dict(self._extra_meta)
+        )
+        default_dir = (
+            self._last_docx_path.parent
+            if self._last_docx_path is not None and self._last_docx_path.parent.is_dir()
+            else (
+                self._project_path.parent
+                if self._project_path is not None and self._project_path.parent.is_dir()
+                else Path.cwd()
+            )
+        )
+        dlg = SubmissionPackDialog(
+            title_data=self.title_form.get_title_data(),
+            doc_type=self._doc_type,
+            extra_meta=extra_meta,
+            docx_path=self._last_docx_path,
+            pdf_path=self._last_pdf_path,
+            source_project_dir=self.assets_panel.source_project_dir() or None,
+            attached_code_files=attached_code,
+            default_dir=default_dir,
+            parent=self,
+        )
+        dlg.exec()
+        return dlg
 
     def _on_docx_import_load_requested(self, result: DocxImportResult) -> None:
         self.apply_docx_import(result, confirm_replace=True)
@@ -3167,6 +3276,7 @@ class MainWindow(QMainWindow):
             doc_type=self._doc_type,
             extra_meta=extra_meta,
             source_project_dir=self.assets_panel.source_project_dir(),
+            snapshots=list(self._snapshots),
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -3189,6 +3299,7 @@ class MainWindow(QMainWindow):
             self._replace_project_temp_dir(temp_dir)
             self._project_mermaid_cache_dir = mermaid_cache_dir
             self._project_path = project_path
+            self._snapshots = list(getattr(draft, "snapshots", None) or [])
             self._doc_type = draft.doc_type or "lab"
             self._extra_meta = dict(draft.extra_meta or {})
             self._profile_manually_selected = bool(draft.profile_overrides)
@@ -3381,12 +3492,15 @@ class MainWindow(QMainWindow):
             self._pdf_extractor_dialog,
             self._bibliography_dialog,
             self._docx_import_dialog,
+            self._normcontrol_dialog,
             self._profile_editor_dialog,
             self._cheatsheet_dialog,
         ):
             if child_dlg is not None:
                 if hasattr(child_dlg, "refresh_theme"):
                     child_dlg.refresh_theme()
+                elif hasattr(child_dlg, "apply_theme"):
+                    child_dlg.apply_theme()
                 child_dlg.update()
         if hasattr(self, "assets_panel") and hasattr(self.assets_panel, "refresh_theme"):
             self.assets_panel.refresh_theme()
@@ -4372,6 +4486,7 @@ class MainWindow(QMainWindow):
             PaletteCommand("insert_formula", "Вставить формулу (LaTeX)...", self.open_formula_dialog, category="Вставка"),
             PaletteCommand("insert_table", "Вставить / редактировать таблицу Markdown...", self.open_table_editor_dialog, category="Вставка"),
             PaletteCommand("experiment_wizard", "Замеры (Excel/CSV) → таблица + график 300 DPI...", self.open_experiment_wizard_dialog, category="Вставка"),
+            PaletteCommand("diagram_generator", "Генератор UML / ER-диаграмм (Python / SQL)...", self.open_diagram_generator_dialog, category="Вставка"),
             PaletteCommand("composite_figure", "Составной рисунок ГОСТ (а, б, в, г)...", self.assets_panel.open_composite_figure_dialog, category="Вложения"),
             *[
                 PaletteCommand(
@@ -4384,7 +4499,10 @@ class MainWindow(QMainWindow):
             ],
             PaletteCommand("ai_settings", "Настройки API / Ollama / LM Studio...", self._open_ai_settings_from_editor, category="ИИ-помощник"),
             PaletteCommand("import_ipynb", "Импорт из Jupyter Notebook (.ipynb)...", self.open_ipynb_import_dialog, category="Файл"),
+            PaletteCommand("snapshots", "Снимки версий проекта (Snapshots & Diff)...", self.open_snapshots_dialog, category="Файл"),
+            PaletteCommand("submission_zip", "Собрать ZIP для сдачи преподавателю...", self.open_submission_pack_dialog, category="Файл"),
             PaletteCommand("import_docx", "Переверстать .docx по ГОСТ...", self.open_docx_import_dialog, category="Инструменты"),
+            PaletteCommand("normcontrol", "Нормоконтроль чужого .docx (ГОСТ)...", self.open_normcontrol_dialog, category="Инструменты"),
             PaletteCommand("pdf_extractor", "PDF-методичка...", self.open_pdf_extractor_dialog, category="Инструменты"),
             PaletteCommand("tree_dialog", "Сгенерировать дерево каталогов проекта...", self.assets_panel.open_directory_tree_dialog, category="Инструменты"),
             PaletteCommand("sync_project", "Синхронизировать слоты с папкой проекта", self.assets_panel.sync_with_project, category="Инструменты"),

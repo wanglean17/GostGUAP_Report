@@ -49,6 +49,7 @@ from core.tables_import import (
 )
 from ui.chart_dialog import ChartBuilderDialog
 from ui.composite_figure_dialog import CompositeFigureDialog
+from ui.diagram_dialog import DiagramGeneratorDialog
 from ui.flowchart_dialog import FlowchartDialog
 from ui.screenshot_editor import ScreenshotEditorDialog
 from ui.theme import set_badge_style, theme_colors
@@ -981,6 +982,12 @@ class AssetsPanel(QWidget):
         )
         self.composite_figure_btn.clicked.connect(lambda: self.open_composite_figure_dialog())
 
+        self.diagram_gen_btn = QPushButton("UML / ER...")
+        self.diagram_gen_btn.setToolTip(
+            "Офлайн-генератор UML-диаграмм классов (Python AST) и ER-диаграмм (SQL CREATE TABLE) 300 DPI"
+        )
+        self.diagram_gen_btn.clicked.connect(self.open_diagram_dialog)
+
         self.open_editor_on_paste_check = QCheckBox("Открывать редактор после Ctrl+V")
         self.open_editor_on_paste_check.setChecked(False)
         self.open_editor_on_paste_check.setToolTip(
@@ -992,6 +999,7 @@ class AssetsPanel(QWidget):
         header_actions.addWidget(self.chart_from_md_btn)
         header_actions.addWidget(self.create_flowchart_btn)
         header_actions.addWidget(self.composite_figure_btn)
+        header_actions.addWidget(self.diagram_gen_btn)
         header_actions.addStretch(1)
         header_actions.addWidget(self.open_editor_on_paste_check)
 
@@ -1595,3 +1603,26 @@ class AssetsPanel(QWidget):
         self.insert_figure_placeholder_requested.emit("Составной рисунок", str(final_path))
         self.status_message.emit(f"Составной рисунок ГОСТ сохранён: {final_path.name}")
         return final_path
+
+    # ------------------------------------------------------------------
+    # Офлайн-генератор UML / ER-диаграмм (N7)
+    # ------------------------------------------------------------------
+
+    def open_diagram_dialog(self) -> Path | None:
+        """Открыть генератор UML/ER-диаграмм (300 DPI) и вставить результат в отчёт."""
+        result_holder: list[tuple[str, str]] = []
+
+        def _on_insert(png_path: str, caption: str) -> None:
+            result_holder.append((png_path, caption))
+
+        dialog = DiagramGeneratorDialog(
+            output_dir=self._pasted_images_dir,
+            on_insert=_on_insert,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted or not result_holder:
+            return None
+        png_path, caption = result_holder[-1]
+        self.insert_figure_placeholder_requested.emit(caption, png_path)
+        self.status_message.emit(f"Диаграмма сохранена (300 DPI): {Path(png_path).name}")
+        return Path(png_path)

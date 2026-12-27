@@ -36,6 +36,13 @@ from core.docx_importer import (
 )
 from core.linter import apply_safe_typography_fixes, lint_markdown_report
 from core.models import ReportOptions, TitleData
+from core.normcontrol import (
+    NormControlError,
+    export_normcontrol_html,
+    export_normcontrol_pdf,
+    format_normcontrol_text,
+    run_normcontrol,
+)
 from core.parser import parse_markdown
 from core.profiles import ProfileError, ProfileManager, StyleProfile
 from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
@@ -271,6 +278,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--font-size", type=int, choices=(12, 14), default=None)
     p_imp.add_argument("--table-caption-align", choices=("left", "right"), default=None)
     p_imp.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-сводку в stdout")
+
+    # --- audit ---
+    p_audit = subparsers.add_parser(
+        "audit",
+        help="Нормоконтроль чужого .docx по ГОСТ/ГУАП (с экспортом HTML/PDF чеклиста)",
+    )
+    p_audit.add_argument("input", help="Путь к проверяемому файлу .docx")
+    p_audit.add_argument(
+        "--profile",
+        default=None,
+        help="ID встроенного/пользовательского профиля (по умолчанию guap_gost_14) или путь к .json",
+    )
+    p_audit.add_argument("--html", dest="out_html", default=None, help="Сохранить HTML-чеклист в файл")
+    p_audit.add_argument("--pdf", dest="out_pdf", default=None, help="Сохранить PDF-чеклист в файл")
+    p_audit.add_argument("--json", dest="as_json", action="store_true", help="Вывести JSON-отчёт в stdout")
+    p_audit.add_argument(
+        "--strict",
+        action="store_true",
+        help="Завершиться с кодом 1 при наличии замечаний уровня error",
+    )
 
     return parser
 
@@ -738,6 +765,59 @@ def _cmd_import_docx(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        _print_err(f"Входной .docx не найден: {in_path}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    profile_obj: StyleProfile | None = None
+    if args.profile is not None:
+        try:
+            profile_obj = _resolve_profile(args.profile)
+        except ProfileError as exc:
+            _print_err(str(exc))
+            return EXIT_USAGE_OR_IO_ERROR
+
+    try:
+        report = run_normcontrol(in_path, profile=profile_obj)
+    except (FileNotFoundError, NormControlError, OSError) as exc:
+        _print_err(f"Ошибка нормоконтроля .docx: {exc}")
+        return EXIT_USAGE_OR_IO_ERROR
+
+    html_out: Path | None = None
+    if args.out_html:
+        try:
+            html_out = export_normcontrol_html(report, args.out_html)
+        except OSError as exc:
+            _print_err(f"Не удалось сохранить HTML-чеклист: {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+
+    pdf_out: Path | None = None
+    if args.out_pdf:
+        try:
+            pdf_out = export_normcontrol_pdf(report, args.out_pdf)
+        except Exception as exc:  # noqa: BLE001
+            _print_err(f"Не удалось сохранить PDF-чеклист: {exc}")
+            return EXIT_USAGE_OR_IO_ERROR
+
+    if args.as_json:
+        payload = report.to_dict()
+        payload["html_path"] = str(html_out) if html_out else None
+        payload["pdf_path"] = str(pdf_out) if pdf_out else None
+        _print_json(payload)
+    else:
+        print(format_normcontrol_text(report))
+        if html_out:
+            print(f"\nHTML-чеклист: {html_out}")
+        if pdf_out:
+            print(f"PDF-чеклист: {pdf_out}")
+
+    if args.strict and report.summary.errors > 0:
+        return EXIT_STRICT_FAIL
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входа headless CLI. Возвращает код выхода (0 / 1 / 2)."""
     configure_utf8_stdio()
@@ -763,7 +843,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.command:
         parser.print_usage(sys.stderr)
-        _print_err("Укажите подкоманду (build, lint, bib-check, import-docx) или информационный флаг.")
+        _print_err("Укажите подкоманду (build, lint, bib-check, import-docx, audit) или информационный флаг.")
         return EXIT_USAGE_OR_IO_ERROR
 
     if args.command == "build":
@@ -774,6 +854,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_bib_check(args)
     if args.command == "import-docx":
         return _cmd_import_docx(args)
+    if args.command == "audit":
+        return _cmd_audit(args)
 
     _print_err(f"Неизвестная команда: {args.command}")
     return EXIT_USAGE_OR_IO_ERROR

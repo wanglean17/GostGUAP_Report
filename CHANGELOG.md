@@ -2,6 +2,30 @@
 
 Все заметные изменения проекта **GostGUAP Report** документируются в этом файле.
 
+## [2.2.0] - 2026-12-27
+
+### Добавлено
+- **Нормоконтроль чужого `.docx` + CLI `audit`** (`C3` — `core/normcontrol.py`, `core/cli_runner.py`, `ui/normcontrol_dialog.py`):
+  - Структурно-форматная проверка внешнего `.docx` с валидацией ZIP-безопасности (`validate_zip_archive`) по полям/формату A4/колонтитулу `PAGE`, шрифту/кеглю/интервалам/красной строке/выравниванию, обязательным разделам, пунктуации и иерархии заголовков, подписям и ссылкам (рисунки, таблицы, листинги, приложения), библиографии и брендбуку ГУАП.
+  - Итоговый скоринг ГОСТ, экспорт самодостаточного HTML-чеклиста и офлайн PDF-чеклиста через `PyMuPDF` (без `PySide6` и MS Word), новая CLI-команда `cli.py audit` (`--profile`, `--html`, `--pdf`, `--json`, `--strict`) и тематический диалог с фильтрами и переходом на перевёрстку.
+- **Офлайн-генератор UML и ER-диаграмм 300 DPI** (`N7` — `core/diagram_builder.py`, `ui/diagram_dialog.py`, `ui/assets_panel.py`):
+  - Парсер UML-классов из Python AST (наследование, атрибуты, методы, видимость `+`/`#`/`-`, ассоциация и композиция) и ER-диаграмм из SQL `CREATE TABLE`/`ALTER TABLE` (`PK`, `FK`, `NOT NULL`, `UNIQUE`, связи `1..*`).
+  - Академический офлайн-рендер PNG 300 DPI на `Pillow` и двухвкладочный диалог с живым превью и вставкой в слот рисунка (из меню «Вставка ▾», `AssetsPanel` и `Ctrl+K`).
+- **Снимки версий (Snapshots) и Diff внутри `.gostrep`** (`N9` — `core/snapshots.py`, `core/models.py`, `core/project_io.py`, `ui/snapshots_dialog.py`):
+  - Хранение до 30 именованных снимков внутри ZIP-контейнера `.gostrep` (`snapshots/index.json` + `snapshots/<id>.md`) с полной обратной совместимостью со старыми `.gostrep`.
+  - Визуальный цветной Unified / Side-by-Side Diff и безопасный откат с автоматическим созданием снимка «Авто-бэкап перед откатом».
+- **Сборка ZIP-архива для сдачи преподавателю** (`N11` — `core/submission_packer.py`, `ui/submission_dialog.py`):
+  - Автоименование `Фамилия_Группа_Работа.zip`, предпросмотр состава, упаковка `.docx`, `.pdf`, сопутствующих бланков и очищенных исходников `src/` с применением `.gitignore` и исключением мусора/секретов (`.git`, `.venv`, `.env`, `ai_config.json`, `*.key`).
+- **Сноски ГОСТ, Инлайн-ИИ (Ollama / LM Studio + Diff), составные рисунки и мастер замеров** (этап 2.2-2 — `core/footnotes.py`, `core/inline_ai.py`, `core/image_composer.py`, `core/experiment_wizard.py`, `ui/ai_diff_dialog.py`, `ui/composite_figure_dialog.py`, `ui/experiment_wizard_dialog.py`):
+  - Поддержка сносок `[^id]` в парсере, сборщике DOCX, валидаторе и импортере `.docx`.
+  - Контекстный инлайн-ИИ в редакторе с поддержкой локальных моделей (Ollama / LM Studio) и окном подтверждения Diff.
+  - Склейка составных рисунков ГОСТ (`а, б, в, г`) и мастер «Замеры (Excel/CSV) → таблица + график 300 DPI».
+- **Живое превью A4, редакторы формул/таблиц, импорт `.ipynb`, орфография и палитра команд `Ctrl+K`** (этап 2.2-1 — `core/live_preview.py`, `core/ipynb_importer.py`, `core/spellcheck.py`, `core/doc_stats.py`, `core/table_markdown.py`, `assets/ru_spell_typos.json`, `ui/formula_dialog.py`, `ui/table_editor_dialog.py`, `ui/spell_highlighter.py`, `ui/command_palette.py`):
+  - Офлайн-превью A4, статистика объёма, Zen-mode (`F11`), визуальные редакторы формул LaTeX и таблиц Markdown, импорт Jupyter Notebook (`.ipynb`), офлайн-проверка опечаток и палитра команд `Ctrl+K`.
+
+### Изменено
+- `APP_VERSION` повышен до `"2.2.0"`, обновлён `build_exe.ps1` под все новые модули `v2.2.0` и `assets/ru_spell_typos.json`, актуализированы `README.md` и полный набор автотестов.
+
 ## [2.1.0] - 2026-12-26
 
 ### Добавлено

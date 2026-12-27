@@ -710,6 +710,7 @@ class ProjectDraft:
     doc_type: str = "lab"
     extra_meta: dict[str, Any] = field(default_factory=dict)
     source_project_dir: str = ""
+    snapshots: list[Any] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         eff_profile_id = self.profile_id or self.options.profile_id or DEFAULT_PROFILE_ID

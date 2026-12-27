@@ -10,7 +10,7 @@
 ;   папка data\ (пресеты, профили, кэш) сохраняется при обновлении и удалении.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.0"
+  #define MyAppVersion "2.2.0"
 #endif
 
 #define MyAppName "GostGUAP Report"
