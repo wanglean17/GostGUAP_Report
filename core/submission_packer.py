@@ -152,12 +152,17 @@ def is_secret_or_unsafe_file(path: Path | str) -> bool:
     return False
 
 
+_INITIAL_TOKEN_RE = re.compile(r"^(?:[А-ЯЁA-Z]\.){1,2}$|^[А-ЯЁA-Z]$")
+
+
 def _extract_surname(student_name: str) -> str:
     raw = (student_name or "").strip()
     if not raw:
         return "Студент"
-    first_token = raw.split()[0]
-    cleaned = _sanitize_filename_part(first_token)
+    tokens = raw.split()
+    non_initials = [t for t in tokens if not _INITIAL_TOKEN_RE.match(t)]
+    candidate = non_initials[0] if non_initials else tokens[0]
+    cleaned = _sanitize_filename_part(candidate)
     return cleaned or "Студент"
 
 

@@ -489,3 +489,22 @@ def test_main_window_stage22_integration_both_themes_1024x700(
     finally:
         win.close()
         apply_dark_theme(qapp)
+
+
+def test_figure_slot_does_not_corrupt_word_after_risunok():
+    """Регрессия QA-1 v2.2.0: 'Рисунок из ячейки 2' не должен парситься как номер 'и'."""
+    from core.parser import parse_markdown
+
+    md = (
+        "[ВСТАВИТЬ СКРИНШОТ: Рисунок из ячейки 2]\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ: Рисунок алгоритма сортировки]\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ — Рисунок 5 – Архитектура]\n\n"
+        "[ВСТАВИТЬ СКРИНШОТ — Рисунок А.1 – Схема приложения]\n"
+    )
+    doc = parse_markdown(md).document
+    assert len(doc.slots) == 4
+    assert doc.slots[0].label == "Рисунок 1 – Рисунок из ячейки 2"
+    assert doc.slots[1].label == "Рисунок 2 – Рисунок алгоритма сортировки"
+    assert doc.slots[2].label == "Рисунок 5 – Архитектура"
+    assert doc.slots[3].label == "Рисунок А.1 – Схема приложения"
+

@@ -572,3 +572,19 @@ def test_version_2_2_0_synced_across_docs_and_build_script() -> None:
         "ui.submission_dialog",
     ):
         assert mod in build_ps1
+
+
+def test_submission_zip_name_extracts_surname_with_leading_initials():
+    """Регрессия QA-1 v2.2.0: 'И. О. Фамилия' и 'И.О. Фамилия' должны давать фамилию, а не инициал."""
+    from core.models import TitleData
+    from core.submission_packer import suggest_submission_zip_name
+
+    t1 = TitleData(student_name="Е. В. Авдошин", student_group="4517", work_number="3")
+    assert suggest_submission_zip_name(t1, doc_type="lab") == "Авдошин_4517_ЛР3.zip"
+
+    t2 = TitleData(student_name="И.И. Иванов", student_group="4211")
+    assert suggest_submission_zip_name(t2, doc_type="coursework") == "Иванов_4211_Курсовая_работа.zip"
+
+    t3 = TitleData(student_name="Смирнов А. Б.", student_group="4517")
+    assert suggest_submission_zip_name(t3, doc_type="coursework") == "Смирнов_4517_Курсовая_работа.zip"
+

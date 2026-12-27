@@ -1356,16 +1356,27 @@ def parse_markdown(text: str, work_num: str | int = "1") -> ParseResult:
                     break
                 cap_anchor = ""
                 if cap is None:
-                    nm = re.search(rf"Рисунок\s+({_CAP_NUM_PATTERN})", detail, re.IGNORECASE)
-                    explicit = nm.group(1) if nm else None
-                    name = strip_inline_markup(
-                        re.sub(
-                            rf"^Рисунок(?:\s+{_CAP_NUM_PATTERN})?\s*[–—:-]?\s*",
-                            "",
-                            rest,
-                            flags=re.IGNORECASE,
-                        )
+                    nm = re.search(
+                        rf"(?i:Рисунок)\s+({_CAP_NUM_PATTERN})(?=\s*(?:[–—:-]|$))",
+                        detail,
                     )
+                    explicit = nm.group(1) if nm else None
+                    if explicit is not None:
+                        name = strip_inline_markup(
+                            re.sub(
+                                rf"^(?i:Рисунок)\s+{re.escape(explicit)}\s*[–—:-]?\s*",
+                                "",
+                                rest,
+                            )
+                        )
+                    else:
+                        name = strip_inline_markup(
+                            re.sub(
+                                r"^(?i:Рисунок)\s*[–—:-]\s*",
+                                "",
+                                rest,
+                            )
+                        )
                 else:
                     explicit, name, cap_anchor = cap
                 number = auto_number("figure", explicit)
