@@ -26,6 +26,7 @@ class PaletteCommand:
     callback: Callable[[], object]
     shortcut: str = ""
     category: str = ""
+    keywords: str = ""
 
 
 class CommandPaletteDialog(QDialog):
@@ -84,7 +85,7 @@ class CommandPaletteDialog(QDialog):
         q = (query or "").strip().lower()
         self.command_list.clear()
         for cmd in self._commands:
-            haystack = f"{cmd.category} {cmd.title} {cmd.shortcut}".lower()
+            haystack = f"{cmd.category} {cmd.title} {cmd.shortcut} {cmd.keywords}".lower()
             if q and q not in haystack:
                 continue
             prefix = f"[{cmd.category}] " if cmd.category else ""

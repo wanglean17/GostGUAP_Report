@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -95,9 +96,11 @@ class SubmissionPackDialog(QDialog):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
-        # Галочки состава архива
-        opts_row = QHBoxLayout()
-        opts_row.setSpacing(14)
+        # Галочки состава архива (в 2 ряда, чтобы чекбоксы не обрезались при 125% DPI)
+        opts_grid = QGridLayout()
+        opts_grid.setContentsMargins(0, 0, 0, 0)
+        opts_grid.setHorizontalSpacing(16)
+        opts_grid.setVerticalSpacing(6)
         self.include_docx_check = QCheckBox("Итоговый .docx")
         self.include_docx_check.setChecked(True)
         self.include_blanks_check = QCheckBox("Сопутствующие бланки")
@@ -118,9 +121,13 @@ class SubmissionPackDialog(QDialog):
             self.include_pptx_check,
         ):
             cb.stateChanged.connect(lambda _s: self.refresh_plan())
-            opts_row.addWidget(cb)
-        opts_row.addStretch(1)
-        root.addLayout(opts_row)
+        opts_grid.addWidget(self.include_docx_check, 0, 0)
+        opts_grid.addWidget(self.include_blanks_check, 0, 1)
+        opts_grid.addWidget(self.include_pdf_check, 0, 2)
+        opts_grid.addWidget(self.include_sources_check, 1, 0)
+        opts_grid.addWidget(self.include_pptx_check, 1, 1, 1, 2)
+        opts_grid.setColumnStretch(3, 1)
+        root.addLayout(opts_grid)
 
         self.pptx_hint_label = QLabel("")
         self.pptx_hint_label.setWordWrap(True)
