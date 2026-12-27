@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -41,6 +42,7 @@ class TitleStandaloneWindow(QDialog):
         header_mode: str = "short",
         doc_type: str = "lab",
         extra_meta: dict | None = None,
+        custom_title_template: Path | str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -52,6 +54,7 @@ class TitleStandaloneWindow(QDialog):
         )
         self.resize(680, 620)
         self._last_exported: Path | None = None
+        self._custom_title_template = str(custom_title_template or "").strip()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -82,6 +85,18 @@ class TitleStandaloneWindow(QDialog):
         if idx >= 0:
             self.header_mode_combo.setCurrentIndex(idx)
         top_form.addRow("Шапка титульного листа:", self.header_mode_combo)
+
+        self.use_custom_tpl_check = QCheckBox()
+        if self._custom_title_template:
+            tpl_name = Path(self._custom_title_template).name
+            self.use_custom_tpl_check.setText(
+                f"Использовать кастомный титульник активного профиля ({tpl_name})"
+            )
+            self.use_custom_tpl_check.setChecked(True)
+            self.use_custom_tpl_check.toggled.connect(self._on_doc_type_changed)
+            top_form.addRow("Шаблон вуза:", self.use_custom_tpl_check)
+        else:
+            self.use_custom_tpl_check.setVisible(False)
         root.addLayout(top_form)
 
         scroll = QScrollArea()
@@ -134,8 +149,13 @@ class TitleStandaloneWindow(QDialog):
     def _on_doc_type_changed(self) -> None:
         doc_type = str(self.doc_type_combo.currentData() or "lab")
         self.title_form.set_doc_type(doc_type)
+        using_custom = bool(
+            self._custom_title_template and self.use_custom_tpl_check.isChecked()
+        )
         # Официальная шапка обязательна для курсовой/практики/контрольной/реферата
-        self.header_mode_combo.setEnabled(doc_type in ("lab", "practice_work"))
+        self.header_mode_combo.setEnabled(
+            (not using_custom) and doc_type in ("lab", "practice_work")
+        )
 
     def _suggested_filename(self, data: TitleData) -> str:
         doc_type = str(self.doc_type_combo.currentData() or "lab")
@@ -151,12 +171,18 @@ class TitleStandaloneWindow(QDialog):
         doc_type = str(self.doc_type_combo.currentData() or "lab")
         extra_meta = self.title_form.get_extra_meta()
         header_mode = str(self.header_mode_combo.currentData() or "short")
+        custom_tpl = (
+            self._custom_title_template
+            if (self._custom_title_template and self.use_custom_tpl_check.isChecked())
+            else None
+        )
         out = export_title_only(
             data,
             path,
             header_mode=header_mode,
             doc_type=doc_type,
             extra_meta=extra_meta,
+            custom_title_template=custom_tpl,
         )
         self._last_exported = out
         self.open_file_btn.setEnabled(True)

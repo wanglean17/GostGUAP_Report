@@ -1,11 +1,21 @@
-# GostGUAP Report v2.2.0
+# GostGUAP Report v3.0.0
 
-Desktop-приложение для Windows 11 (Python 3.11+, PySide6), предназначенное для автоматической генерации учебных отчётов и выпускных квалификационных работ ГУАП (10 типов документов) в формате `.docx` строго по ГОСТ 7.32-2017, ГОСТ 2.105-2019, ГОСТ Р 7.0.100-2018 и правилам оформления ГУАП.
+Desktop-приложение для Windows 11 (Python 3.11+, PySide6), предназначенное для автоматической генерации учебных отчётов, выпускных квалификационных работ ГУАП (10 видов `.docx`), фирменных презентаций ГУАП (`.pptx`) и пакетов для защиты строго по ГОСТ 7.32-2017, ГОСТ 2.105-2019, ГОСТ Р 7.0.100-2018 и правилам оформления ГУАП (с поддержкой пользовательских титульных листов других вузов).
 
 Приложение остаётся **100% автономным по умолчанию**: работает без интернета, без API-ключей и без установленного MS Office / LibreOffice. Внешние движки (MS Word COM, LibreOffice, Mermaid, API нейросетей, загрузка библиографии по URL/DOI, проверка обновлений) — строго опциональные расширения с мягким fallback.
 
 ## Возможности
 
+- **Новое в v3.0.0 — Фирменные презентации ГУАП (`.pptx`), подготовка к защите, другие вузы и серия работ**:
+  - **Генератор фирменных презентаций ГУАП (`.pptx`) в 2 режимах («По отчёту» / «С нуля»)** (`core/pptx_builder.py`, `core/pptx_extractor.py`, `core/pptx_markdown.py`, `ui/presentation_dialog.py`):
+    - Официальный широкоформатный шаблон ГУАП 16:9 (`assets/templates/pptx/guap_16_9.pptx`), логотипы всех 12 подразделений (`assets/templates/pptx/logos/`), 9 типов слайдов (`title`, `section`, `goal_tasks`, `text_1col`, `text_2col`, `figure`, `table`, `metrics`, `closing`), скругление изображений, поддержка RU/EN и шрифтов Arial/Roboto.
+    - Новый тип работы **`presentation`** с Markdown-редактором слайдов (разделитель `---`, макеты, колонки, заметки докладчика) и двухрежимной генерацией промтов («По готовому отчёту» / «С нуля»).
+    - Автоматическое извлечение структуры презентации из открытого `.gostrep` / Markdown, редактирование в Мастере презентации и включение `.pptx` в пакет ВКР и ZIP для сдачи.
+  - **Подготовка к защите (`N1`)** (`core/defense_prep.py`): генерация текста выступления докладчика с расчётом хронометража по слайдам и списка вероятных вопросов комиссии с опорой на отчёт/презентацию (вкладка «Подготовка к защите» в Мастере презентации).
+  - **Поддержка других вузов — кастомный `.docx`-титульник в JSON-профиле (`N10`)** (`core/profiles.py`, `core/title_generator.py`, `ui/profile_editor_dialog.py`, `ui/title_dialog.py`):
+    - Подключение собственного `.docx`-шаблона титульного листа к пользовательскому профилю (копирование в `data/profiles/templates/`, защита `validate_zip_archive`), генерация готового образца с тегами, инспекция плейсхолдеров и run-aware подстановка `{{title}}`, `{{student}}`, `{{group}}`, `{{teacher}}`, `{{year}}`, `{{course}}`, `{{work_type}}`, `{{work_number}}`, `{{institute}}`, `{{department}}`, `{{student_genitive}}`, `{{teacher_position}}`, `{{city}}`, `{{university}}` в абзацах, таблицах и колонтитулах.
+  - **Пакетная заготовка семестра (`N14`)** (`core/semester_batch.py`, `ui/semester_batch_dialog.py`): создание серии проектов `.gostrep` по списку тем (одна тема на строку) с автонумерацией, безопасными именами файлов, каркасом ГОСТ, защитой от перезаписи и быстрым открытием (меню «Файл → Создать серию работ на семестр...» и `Ctrl+K`).
+  - **Новые команды CLI**: `cli.py build-pptx` (сборка `.pptx` из `.gostrep`, `.md`, `.json` или `--demo`) и `cli.py --list-institutes` (таблица всех 12 подразделений ГУАП).
 - **Новое в v2.2.0 — Умный редактор, локальный ИИ, нормоконтроль и диаграммы**:
   - **Нормоконтроль чужого `.docx` + CLI `audit`** (`core/normcontrol.py`, `ui/normcontrol_dialog.py`, `cli.py audit`): проверка полей, шрифтов/кегля/интервалов/отступов, структуры, подписей/ссылок, библиографии и брендбука ГУАП со скорингом ГОСТ, экспортом HTML и офлайн PDF-чеклиста (`PyMuPDF`) и переходом на перевёрстку.
   - **Офлайн-генератор UML и ER-диаграмм (300 DPI)** (`core/diagram_builder.py`, `ui/diagram_dialog.py`): генерация диаграмм классов из Python AST (наследование, композиция, ассоциация) и ER-диаграмм из SQL `CREATE TABLE` (`PK`/`FK`/`1..*`) с живым превью и авто-вставкой в слот.
@@ -78,9 +88,9 @@ GostGUAP_Report/
 │   ├── title_template.docx      # Базовый бланк титульного листа (лабораторная / практическая)
 │   ├── icons/                   # Фирменные иконки app_icon.{svg,ico}, gostrep_file.{svg,ico} и SVG для тем
 │   ├── profiles/                # Встроенные JSON-профили (guap_lab_12, guap_gost_14, guap_humanities_14)
-│   └── templates/               # Шаблоны титульников и бланков (курсовая, практика, контрольная, реферат, vkr/)
+│   └── templates/               # Шаблоны титульников, бланков (vkr/) и презентаций ГУАП (pptx/ + logos/)
 ├── core/
-│   ├── version.py               # Единая константа версии (APP_VERSION = "2.2.0")
+│   ├── version.py               # Единая константа версии (APP_VERSION = "3.0.0")
 │   ├── models.py                # Модели данных (TitleData, ReportDocument, ProjectDraft, ReportOptions, BlockType)
 │   ├── paths.py                 # Разрешение путей (Python и PyInstaller _MEIPASS)
 │   ├── security.py              # Защита от path traversal, ZIP-бомб, SSRF и небезопасного XML
@@ -111,11 +121,16 @@ GostGUAP_Report/
 │   ├── linter.py                # Академический линтер и безопасный автофикс типографики
 │   ├── bibliography.py          # Конструктор, автозаполнение URL/DOI и валидатор ГОСТ Р 7.0.100-2018
 │   ├── docx_importer.py         # Round-trip импортер .docx (стили ГУАП) и ГОСТ-аудитор
-│   ├── cli_runner.py            # Headless CLI runner (build / lint / bib-check / import-docx / audit)
+│   ├── cli_runner.py            # Headless CLI runner (build / lint / bib-check / import-docx / audit / build-pptx)
 │   ├── normcontrol.py           # Нормоконтроль чужого .docx + экспорт HTML/PDF чеклиста
 │   ├── diagram_builder.py       # Офлайн-генератор UML (Python AST) и ER (SQL) диаграмм 300 DPI
 │   ├── snapshots.py             # Снимки версий (Snapshots) и Diff внутри .gostrep
 │   ├── submission_packer.py     # Сборка ZIP-архива для сдачи преподавателю (без секретов/мусора)
+│   ├── pptx_builder.py          # Сборщик фирменных презентаций ГУАП (.pptx, 12 подразделений, 9 макетов)
+│   ├── pptx_extractor.py        # Автоизвлечение структуры презентации из отчёта (.gostrep / .md)
+│   ├── pptx_markdown.py         # Парсер и сериализатор Markdown-слайдов (тип работы presentation)
+│   ├── defense_prep.py          # Подготовка к защите: речь докладчика, хронометраж и вопросы комиссии
+│   ├── semester_batch.py        # Пакетная заготовка серии проектов .gostrep на семестр (N14)
 │   ├── updater.py               # Проверка обновлений через GitHub Releases API (stdlib + fallback)
 │   ├── prompt_builder.py        # Конструктор системного промта (синхронизирован с профилем и типом работы)
 │   └── ai_client.py             # Опциональный BYOK AI-клиент + Windows DPAPI хранилище ключей
@@ -136,6 +151,8 @@ GostGUAP_Report/
 │   ├── prompt_tab.py            # Двухрежимная вкладка конвейера промтов и генерации черновика через API
 │   ├── cheatsheet_dialog.py     # Окно офлайн-шпаргалки ГОСТ 7.32
 │   ├── tree_dialog.py           # Диалог генерации дерева проекта
+│   ├── presentation_dialog.py   # Мастер презентации ГУАП (.pptx) и подготовки к защите
+│   ├── semester_batch_dialog.py # Диалог пакетной заготовки серии работ на семестр
 │   └── main_window.py           # Главное окно приложения
 ├── tests/                       # Автотесты pytest
 └── data/                        # Пользовательские профили, пресеты, скриншоты, кэш (создаётся автоматически)
@@ -146,8 +163,8 @@ GostGUAP_Report/
 ### Вариант 1: Готовый установщик или Portable-архив (GitHub Releases)
 
 На странице [Releases](https://github.com/wanglean17/GostGUAP_Report/releases) доступны:
-- **`GostGUAP_Report-v2.2.0-win64-Setup.exe`** — стандартный установщик Windows (Inno Setup), не требующий прав администратора: устанавливает приложение в `%LOCALAPPDATA%\Programs\GostGUAP Report`, создаёт ярлык в меню «Пуск» (и опционально на рабочем столе) и регистрирует ассоциацию файлов `.gostrep` в ветке текущего пользователя (`HKCU`). При обновлении или удалении пользовательская папка `data\` сохраняется.
-- **`GostGUAP_Report-v2.2.0-win64.zip`** — портативная версия без установки (распакуйте в любую папку с правами записи и запустите `GostGUAP_Report.exe`).
+- **`GostGUAP_Report-v3.0.0-win64-Setup.exe`** — стандартный установщик Windows (Inno Setup), не требующий прав администратора: устанавливает приложение в `%LOCALAPPDATA%\Programs\GostGUAP Report`, создаёт ярлык в меню «Пуск» (и опционально на рабочем столе) и регистрирует ассоциацию файлов `.gostrep` в ветке текущего пользователя (`HKCU`). При обновлении или удалении пользовательская папка `data\` сохраняется.
+- **`GostGUAP_Report-v3.0.0-win64.zip`** — портативная версия без установки (распакуйте в любую папку с правами записи и запустите `GostGUAP_Report.exe`).
 - **`SHA256SUMS.txt`** — контрольные суммы SHA-256 для проверки целостности загруженных файлов.
 
 ### Вариант 2: Запуск из исходников
@@ -186,8 +203,8 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 
 ```text
 dist\GostGUAP_Report\GostGUAP_Report.exe
-dist\GostGUAP_Report-v2.2.0-win64.zip
-dist\GostGUAP_Report-v2.2.0-win64-Setup.exe   (при наличии Inno Setup / в GitHub Actions)
+dist\GostGUAP_Report-v3.0.0-win64.zip
+dist\GostGUAP_Report-v3.0.0-win64-Setup.exe   (при наличии Inno Setup / в GitHub Actions)
 dist\SHA256SUMS.txt
 ```
 
@@ -195,7 +212,7 @@ dist\SHA256SUMS.txt
 
 ## Безопасность и Windows SmartScreen
 
-При первом запуске `GostGUAP_Report-v2.2.0-win64-Setup.exe` или `GostGUAP_Report.exe` Windows может показать синее окно **Windows Defender SmartScreen («Windows защитила ваш компьютер» / «Неизвестный издатель»)**.
+При первом запуске `GostGUAP_Report-v3.0.0-win64-Setup.exe` или `GostGUAP_Report.exe` Windows может показать синее окно **Windows Defender SmartScreen («Windows защитила ваш компьютер» / «Неизвестный издатель»)**.
 
 ### Почему появляется предупреждение
 - GostGUAP Report — независимый некоммерческий open-source проект и на текущем этапе распространяется **без платного коммерческого EV-сертификата подписи кода**.
@@ -204,8 +221,8 @@ dist\SHA256SUMS.txt
 ### Как убедиться в подлинности и безопасности файла
 1. **Сверьте контрольную сумму SHA-256** с файлом `SHA256SUMS.txt` из соответствующего релиза GitHub:
    ```powershell
-   Get-FileHash .\GostGUAP_Report-v2.2.0-win64-Setup.exe -Algorithm SHA256
-   Get-FileHash .\GostGUAP_Report-v2.2.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\GostGUAP_Report-v3.0.0-win64-Setup.exe -Algorithm SHA256
+   Get-FileHash .\GostGUAP_Report-v3.0.0-win64.zip -Algorithm SHA256
    ```
    Сравните полученный хэш (без учёта регистра) со строкой в `SHA256SUMS.txt`.
 2. **Прозрачная сборка из исходного кода**: официальные релизные артефакты собираются автоматически в облаке из открытого кода через [GitHub Actions Release workflow](https://github.com/wanglean17/GostGUAP_Report/actions/workflows/release.yml) (файл `.github/workflows/release.yml`). Вы также можете собрать `.exe` самостоятельно на своём ПК командой `.\build_exe.ps1`.
@@ -221,10 +238,11 @@ dist\SHA256SUMS.txt
 Приложение можно запускать без графического интерфейса (для пакетной обработки и CI):
 
 ```powershell
-# Версия и справочные списки профилей / типов работ
+# Версия и справочные списки профилей / типов работ / подразделений ГУАП
 .\.venv\Scripts\python.exe cli.py --version
 .\.venv\Scripts\python.exe cli.py --list-profiles
 .\.venv\Scripts\python.exe cli.py --list-doc-types
+.\.venv\Scripts\python.exe cli.py --list-institutes
 
 # Сборка .docx из .md или .gostrep с выбором профиля и типа работы
 .\.venv\Scripts\python.exe cli.py build report.md -o out\report.docx --profile guap_gost_14 --doc-type coursework --strict
@@ -244,6 +262,10 @@ dist\SHA256SUMS.txt
 
 # Нормоконтроль чужого .docx с экспортом HTML и PDF чеклиста (офлайн)
 .\.venv\Scripts\python.exe cli.py audit report.docx --profile guap_gost_14 --html checklist.html --pdf checklist.pdf --json --strict
+
+# Сборка фирменной презентации ГУАП (.pptx) из .gostrep, .md, .json или встроенного демо
+.\.venv\Scripts\python.exe cli.py build-pptx --demo -o out\demo_guap.pptx --institute i04 --lang ru
+.\.venv\Scripts\python.exe cli.py build-pptx project.gostrep -o out\defense.pptx --slides 12 --institute i04
 ```
 
 Коды возврата: `0` — успех, `1` — ошибки валидации в режиме `--strict`, `2` — ошибки аргументов или ввода-вывода.

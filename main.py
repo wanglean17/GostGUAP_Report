@@ -133,11 +133,14 @@ def run_smoke_check() -> int:
     import matplotlib.backends.backend_agg  # noqa: F401
     import openpyxl  # noqa: F401
     import pdf2docx  # noqa: F401
+    import pptx  # noqa: F401
     import pygments  # noqa: F401
+    import xlsxwriter  # noqa: F401
     from PySide6.QtSvg import QSvgRenderer
 
     from core.ai_client import AI_PROVIDER_PRESETS, AIConfigStore  # noqa: F401
     from core.chart_builder import ChartConfig, render_chart_png
+    from core.defense_prep import build_offline_defense_draft  # noqa: F401
     from core.docx_builder import build_report_document
     from core.gost_flowchart import render_flowchart_png
     from core.mermaid_renderer import DEFAULT_MERMAID_CACHE_DIR  # noqa: F401
@@ -145,16 +148,25 @@ def run_smoke_check() -> int:
     from core.paths import get_asset_path
     from core.pdf_extractor import is_pdf2docx_available
     from core.pdf_preview import is_pymupdf_available
+    from core.pptx_builder import build_presentation, list_institutes  # noqa: F401
+    from core.pptx_extractor import extract_presentation_from_markdown  # noqa: F401
+    from core.pptx_markdown import parse_presentation_markdown  # noqa: F401
     from core.presets import DEFAULT_PRESETS_PATH
-    from core.title_generator import DEFAULT_TEMPLATE_PATH
+    from core.semester_batch import generate_semester_batch  # noqa: F401
+    from core.title_generator import DEFAULT_TEMPLATE_PATH, generate_title_page  # noqa: F401
     from ui.ai_settings_dialog import AISettingsDialog
     from ui.chart_dialog import ChartBuilderDialog
     from ui.flowchart_dialog import FlowchartDialog
     from ui.pdf_extractor_dialog import PdfExtractorDialog
+    from ui.presentation_dialog import PresentationWizardDialog
     from ui.screenshot_editor import ScreenshotEditorDialog
+    from ui.semester_batch_dialog import SemesterBatchDialog
 
     if not DEFAULT_TEMPLATE_PATH.is_file():
         raise FileNotFoundError(f"Missing template: {DEFAULT_TEMPLATE_PATH}")
+    pptx_template = get_asset_path("templates", "pptx", "guap_16_9.pptx")
+    if not pptx_template.is_file():
+        raise FileNotFoundError(f"Missing PPTX template: {pptx_template}")
     icon_svg = get_asset_path("icons", "app_icon.svg")
     icon_ico = get_asset_path("icons", "app_icon.ico")
     if not icon_svg.is_file() or not icon_ico.is_file():
@@ -187,8 +199,11 @@ def run_smoke_check() -> int:
         assert ChartBuilderDialog is not None
         assert FlowchartDialog is not None
         assert PdfExtractorDialog is not None
+        assert PresentationWizardDialog is not None
+        assert SemesterBatchDialog is not None
+        assert len(list_institutes()) == 12
         print(
-            f"SMOKE_OK version={APP_VERSION} pymupdf={is_pymupdf_available()} "
+            f"SMOKE_OK version={APP_VERSION} pptx=True pymupdf={is_pymupdf_available()} "
             f"pdf2docx={is_pdf2docx_available()} "
             f"template={DEFAULT_TEMPLATE_PATH} presets={DEFAULT_PRESETS_PATH}",
             flush=True,

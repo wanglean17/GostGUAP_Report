@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 from typing import Any, Mapping
 
 from core.models import (
@@ -23,7 +25,8 @@ from core.models import (
     TABLE_CONTINUATION_ALIGNS,
     ReportOptions,
 )
-from core.paths import get_asset_path, get_data_path
+from core.paths import get_app_data_dir, get_asset_path, get_data_path
+from core.security import ZipSecurityError, validate_zip_archive
 
 PROFILE_SCHEMA_VERSION = 1
 
@@ -202,6 +205,9 @@ class StyleProfile:
     auto_move_long_code_to_appendix: bool = False
     code_appendix_line_threshold: int = 60
 
+    # Кастомный шаблон титульного листа (.docx) для других вузов (N10)
+    custom_title_template: str = ""
+
     # Карта стилей Word
     style_names: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_STYLE_NAMES))
 
@@ -277,6 +283,10 @@ class StyleProfile:
                 "Порог переноса длинного кода в приложение должен быть в [10; 1000]: "
                 f"{self.code_appendix_line_threshold}"
             )
+        if not isinstance(self.custom_title_template, str):
+            raise ProfileError("Поле «custom_title_template» должно быть строкой.")
+        if "\x00" in self.custom_title_template:
+            raise ProfileError("Поле «custom_title_template» содержит недопустимые символы.")
         if not isinstance(self.style_names, dict):
             raise ProfileError("Поле «style_names» должно быть объектом (dict).")
         for role, default_name in DEFAULT_STYLE_NAMES.items():
@@ -317,6 +327,7 @@ class StyleProfile:
             "code_font_size": self.code_font_size,
             "auto_move_long_code_to_appendix": self.auto_move_long_code_to_appendix,
             "code_appendix_line_threshold": self.code_appendix_line_threshold,
+            "custom_title_template": self.custom_title_template,
             "style_names": merged_styles,
         }
 
@@ -431,6 +442,9 @@ class StyleProfile:
             code_appendix_line_threshold=_require_int(
                 data, "code_appendix_line_threshold", 60, 10, 1000
             ),
+            custom_title_template=_require_str(
+                data, "custom_title_template", "", allow_empty=True
+            ),
             style_names=merged_styles,
         )
         profile.validate()
@@ -510,6 +524,127 @@ def default_user_profiles_dir() -> Path:
     return get_data_path("profiles")
 
 
+def default_profile_templates_dir() -> Path:
+    """Папка хранения пользовательских .docx-шаблонов титульных листов (N10)."""
+    return get_data_path("profiles", "templates")
+
+
+_SAFE_TPL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_TPL_WS_RE = re.compile(r"\s+")
+
+
+def _sanitize_template_stem(name: str) -> str:
+    stem = _SAFE_TPL_CHARS_RE.sub("_", Path(name).stem)
+    stem = _TPL_WS_RE.sub("_", stem).strip("._ ")
+    if not stem or stem in {".", ".."}:
+        stem = "custom_title"
+    return stem[:64].rstrip("._ ") or "custom_title"
+
+
+def resolve_custom_title_template_path(
+    template_ref: str | Path | None,
+    *,
+    data_dir: Path | str | None = None,
+    profile_file: Path | str | None = None,
+) -> Path | None:
+    """Разрешить путь к пользовательскому .docx-шаблону титульного листа.
+
+    Поддерживает абсолютные пути, относительные пути от ``data/`` (например,
+    ``profiles/templates/spbu_title.docx``) и пути относительно файла профиля.
+    """
+    raw = str(template_ref or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+
+    if profile_file is not None:
+        rel_to_prof = (Path(profile_file).resolve().parent / candidate)
+        if rel_to_prof.is_file():
+            return rel_to_prof
+
+    base_data = Path(data_dir).resolve() if data_dir is not None else get_app_data_dir().resolve()
+    from_data = base_data / candidate
+    if from_data.is_file():
+        return from_data
+
+    in_templates = base_data / "profiles" / "templates" / candidate.name
+    if in_templates.is_file():
+        return in_templates
+
+    return from_data
+
+
+def import_custom_title_template(
+    src_path: Path | str,
+    *,
+    templates_dir: Path | str | None = None,
+    data_dir: Path | str | None = None,
+) -> str:
+    """Проверить и скопировать внешний .docx-титульник в ``data/profiles/templates/``.
+
+    Обязательно прогоняет архив через ``validate_zip_archive`` (защита от Zip-Slip
+    и zip-бомб). Возвращает путь относительно ``data/`` (с ``/``) или абсолютный
+    путь, если целевая папка лежит вне ``data_dir``.
+    """
+    src = Path(src_path)
+    if not src.is_file():
+        raise ProfileError(f"Файл шаблона титульного листа не найден: {src}")
+    if src.suffix.lower() != ".docx":
+        raise ProfileError(
+            f"Шаблон титульного листа должен иметь расширение .docx, получено: {src.suffix or '(нет)'}"
+        )
+    try:
+        validate_zip_archive(src, archive_label="шаблоне титульного листа .docx")
+    except (ZipSecurityError, FileNotFoundError) as exc:
+        raise ProfileError(f"Шаблон титульного листа не прошёл проверку безопасности: {exc}") from exc
+
+    dst_dir = (
+        Path(templates_dir).resolve()
+        if templates_dir is not None
+        else default_profile_templates_dir().resolve()
+    )
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    safe_stem = _sanitize_template_stem(src.name)
+
+    dest = dst_dir / f"{safe_stem}.docx"
+    if dest.is_file():
+        try:
+            same_file = dest.resolve() == src.resolve()
+        except OSError:
+            same_file = False
+        if not same_file:
+            existing_hash = hashlib.sha256(dest.read_bytes()).hexdigest()
+            if existing_hash != src_hash:
+                idx = 2
+                while True:
+                    cand = dst_dir / f"{safe_stem}_{idx}.docx"
+                    if not cand.is_file():
+                        dest = cand
+                        break
+                    if hashlib.sha256(cand.read_bytes()).hexdigest() == src_hash:
+                        dest = cand
+                        break
+                    idx += 1
+
+    if not dest.is_file() or dest.resolve() != src.resolve():
+        shutil.copy2(src, dest)
+
+    base_data = (
+        Path(data_dir).resolve()
+        if data_dir is not None
+        else get_app_data_dir().resolve()
+    )
+    try:
+        rel = dest.resolve().relative_to(base_data)
+        return rel.as_posix()
+    except ValueError:
+        return str(dest.resolve())
+
+
 class ProfileManager:
     """Загрузка, валидация, сохранение, импорт/экспорт профилей оформления."""
 
@@ -524,6 +659,7 @@ class ProfileManager:
         self.user_dir = (
             Path(user_dir) if user_dir is not None else default_user_profiles_dir()
         )
+        self.templates_dir = self.user_dir / "templates"
         self._builtin: dict[str, StyleProfile] = {}
         self._user: dict[str, StyleProfile] = {}
         self.load_errors: list[str] = []
@@ -705,3 +841,18 @@ class ProfileManager:
         """Рассчитать эффективные ReportOptions: базовый профиль + локальные переопределения."""
         profile = self.get_or_default(profile_id)
         return profile.apply_to_options(base_options=base_options, overrides=overrides)
+
+    def copy_title_template(self, src_path: Path | str) -> str:
+        """Безопасно проверить и скопировать .docx-титульник в папку шаблонов профилей."""
+        return import_custom_title_template(
+            src_path,
+            templates_dir=self.templates_dir,
+            data_dir=self.user_dir.parent,
+        )
+
+    def resolve_title_template(self, template_ref: str | Path | None) -> Path | None:
+        """Разрешить путь к пользовательскому .docx-титульнику относительно data/."""
+        return resolve_custom_title_template_path(
+            template_ref,
+            data_dir=self.user_dir.parent,
+        )

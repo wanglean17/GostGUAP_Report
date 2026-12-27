@@ -160,6 +160,7 @@ PROFILE_OVERRIDE_KEYS: tuple[str, ...] = (
     "code_font_size",
     "auto_move_long_code_to_appendix",
     "code_appendix_line_threshold",
+    "custom_title_template",
     "style_names",
 )
 
@@ -308,6 +309,7 @@ class ReportOptions:
     code_appendix_line_threshold: int = 60
     flowchart_arrow_style: str = "gost"  # "gost" | "minimal"
     render_mermaid_online: bool = False
+    custom_title_template: str = ""
     style_names: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_STYLE_NAMES))
     profile_id: str = DEFAULT_PROFILE_ID
     profile_overrides: dict[str, Any] = field(default_factory=dict)
@@ -349,6 +351,7 @@ class ReportOptions:
             "code_appendix_line_threshold": self.code_appendix_line_threshold,
             "flowchart_arrow_style": self.flowchart_arrow_style,
             "render_mermaid_online": self.render_mermaid_online,
+            "custom_title_template": self.custom_title_template,
             "style_names": merged_styles,
             "profile_id": self.profile_id,
             "profile_overrides": dict(self.profile_overrides),
@@ -406,6 +409,11 @@ class ReportOptions:
             for k, v in raw_styles.items():
                 if isinstance(v, str) and v.strip():
                     merged_styles[str(k)] = v.strip()
+
+        raw_custom_tpl = data.get("custom_title_template", defaults.custom_title_template)
+        custom_title_template = (
+            str(raw_custom_tpl).strip() if isinstance(raw_custom_tpl, str) else ""
+        )
 
         raw_profile_id = data.get("profile_id", defaults.profile_id)
         profile_id = (
@@ -504,6 +512,7 @@ class ReportOptions:
             render_mermaid_online=bool(
                 data.get("render_mermaid_online", defaults.render_mermaid_online)
             ),
+            custom_title_template=custom_title_template,
             style_names=merged_styles,
             profile_id=profile_id,
             profile_overrides=profile_overrides,

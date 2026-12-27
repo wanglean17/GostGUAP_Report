@@ -271,17 +271,18 @@ def test_build_script_and_release_workflow_invariants() -> None:
 
 
 def test_version_2_1_0_synced_across_docs() -> None:
-    assert APP_VERSION == "2.2.0"
+    assert APP_VERSION == "3.0.0"
 
     changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [2.1.0] - 2026-12-26" in changelog
     assert "## [2.2.0] - 2026-12-27" in changelog
+    assert "## [3.0.0] - 2026-12-27" in changelog
 
     readme = Path("README.md").read_text(encoding="utf-8")
-    assert "# GostGUAP Report v2.2.0" in readme
-    assert "GostGUAP_Report-v2.2.0-win64.zip" in readme
-    assert "GostGUAP_Report-v2.2.0-win64-Setup.exe" in readme
-    assert 'APP_VERSION = "2.2.0"' in readme
+    assert "# GostGUAP Report v3.0.0" in readme
+    assert "GostGUAP_Report-v3.0.0-win64.zip" in readme
+    assert "GostGUAP_Report-v3.0.0-win64-Setup.exe" in readme
+    assert 'APP_VERSION = "3.0.0"' in readme
     assert "Безопасность и Windows SmartScreen" in readme
     assert "Get-FileHash" in readme
     assert "SHA256SUMS.txt" in readme

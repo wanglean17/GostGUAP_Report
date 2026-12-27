@@ -3263,13 +3263,31 @@ def build_report_document(
     extra = parse_extra_meta(extra_raw)
 
     if report.options.include_title_page:
+        custom_title_tpl = ""
+        if template_path is None:
+            custom_title_tpl = str(
+                getattr(report.options, "custom_title_template", "") or ""
+            ).strip()
+            if not custom_title_tpl:
+                prof_id = str(getattr(report.options, "profile_id", "") or "").strip()
+                if prof_id and prof_id not in (
+                    "guap_lab_12",
+                    "guap_gost_14",
+                    "guap_humanities_14",
+                ):
+                    from core.profiles import ProfileManager
+
+                    prof = ProfileManager().get(prof_id)
+                    if prof is not None and prof.custom_title_template.strip():
+                        custom_title_tpl = prof.custom_title_template.strip()
         doc = build_title_document(
             report.title,
             template_path,
             include_page_break=False,
             header_mode=report.options.title_header_mode,
             doc_type=spec.id,
-            extra_meta=extra,
+            extra_meta=extra_raw if custom_title_tpl else extra,
+            custom_title_template=custom_title_tpl or None,
         )
     else:
         doc = Document()

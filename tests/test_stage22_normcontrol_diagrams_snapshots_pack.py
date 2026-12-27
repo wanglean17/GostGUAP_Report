@@ -550,15 +550,16 @@ def test_mainwindow_stage22_3_hooks_and_palette() -> None:
 
 
 def test_version_2_2_0_synced_across_docs_and_build_script() -> None:
-    assert APP_VERSION == "2.2.0"
+    assert APP_VERSION == "3.0.0"
 
     readme = Path("README.md").read_text(encoding="utf-8")
-    assert "# GostGUAP Report v2.2.0" in readme
+    assert "# GostGUAP Report v3.0.0" in readme
     assert "cli.py audit" in readme
-    assert 'APP_VERSION = "2.2.0"' in readme
+    assert 'APP_VERSION = "3.0.0"' in readme
 
     changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [2.2.0] - 2026-12-27" in changelog
+    assert "## [3.0.0] - 2026-12-27" in changelog
 
     build_ps1 = Path("build_exe.ps1").read_text(encoding="utf-8")
     for mod in (

@@ -46,6 +46,11 @@ from core.profiles import (
     ProfileManager,
     StyleProfile,
 )
+from core.title_generator import (
+    CUSTOM_TITLE_PLACEHOLDERS,
+    create_sample_custom_title_template,
+    inspect_custom_title_template,
+)
 from ui.theme import set_badge_style, theme_colors
 
 
@@ -166,6 +171,7 @@ class ProfileEditorDialog(QDialog):
         self.tabs.addTab(self._build_headings_tab(), "Заголовки")
         self.tabs.addTab(self._build_objects_code_tab(), "Таблицы и код")
         self.tabs.addTab(self._build_style_names_tab(), "Стили Word")
+        self.tabs.addTab(self._build_custom_title_tab(), "Титульник (свой вуз)")
         right_lay.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("")
@@ -370,6 +376,204 @@ class ProfileEditorDialog(QDialog):
         scroll.setWidget(inner)
         return scroll
 
+    def _build_custom_title_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        self.custom_title_builtin_hint = QLabel(
+            "Встроенный профиль ГУАП использует официальные бланки ГУАП. "
+            "Склонируйте профиль, чтобы подключить свой титульник (.docx) другого вуза."
+        )
+        self.custom_title_builtin_hint.setObjectName("SectionHint")
+        self.custom_title_builtin_hint.setWordWrap(True)
+        lay.addWidget(self.custom_title_builtin_hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.custom_title_edit = QLineEdit()
+        self.custom_title_edit.setPlaceholderText(
+            "Пусто — используется стандартный титульный лист ГУАП"
+        )
+        self.custom_title_edit.textChanged.connect(self._refresh_custom_title_inspection)
+        form.addRow("Шаблон .docx:", self.custom_title_edit)
+        lay.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.browse_title_btn = QPushButton("Выбрать .docx...")
+        self.browse_title_btn.setToolTip(
+            "Выбрать .docx-шаблон титульного листа и скопировать в data/profiles/templates/"
+        )
+        self.browse_title_btn.clicked.connect(self._on_browse_custom_title)
+
+        self.create_sample_title_btn = QPushButton("Создать образец .docx...")
+        self.create_sample_title_btn.setToolTip(
+            "Создать готовый чистый .docx с плейсхолдерами для редактирования под свой вуз"
+        )
+        self.create_sample_title_btn.clicked.connect(self._on_create_sample_custom_title)
+
+        self.reset_title_btn = QPushButton("Сбросить (стандартный ГУАП)")
+        self.reset_title_btn.setToolTip(
+            "Очистить путь и вернуться к стандартным бланкам ГУАП"
+        )
+        self.reset_title_btn.clicked.connect(self.reset_custom_title_template)
+
+        btn_row.addWidget(self.browse_title_btn)
+        btn_row.addWidget(self.create_sample_title_btn)
+        btn_row.addWidget(self.reset_title_btn)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+
+        inspect_box = QFrame()
+        inspect_box.setObjectName("EditorToolbar")
+        inspect_lay = QVBoxLayout(inspect_box)
+        inspect_lay.setContentsMargins(10, 8, 10, 8)
+        inspect_lay.setSpacing(6)
+
+        badge_row = QHBoxLayout()
+        badge_row.setSpacing(8)
+        badge_row.addWidget(QLabel("Проверка шаблона:"))
+        self.custom_title_badge = QLabel("Стандартный ГУАП")
+        set_badge_style(self.custom_title_badge, "neutral", "Стандартный ГУАП")
+        badge_row.addWidget(self.custom_title_badge)
+        badge_row.addStretch(1)
+        inspect_lay.addLayout(badge_row)
+
+        self.custom_title_info = QLabel(
+            "Используется стандартный титульный лист ГУАП для выбранного типа работы."
+        )
+        self.custom_title_info.setObjectName("SectionHint")
+        self.custom_title_info.setWordWrap(True)
+        inspect_lay.addWidget(self.custom_title_info)
+        lay.addWidget(inspect_box)
+
+        tags_title = QLabel("Доступные плейсхолдеры (в абзацах, таблицах и колонтитулах):")
+        lay.addWidget(tags_title)
+
+        tags_lines = [
+            f"{{{{{key}}}}} — {desc}" for key, desc in CUSTOM_TITLE_PLACEHOLDERS
+        ]
+        self.custom_title_tags_label = QLabel("  •  ".join(tags_lines))
+        self.custom_title_tags_label.setObjectName("SectionHint")
+        self.custom_title_tags_label.setWordWrap(True)
+        self.custom_title_tags_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        lay.addWidget(self.custom_title_tags_label)
+        lay.addStretch(1)
+
+        scroll.setWidget(inner)
+        return scroll
+
+    def _refresh_custom_title_inspection(self) -> None:
+        raw_path = self.custom_title_edit.text().strip()
+        if not raw_path:
+            set_badge_style(self.custom_title_badge, "neutral", "Стандартный ГУАП")
+            self.custom_title_info.setText(
+                "Кастомный шаблон не задан — используются встроенные титульные листы ГУАП."
+            )
+            return
+
+        resolved = self._manager.resolve_title_template(raw_path)
+        target = resolved if resolved is not None else Path(raw_path)
+        info = inspect_custom_title_template(target)
+        if not info.valid:
+            set_badge_style(self.custom_title_badge, "error", "Ошибка шаблона")
+            self.custom_title_info.setText(info.error or "Не удалось проверить шаблон.")
+            return
+
+        rec_text = ", ".join(info.recognized) if info.recognized else "не найдены"
+        if info.unknown:
+            unk_text = ", ".join(info.unknown)
+            set_badge_style(
+                self.custom_title_badge,
+                "warning",
+                f"Найдено: {len(info.recognized)}, неизв.: {len(info.unknown)}",
+            )
+            self.custom_title_info.setText(
+                f"Распознанные теги: {rec_text}\nНеизвестные теги (останутся без замены): {unk_text}"
+            )
+        elif info.recognized:
+            set_badge_style(
+                self.custom_title_badge,
+                "ok",
+                f"Готов ({len(info.recognized)} тегов)",
+            )
+            self.custom_title_info.setText(f"Распознанные теги: {rec_text}")
+        else:
+            set_badge_style(self.custom_title_badge, "warning", "Без тегов {{...}}")
+            self.custom_title_info.setText(
+                "Файл .docx корректен, но плейсхолдеры {{...}} не обнаружены — "
+                "титульник вставится как есть."
+            )
+
+    def attach_custom_title_template(self, src_path: Path | str) -> str | None:
+        """Проверить и привязать внешний .docx-титульник (с копированием в templates/)."""
+        if self._current_profile is None or self._current_profile.builtin:
+            self._set_status(
+                "Склонируйте встроенный профиль, чтобы подключить свой титульник.",
+                error=True,
+            )
+            return None
+        try:
+            stored_ref = self._manager.copy_title_template(src_path)
+        except ProfileError as exc:
+            self._set_status(str(exc), error=True)
+            return None
+        self.custom_title_edit.setText(stored_ref)
+        self._refresh_custom_title_inspection()
+        self._set_status(
+            f"Подключён шаблон титульника: {stored_ref}. Нажмите «Сохранить профиль»."
+        )
+        return stored_ref
+
+    def reset_custom_title_template(self) -> None:
+        if self._current_profile is None or self._current_profile.builtin:
+            return
+        self.custom_title_edit.setText("")
+        self._refresh_custom_title_inspection()
+        self._set_status(
+            "Сброшено на стандартный титульный лист ГУАП. Нажмите «Сохранить профиль»."
+        )
+
+    def _on_browse_custom_title(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выбрать шаблон титульного листа (.docx)",
+            "",
+            "Документ Word (*.docx);;Все файлы (*.*)",
+        )
+        if not file_path:
+            return
+        stored = self.attach_custom_title_template(file_path)
+        if stored is None:
+            QMessageBox.warning(self, "Шаблон титульного листа", self.status_label.text())
+
+    def _on_create_sample_custom_title(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить образец титульного листа",
+            "sample_custom_title.docx",
+            "Документ Word (*.docx)",
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".docx"):
+            file_path += ".docx"
+        try:
+            created = create_sample_custom_title_template(file_path)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"Не удалось создать образец: {exc}", error=True)
+            QMessageBox.warning(self, "Образец титульного листа", str(exc))
+            return
+        self._set_status(f"Создан образец титульного листа: {created}")
+        if self._current_profile is not None and not self._current_profile.builtin:
+            self.attach_custom_title_template(created)
+
     @staticmethod
     def _make_cm_spin(default: float) -> QDoubleSpinBox:
         sp = QDoubleSpinBox()
@@ -489,9 +693,12 @@ class ProfileEditorDialog(QDialog):
             self.code_appendix_threshold_spin.setValue(profile.code_appendix_line_threshold)
             for role, edit in self._style_edits.items():
                 edit.setText(profile.style_names.get(role, DEFAULT_STYLE_NAMES[role]))
+            self.custom_title_edit.setText(profile.custom_title_template)
+            self._refresh_custom_title_inspection()
 
             editable = not profile.builtin
             self._set_form_editable(editable)
+            self.custom_title_builtin_hint.setVisible(profile.builtin)
             if profile.builtin:
                 set_badge_style(self.mode_badge, "neutral", "Встроенный")
                 self.mode_hint.setText("Режим просмотра — нажмите «Клонировать для редактирования».")
@@ -534,6 +741,9 @@ class ProfileEditorDialog(QDialog):
             self.code_font_size_spin,
             self.auto_move_code_check,
             self.code_appendix_threshold_spin,
+            self.custom_title_edit,
+            self.browse_title_btn,
+            self.reset_title_btn,
             *self._style_edits.values(),
         )
         for w in widgets:
@@ -587,6 +797,7 @@ class ProfileEditorDialog(QDialog):
                 "code_font_size": self.code_font_size_spin.value(),
                 "auto_move_long_code_to_appendix": self.auto_move_code_check.isChecked(),
                 "code_appendix_line_threshold": self.code_appendix_threshold_spin.value(),
+                "custom_title_template": self.custom_title_edit.text().strip(),
                 "style_names": style_names,
             },
             force_builtin=False,

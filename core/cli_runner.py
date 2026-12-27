@@ -59,7 +59,12 @@ from core.pptx_extractor import (
     extract_presentation_from_markdown,
     spec_from_project_or_extract,
 )
-from core.profiles import ProfileError, ProfileManager, StyleProfile
+from core.profiles import (
+    ProfileError,
+    ProfileManager,
+    StyleProfile,
+    resolve_custom_title_template_path,
+)
 from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
 from core.validator import IssueLevel, validate_report
 from core.version import APP_NAME, APP_VERSION
@@ -119,7 +124,15 @@ def _resolve_profile(profile_arg: str, manager: ProfileManager | None = None) ->
     if looks_like_path:
         if not candidate.is_file():
             raise ProfileError(f"Файл профиля не найден: {candidate}")
-        return ProfileManager._load_file(candidate, force_builtin=False)
+        loaded = ProfileManager._load_file(candidate, force_builtin=False)
+        if loaded.custom_title_template.strip():
+            resolved_tpl = resolve_custom_title_template_path(
+                loaded.custom_title_template,
+                profile_file=candidate,
+            )
+            if resolved_tpl is not None and resolved_tpl.is_file():
+                loaded.custom_title_template = str(resolved_tpl)
+        return loaded
 
     available = ", ".join(p.id for p in mgr.list_profiles())
     raise ProfileError(

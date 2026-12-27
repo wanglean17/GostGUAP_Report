@@ -151,6 +151,7 @@ from ui.diagram_dialog import DiagramGeneratorDialog
 from ui.formula_dialog import FormulaDialog
 from ui.normcontrol_dialog import NormControlDialog
 from ui.presentation_dialog import PresentationWizardDialog
+from ui.semester_batch_dialog import SemesterBatchDialog
 from ui.snapshots_dialog import SnapshotsDialog
 from ui.spell_highlighter import SpellSyntaxHighlighter
 from ui.submission_dialog import SubmissionPackDialog
@@ -661,6 +662,10 @@ class MainWindow(QMainWindow):
         self.action_submission_zip = QAction("Собрать ZIP для сдачи...", self)
         self.action_submission_zip.triggered.connect(self.open_submission_pack_dialog)
         self.file_menu.addAction(self.action_submission_zip)
+
+        self.action_semester_batch = QAction("Создать серию работ на семестр...", self)
+        self.action_semester_batch.triggered.connect(self.open_semester_batch_dialog)
+        self.file_menu.addAction(self.action_semester_batch)
 
         self.tools_menu = menu_bar.addMenu("Инструменты")
 
@@ -4773,6 +4778,7 @@ class MainWindow(QMainWindow):
             PaletteCommand("autofix", "Автофикс типографики", self.apply_typography_autofix, category="Текст"),
             PaletteCommand("parse", "Разобрать текст отчёта", self.parse_current_markdown, category="Текст"),
             PaletteCommand("build_docx", "Собрать итоговый DOCX", self._on_build_docx, category="Файл"),
+            PaletteCommand("semester_batch", "Создать серию работ на семестр...", self.open_semester_batch_dialog, category="Файл"),
             PaletteCommand("save", "Сохранить проект", self._on_quick_save_project, shortcut="Ctrl+S", category="Файл"),
         ]
 
@@ -4896,14 +4902,37 @@ class MainWindow(QMainWindow):
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
 
+    def open_semester_batch_dialog(self) -> SemesterBatchDialog:
+        """Открыть диалог пакетной заготовки серии проектов на семестр (N14)."""
+        opts = self.get_report_options()
+        initial_dir = (
+            self._current_project_path.parent
+            if self._current_project_path is not None
+            else None
+        )
+        dlg = SemesterBatchDialog(
+            initial_title=self.title_form.get_title_data(),
+            initial_doc_type=self._doc_type if self._doc_type != "presentation" else "lab",
+            initial_profile_id=opts.profile_id,
+            initial_extra_meta=self.title_form.get_extra_meta(),
+            profile_manager=self._profile_manager,
+            initial_output_dir=initial_dir,
+            parent=self,
+        )
+        dlg.open_project_requested.connect(self.open_project_from)
+        dlg.exec()
+        return dlg
+
     def open_standalone_title_window(self) -> TitleStandaloneWindow:
+        opts = self.get_report_options()
         win = TitleStandaloneWindow(
             initial_title=self.title_form.get_title_data(),
             presets=self._presets,
             presets_path=self._presets_path,
-            header_mode=self.get_report_options().title_header_mode,
+            header_mode=opts.title_header_mode,
             doc_type=self._doc_type,
             extra_meta=self.title_form.get_extra_meta(),
+            custom_title_template=opts.custom_title_template,
             parent=self,
         )
         win.presets_updated.connect(self._on_presets_updated)

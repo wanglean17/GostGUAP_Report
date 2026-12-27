@@ -2,6 +2,27 @@
 
 Все заметные изменения проекта **GostGUAP Report** документируются в этом файле.
 
+## [3.0.0] - 2026-12-27
+
+### Добавлено
+- **Движок фирменных презентаций ГУАП (`.pptx`) и CLI `build-pptx`** (этап 3.0-1 — `core/pptx_builder.py`, `core/cli_runner.py`, `assets/templates/pptx/`):
+  - Автономная сборка презентаций 16:9 на `python-pptx` по брендбуку ГУАП с официальным шаблоном `assets/templates/pptx/guap_16_9.pptx` и логотипами всех 12 подразделений (`--list-institutes`).
+  - Поддержка 9 типов слайдов (`title`, `section`, `goal_tasks`, `text_1col`, `text_2col`, `figure`, `table`, `metrics`, `closing`), фирменного скругления изображений, языков `ru`/`en`, шрифтов `Arial`/`Roboto` и CLI-команды `cli.py build-pptx` (`--demo`, `--slides`, `--institute`, `--lang`, `--font`, `--no-round-corners`).
+- **Автоизвлечение презентации, Мастер `.pptx` и подготовка к защите (`N1`)** (этап 3.0-2 — `core/pptx_extractor.py`, `core/defense_prep.py`, `ui/presentation_dialog.py`):
+  - Извлечение структуры слайдов из отчёта (`.gostrep` / Markdown), редактор слайдов и превью, генерация речи докладчика с хронометражем и списка вопросов комиссии (`N1`), включение `.pptx` в пакет ВКР и ZIP для сдачи.
+- **Тип работы `presentation`, Markdown-слайды и 2-режимные промты** (этап 3.0-2b — `core/pptx_markdown.py`, `core/doc_types.py`, `core/prompt_builder.py`, `ui/prompt_tab.py`, `ui/main_window.py`):
+  - Полноценный тип работы `presentation` с Markdown-редактором слайдов (`---`, макеты, колонки, заметки докладчика) и 2 режимами промта («По отчёту» / «С нуля»), доработаны визуальные макеты и защита от переполнения колонтитулов.
+- **Поддержка других вузов: кастомный `.docx`-титульник в JSON-профиле (`N10`)** (этап 3.0-3 — `core/profiles.py`, `core/models.py`, `core/title_generator.py`, `core/docx_builder.py`, `core/cli_runner.py`, `ui/profile_editor_dialog.py`, `ui/title_dialog.py`):
+  - Поле `StyleProfile.custom_title_template` с хранением шаблонов в `data/profiles/templates/`, обязательной проверкой ZIP-безопасности (`validate_zip_archive`), инспекцией плейсхолдеров (`inspect_custom_title_template`) и генератором готового образца (`create_sample_custom_title_template`).
+  - Run-aware подстановка `{{title}}`, `{{student}}`, `{{group}}`, `{{teacher}}`, `{{year}}`, `{{course}}`, `{{work_type}}`, `{{work_number}}`, `{{institute}}`, `{{department}}`, `{{student_genitive}}`, `{{teacher_position}}`, `{{city}}`, `{{university}}` в абзацах, таблицах (включая вложенные) и колонтитулах с сохранением форматирования первого run.
+  - Вкладка «Титульник (свой вуз)» в Редакторе профилей, поддержка в окне «Отдельный титульный лист», сборке `.docx` и `cli.py build --profile`.
+- **Пакетная заготовка семестра (`N14`)** (этап 3.0-3 — `core/semester_batch.py`, `ui/semester_batch_dialog.py`, `ui/main_window.py`):
+  - Генерация серии проектов `.gostrep` по списку тем с автонумерацией, безопасной санитизацией имён файлов под Windows, чистым каркасом ГОСТ, защитой от перезаписи и предпросмотром имён.
+  - Доступ из меню «Файл → Создать серию работ на семестр...» и палитры команд `Ctrl+K`.
+
+### Изменено
+- `APP_VERSION` повышен до `"3.0.0"`, обновлён `installer/GostGUAP_Report.iss` (UTF-8 с BOM), `build_exe.ps1` (включены `pptx`, `xlsxwriter` и все модули `v3.0.0`), `main.py` (`--smoke-test`), `README.md` и полный набор автотестов.
+
 ## [2.2.0] - 2026-12-27
 
 ### Добавлено

@@ -1,9 +1,11 @@
-"""GUAP title page generator based on assets/title_template.docx."""
+"""GUAP and custom university title page generator (.docx, без PySide6)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+import re
+from typing import Any, Iterator, Mapping
 
 from docx import Document
 from docx.document import Document as DocxDocument
@@ -25,9 +27,46 @@ from core.doc_types import (
 )
 from core.models import TitleData
 from core.paths import get_asset_path
+from core.profiles import resolve_custom_title_template_path
+from core.security import ZipSecurityError, validate_zip_archive
 
 
 DEFAULT_TEMPLATE_PATH = get_asset_path("title_template.docx")
+
+CUSTOM_TITLE_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
+    ("title", "Тема работы"),
+    ("student", "ФИО студента"),
+    ("group", "Номер группы"),
+    ("teacher", "ФИО преподавателя / руководителя"),
+    ("year", "Год"),
+    ("course", "Название дисциплины"),
+    ("work_type", "Вид работы"),
+    ("work_number", "Номер работы"),
+    ("institute", "Институт / факультет"),
+    ("department", "Кафедра"),
+    ("student_genitive", "ФИО студента (род. падеж)"),
+    ("teacher_position", "Должность преподавателя"),
+    ("city", "Город"),
+    ("university", "Название вуза"),
+)
+
+CUSTOM_TITLE_PLACEHOLDER_KEYS: frozenset[str] = frozenset(
+    key for key, _ in CUSTOM_TITLE_PLACEHOLDERS
+)
+
+_PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+
+
+@dataclass
+class CustomTitleInspection:
+    """Результат проверки пользовательского .docx-шаблона титульного листа."""
+
+    path: Path
+    valid: bool
+    error: str = ""
+    found_placeholders: list[str] = field(default_factory=list)
+    recognized: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
 
 OFFICIAL_HEADER_LINES: tuple[str, ...] = (
     "МИНИСТЕРСТВО НАУКИ И ВЫСШЕГО ОБРАЗОВАНИЯ РОССИЙСКОЙ ФЕДЕРАЦИИ",
@@ -679,6 +718,325 @@ def _fill_vkr_title(
         _pin_paragraph_to_bottom_margin(city_para)
 
 
+def _iter_table_paragraphs(table) -> Iterator[Paragraph]:
+    """Обойти все абзацы таблицы (включая вложенные таблицы), без дубликатов объединённых ячеек."""
+    seen_tcs: set[int] = set()
+    for row in table.rows:
+        for cell in row.cells:
+            tc_id = id(cell._tc)
+            if tc_id in seen_tcs:
+                continue
+            seen_tcs.add(tc_id)
+            for p in cell.paragraphs:
+                yield p
+            for nested in cell.tables:
+                yield from _iter_table_paragraphs(nested)
+
+
+def _iter_all_document_paragraphs(doc: DocxDocument) -> Iterator[Paragraph]:
+    """Обойти все абзацы документа: тело, таблицы (рекурсивно) и колонтитулы."""
+    for p in doc.paragraphs:
+        yield p
+    for table in doc.tables:
+        yield from _iter_table_paragraphs(table)
+    for section in doc.sections:
+        for hf in (
+            section.header,
+            section.footer,
+            section.first_page_header,
+            section.first_page_footer,
+            section.even_page_header,
+            section.even_page_footer,
+        ):
+            if hf is None:
+                continue
+            try:
+                if hf.is_linked_to_previous:
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            for p in hf.paragraphs:
+                yield p
+            for table in hf.tables:
+                yield from _iter_table_paragraphs(table)
+
+
+def _replace_placeholders_in_paragraph(
+    paragraph: Paragraph,
+    mapping: Mapping[str, str],
+) -> int:
+    """Run-aware подстановка плейсхолдеров ``{{key}}`` с сохранением стиля первого run.
+
+    Корректно обрабатывает случаи, когда MS Word разбивает один плейсхолдер на
+    несколько XML-runs (например, ``{{`` + ``title`` + ``}}``).
+    """
+    runs = paragraph.runs
+    if not runs:
+        return 0
+    full_text = "".join(r.text for r in runs)
+    if "{{" not in full_text:
+        return 0
+
+    matches: list[tuple[int, int, str]] = []
+    for match in _PLACEHOLDER_RE.finditer(full_text):
+        key = match.group(1).strip().lower()
+        if key in mapping:
+            matches.append((match.start(), match.end(), str(mapping[key])))
+    if not matches:
+        return 0
+
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for run in runs:
+        length = len(run.text)
+        spans.append((pos, pos + length))
+        pos += length
+
+    # Заменяем справа налево, чтобы индексы левых совпадений и их runs не смещались.
+    for m_start, m_end, repl in reversed(matches):
+        i_start: int | None = None
+        i_end: int | None = None
+        for idx, (s_start, s_end) in enumerate(spans):
+            if s_start == s_end:
+                continue
+            if i_start is None and s_start <= m_start < s_end:
+                i_start = idx
+            if s_start <= m_end - 1 < s_end:
+                i_end = idx
+                break
+        if i_start is None or i_end is None:
+            continue
+
+        start_offset = m_start - spans[i_start][0]
+        end_offset = m_end - spans[i_end][0]
+        if i_start == i_end:
+            cur_text = runs[i_start].text
+            runs[i_start].text = cur_text[:start_offset] + repl + cur_text[end_offset:]
+        else:
+            prefix = runs[i_start].text[:start_offset]
+            suffix = runs[i_end].text[end_offset:]
+            runs[i_start].text = prefix + repl
+            for mid in range(i_start + 1, i_end):
+                runs[mid].text = ""
+            runs[i_end].text = suffix
+
+    return len(matches)
+
+
+def build_custom_title_mapping(
+    title: TitleData,
+    *,
+    doc_type: str = "lab",
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> dict[str, str]:
+    """Сформировать словарь подстановок ``{{key}} -> значение`` для кастомного титульника."""
+    spec = get_doc_type_spec(doc_type)
+    extra = parse_extra_meta(extra_meta)
+    raw_extra = extra_meta if isinstance(extra_meta, Mapping) else {}
+
+    student_name = title.student_name.strip()
+    student_gen = extra.student_name_gen.strip()
+    if not student_gen and student_name:
+        student_gen = suggest_student_cases(student_name)[0]
+
+    if extra.department_mode == "name" and extra.department_name.strip():
+        dept_value = extra.department_name.strip()
+    else:
+        dept_value = title.department.strip()
+
+    if spec.id in ("lab", "practice_work"):
+        wt = title.work_type.strip()
+        if wt.upper() == "ЛАБОРАТОРНОЙ":
+            work_type_text = "Лабораторная работа"
+        elif wt.upper() == "ПРАКТИЧЕСКОЙ":
+            work_type_text = "Практическая работа"
+        else:
+            work_type_text = wt or spec.name
+    else:
+        work_type_text = spec.name
+
+    institute = (
+        str(raw_extra.get("institute", "") or "").strip()
+        or extra.direction_name.strip()
+        or extra.org_name.strip()
+    )
+    city = str(raw_extra.get("city", "") or "").strip() or "Санкт-Петербург"
+    university = str(raw_extra.get("university", "") or "").strip() or "ГУАП"
+
+    return {
+        "title": title.work_title.strip(),
+        "student": student_name,
+        "group": title.student_group.strip(),
+        "teacher": title.teacher_name.strip(),
+        "year": title.year.strip(),
+        "course": title.course_name.strip(),
+        "work_type": work_type_text,
+        "work_number": title.work_number.strip(),
+        "institute": institute,
+        "department": dept_value,
+        "student_genitive": student_gen,
+        "teacher_position": title.teacher_position.strip(),
+        "city": city,
+        "university": university,
+    }
+
+
+def inspect_custom_title_template(docx_path: Path | str) -> CustomTitleInspection:
+    """Проверить кастомный .docx-титульник (безопасность ZIP + найденные плейсхолдеры)."""
+    resolved = resolve_custom_title_template_path(docx_path)
+    path = resolved if resolved is not None else Path(docx_path)
+    if not path.is_file():
+        return CustomTitleInspection(
+            path=path,
+            valid=False,
+            error=f"Файл шаблона не найден: {path}",
+        )
+    if path.suffix.lower() != ".docx":
+        return CustomTitleInspection(
+            path=path,
+            valid=False,
+            error=f"Ожидается файл .docx, получено: {path.suffix or '(нет)'}",
+        )
+    try:
+        validate_zip_archive(path, archive_label="шаблоне титульного листа .docx")
+    except (ZipSecurityError, FileNotFoundError) as exc:
+        return CustomTitleInspection(
+            path=path,
+            valid=False,
+            error=str(exc),
+        )
+
+    try:
+        doc = Document(str(path))
+    except Exception as exc:  # noqa: BLE001
+        return CustomTitleInspection(
+            path=path,
+            valid=False,
+            error=f"Не удалось открыть .docx-шаблон: {exc}",
+        )
+
+    found: list[str] = []
+    seen: set[str] = set()
+    for p in _iter_all_document_paragraphs(doc):
+        text = "".join(r.text for r in p.runs) if p.runs else p.text
+        if "{{" not in text:
+            continue
+        for match in _PLACEHOLDER_RE.finditer(text):
+            key = match.group(1).strip().lower()
+            tag = f"{{{{{key}}}}}"
+            if tag not in seen:
+                seen.add(tag)
+                found.append(tag)
+
+    recognized = [t for t in found if t[2:-2] in CUSTOM_TITLE_PLACEHOLDER_KEYS]
+    unknown = [t for t in found if t[2:-2] not in CUSTOM_TITLE_PLACEHOLDER_KEYS]
+    return CustomTitleInspection(
+        path=path,
+        valid=True,
+        found_placeholders=found,
+        recognized=recognized,
+        unknown=unknown,
+    )
+
+
+def create_sample_custom_title_template(out_path: Path | str) -> Path:
+    """Создать чистый готовый .docx-образец титульного листа с плейсхолдерами для любого вуза."""
+    target = Path(out_path)
+    if target.suffix.lower() != ".docx":
+        target = target.with_suffix(".docx")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Cm(21.0)
+    section.page_height = Cm(29.7)
+    section.top_margin = Cm(2.0)
+    section.bottom_margin = Cm(2.0)
+    section.left_margin = Cm(3.0)
+    section.right_margin = Cm(1.5)
+
+    def _add_line(
+        text: str,
+        *,
+        size_pt: float = 14.0,
+        bold: bool = False,
+        align: WD_ALIGN_PARAGRAPH = WD_ALIGN_PARAGRAPH.CENTER,
+        space_before: float = 0.0,
+        space_after: float = 0.0,
+    ) -> Paragraph:
+        p = doc.add_paragraph()
+        p.alignment = align
+        pf = p.paragraph_format
+        pf.space_before = Pt(space_before)
+        pf.space_after = Pt(space_after)
+        pf.line_spacing = 1.15
+        pf.left_indent = Cm(0)
+        pf.right_indent = Cm(0)
+        pf.first_line_indent = Cm(0)
+        run = p.add_run(text)
+        run.bold = bold
+        run.font.name = "Times New Roman"
+        run.font.size = Pt(size_pt)
+        run.font.color.rgb = RGBColor(0, 0, 0)
+        return p
+
+    _add_line("МИНИСТЕРСТВО НАУКИ И ВЫСШЕГО ОБРАЗОВАНИЯ РОССИЙСКОЙ ФЕДЕРАЦИИ", size_pt=11.0)
+    _add_line("{{university}}", size_pt=12.0, bold=True, space_before=4.0)
+    _add_line("Институт / факультет: {{institute}}", size_pt=12.0, space_before=4.0)
+    _add_line("Кафедра: {{department}}", size_pt=12.0, space_before=2.0)
+
+    _add_line("ОТЧЁТ", size_pt=16.0, bold=True, space_before=68.0)
+    _add_line("{{work_type}} № {{work_number}}", size_pt=14.0, bold=True, space_before=6.0)
+    _add_line("по дисциплине «{{course}}»", size_pt=14.0, space_before=8.0)
+    _add_line("на тему: «{{title}}»", size_pt=14.0, bold=True, space_before=10.0)
+
+    spacer = _add_line("", size_pt=12.0, space_before=48.0)
+    _ = spacer
+
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    rows_data = (
+        ("Выполнил(а) студент гр. {{group}}:", "{{student}}"),
+        ("Проверил(а) ({{teacher_position}}):", "{{teacher}}"),
+    )
+    for r_idx, (left_txt, right_txt) in enumerate(rows_data):
+        left_cell = tbl.rows[r_idx].cells[0]
+        right_cell = tbl.rows[r_idx].cells[1]
+        left_cell.width = Cm(9.5)
+        right_cell.width = Cm(7.0)
+        for cell, txt, al in (
+            (left_cell, left_txt, WD_ALIGN_PARAGRAPH.LEFT),
+            (right_cell, right_txt, WD_ALIGN_PARAGRAPH.RIGHT),
+        ):
+            p = cell.paragraphs[0]
+            p.alignment = al
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(4)
+            run = p.add_run(txt)
+            run.font.name = "Times New Roman"
+            run.font.size = Pt(12.0)
+            run.font.color.rgb = RGBColor(0, 0, 0)
+
+    city_p = _add_line("{{city}}, {{year}}", size_pt=12.0, space_before=96.0)
+    _pin_paragraph_to_bottom_margin(city_p)
+
+    doc.save(str(target))
+    return target
+
+
+def _fill_custom_title_template(
+    doc: DocxDocument,
+    title: TitleData,
+    *,
+    doc_type: str = "lab",
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+) -> None:
+    """Подставить плейсхолдеры ``{{...}}`` в пользовательский .docx-шаблон титульника."""
+    mapping = build_custom_title_mapping(title, doc_type=doc_type, extra_meta=extra_meta)
+    for paragraph in _iter_all_document_paragraphs(doc):
+        _replace_placeholders_in_paragraph(paragraph, mapping)
+
+
 def build_title_document(
     title: TitleData,
     template_path: Path | str | None = None,
@@ -687,140 +1045,54 @@ def build_title_document(
     header_mode: str = "short",
     doc_type: str = "lab",
     extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+    custom_title_template: Path | str | None = None,
 ) -> DocxDocument:
-    """Fill the GUAP title page template with TitleData and return a Document.
+    """Fill the GUAP or custom university title page template with TitleData.
 
-    Supports all 6 student work types via ``doc_type`` (defaults to ``"lab"``
-    for 100% backward compatibility with ``assets/title_template.docx``).
+    When ``custom_title_template`` is specified, validates the archive via
+    ``validate_zip_archive`` and performs run-aware ``{{placeholder}}`` substitution.
+    Otherwise uses the built-in GUAP templates for all 10 student work types.
     """
     spec = get_doc_type_spec(doc_type)
     extra = parse_extra_meta(extra_meta)
 
-    if template_path is None:
-        tpl_path = (
-            DEFAULT_TEMPLATE_PATH
-            if spec.id in ("lab", "practice_work")
-            else get_asset_path(*spec.template_rel_path.split("/"))
-        )
-    else:
-        tpl_path = Path(template_path)
-
-    if not tpl_path.exists():
-        raise FileNotFoundError(f"Title template not found: {tpl_path}")
-
-    doc = Document(str(tpl_path))
-
-    if spec.is_vkr:
-        _fill_vkr_title(doc, title, spec.id, extra)
-    elif spec.id in ("coursework", "control_work", "essay"):
-        _fill_guap_classic_extended_title(doc, title, spec.id, extra)
-    elif spec.id == "internship":
-        _fill_practice_title(doc, title, extra)
-    else:
-        _remove_leading_empty_paragraphs(doc)
-        if doc.paragraphs:
-            doc.paragraphs[0].paragraph_format.space_before = Pt(0)
-
-        department = title.department.strip()
-        work_type = (title.work_type.strip() or "ЛАБОРАТОРНОЙ").upper()
-        work_number = title.work_number.strip()
-        work_title = title.work_title.strip()
-        course_label = _normalize_course_label(title.course_label)
-        course_name = title.course_name.strip()
-        teacher_position = title.teacher_position.strip()
-        teacher_name = title.teacher_name.strip()
-        student_group = title.student_group.strip()
-        student_name = title.student_name.strip()
-        year = title.year.strip()
-
-        is_official = header_mode == "official"
-
-        # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
-        if is_official and doc.paragraphs:
-            header_para = doc.paragraphs[0]
-            for line, size_pt in zip(OFFICIAL_HEADER_LINES[:-1], OFFICIAL_HEADER_FONT_SIZES[:-1]):
-                p = header_para.insert_paragraph_before("")
-                _style_header_paragraph(p, line, size_pt=size_pt)
-            _style_header_paragraph(
-                header_para,
-                OFFICIAL_HEADER_LINES[-1],
-                size_pt=OFFICIAL_HEADER_FONT_SIZES[-1],
-            )
-
-        # 1. Department
-        dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
-        if dept_para is not None:
-            _set_paragraph_text_preserving_style(
-                dept_para,
-                f"КАФЕДРА № {department}",
-            )
-            if is_official:
-                dept_para.paragraph_format.space_before = Pt(10)
-
-        if is_official:
-            grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
-            if grade_para is not None:
-                grade_para.paragraph_format.space_before = Pt(22)
-            done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
-            if done_para is not None:
-                done_para.paragraph_format.space_before = Pt(40)
-
-        # 2. Teacher block (table 0)
-        teacher_tbl = doc.tables[0]
-        _set_paragraph_text_preserving_style(
-            teacher_tbl.rows[0].cells[0].paragraphs[0],
-            teacher_position,
-        )
-        _set_paragraph_text_preserving_style(
-            teacher_tbl.rows[0].cells[4].paragraphs[0],
-            teacher_name,
-        )
-
-        # 3. Work title & course block (table 1)
-        work_tbl = doc.tables[1]
-        work_header = (
-            f"ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
-            if work_number
-            else f"ОТЧЕТ О {work_type} РАБОТЕ"
-        )
-        _set_paragraph_text_preserving_style(
-            work_tbl.rows[0].cells[0].paragraphs[0],
-            work_header,
-        )
-        _set_paragraph_text_preserving_style(
-            work_tbl.rows[1].cells[0].paragraphs[0],
-            work_title,
-        )
-        course_text = f"{course_label} {course_name}" if course_name else course_label
-        _set_paragraph_text_preserving_style(
-            work_tbl.rows[2].cells[0].paragraphs[0],
-            course_text,
-        )
-
-        # 4. Student block (table 2)
-        student_tbl = doc.tables[2]
-        _set_paragraph_text_preserving_style(
-            student_tbl.rows[0].cells[1].paragraphs[0],
-            student_group,
-        )
-        _set_paragraph_text_preserving_style(
-            student_tbl.rows[0].cells[5].paragraphs[0],
-            student_name,
-        )
-
-        # 5. City & year (pinned to bottom margin of page 1 inside document body via w:framePr)
-        city_para = _find_paragraph_containing(
+    custom_tpl_str = str(custom_title_template or "").strip()
+    if custom_tpl_str:
+        resolved_custom = resolve_custom_title_template_path(custom_tpl_str)
+        tpl_path = resolved_custom if resolved_custom is not None else Path(custom_tpl_str)
+        if not tpl_path.is_file():
+            raise FileNotFoundError(f"Custom title template not found: {tpl_path}")
+        validate_zip_archive(tpl_path, archive_label="шаблоне титульного листа .docx")
+        doc = Document(str(tpl_path))
+        _fill_custom_title_template(
             doc,
-            "Санкт-Петербург",
-            len(doc.paragraphs) - 1,
-            from_end=True,
+            title,
+            doc_type=spec.id,
+            extra_meta=extra_meta if isinstance(extra_meta, Mapping) else extra,
         )
-        if city_para is not None:
-            _set_paragraph_text_preserving_style(
-                city_para,
-                f"Санкт-Петербург {year}",
+    else:
+        if template_path is None:
+            tpl_path = (
+                DEFAULT_TEMPLATE_PATH
+                if spec.id in ("lab", "practice_work")
+                else get_asset_path(*spec.template_rel_path.split("/"))
             )
-            _pin_paragraph_to_bottom_margin(city_para)
+        else:
+            tpl_path = Path(template_path)
+
+        if not tpl_path.exists():
+            raise FileNotFoundError(f"Title template not found: {tpl_path}")
+
+        doc = Document(str(tpl_path))
+
+        if spec.is_vkr:
+            _fill_vkr_title(doc, title, spec.id, extra)
+        elif spec.id in ("coursework", "control_work", "essay"):
+            _fill_guap_classic_extended_title(doc, title, spec.id, extra)
+        elif spec.id == "internship":
+            _fill_practice_title(doc, title, extra)
+        else:
+            _fill_guap_lab_title(doc, title, header_mode=header_mode)
 
     # 6. Remove separate trailing empty paragraph with page break so page 1 never overflows
     while doc.paragraphs:
@@ -846,6 +1118,147 @@ def build_title_document(
     return doc
 
 
+def _fill_guap_lab_title(
+    doc: DocxDocument,
+    title: TitleData,
+    *,
+    header_mode: str = "short",
+) -> None:
+    """Fill the standard GUAP lab/practice title template (assets/title_template.docx)."""
+    _remove_leading_empty_paragraphs(doc)
+    if doc.paragraphs:
+        doc.paragraphs[0].paragraph_format.space_before = Pt(0)
+
+    department = title.department.strip()
+    work_type = (title.work_type.strip() or "ЛАБОРАТОРНОЙ").upper()
+    work_number = title.work_number.strip()
+    work_title = title.work_title.strip()
+    course_label = _normalize_course_label(title.course_label)
+    course_name = title.course_name.strip()
+    teacher_position = title.teacher_position.strip()
+    teacher_name = title.teacher_name.strip()
+    student_group = title.student_group.strip()
+    student_name = title.student_name.strip()
+    year = title.year.strip()
+
+    is_official = header_mode == "official"
+
+    # 0. Header ("ГУАП" or 3 official Ministry/SUAI lines)
+    if is_official and doc.paragraphs:
+        header_para = doc.paragraphs[0]
+        for line, size_pt in zip(OFFICIAL_HEADER_LINES[:-1], OFFICIAL_HEADER_FONT_SIZES[:-1]):
+            p = header_para.insert_paragraph_before("")
+            _style_header_paragraph(p, line, size_pt=size_pt)
+        _style_header_paragraph(
+            header_para,
+            OFFICIAL_HEADER_LINES[-1],
+            size_pt=OFFICIAL_HEADER_FONT_SIZES[-1],
+        )
+
+    # 1. Department
+    dept_para = _find_paragraph_containing(doc, "КАФЕДРА", 1)
+    if dept_para is not None:
+        _set_paragraph_text_preserving_style(
+            dept_para,
+            f"КАФЕДРА № {department}",
+        )
+        if is_official:
+            dept_para.paragraph_format.space_before = Pt(10)
+
+    if is_official:
+        grade_para = _find_paragraph_containing(doc, "ЗАЩИЩЕН")
+        if grade_para is not None:
+            grade_para.paragraph_format.space_before = Pt(22)
+        done_para = _find_paragraph_containing(doc, "ВЫПОЛНИЛ")
+        if done_para is not None:
+            done_para.paragraph_format.space_before = Pt(40)
+
+    # 2. Teacher block (table 0)
+    teacher_tbl = doc.tables[0]
+    _set_paragraph_text_preserving_style(
+        teacher_tbl.rows[0].cells[0].paragraphs[0],
+        teacher_position,
+    )
+    _set_paragraph_text_preserving_style(
+        teacher_tbl.rows[0].cells[4].paragraphs[0],
+        teacher_name,
+    )
+
+    # 3. Work title & course block (table 1)
+    work_tbl = doc.tables[1]
+    work_header = (
+        f"ОТЧЕТ О {work_type} РАБОТЕ № {work_number}"
+        if work_number
+        else f"ОТЧЕТ О {work_type} РАБОТЕ"
+    )
+    _set_paragraph_text_preserving_style(
+        work_tbl.rows[0].cells[0].paragraphs[0],
+        work_header,
+    )
+    _set_paragraph_text_preserving_style(
+        work_tbl.rows[1].cells[0].paragraphs[0],
+        work_title,
+    )
+    course_text = f"{course_label} {course_name}" if course_name else course_label
+    _set_paragraph_text_preserving_style(
+        work_tbl.rows[2].cells[0].paragraphs[0],
+        course_text,
+    )
+
+    # 4. Student block (table 2)
+    student_tbl = doc.tables[2]
+    _set_paragraph_text_preserving_style(
+        student_tbl.rows[0].cells[1].paragraphs[0],
+        student_group,
+    )
+    _set_paragraph_text_preserving_style(
+        student_tbl.rows[0].cells[5].paragraphs[0],
+        student_name,
+    )
+
+    # 5. City & year (pinned to bottom margin of page 1 inside document body via w:framePr)
+    city_para = _find_paragraph_containing(
+        doc,
+        "Санкт-Петербург",
+        len(doc.paragraphs) - 1,
+        from_end=True,
+    )
+    if city_para is not None:
+        _set_paragraph_text_preserving_style(
+            city_para,
+            f"Санкт-Петербург {year}",
+        )
+        _pin_paragraph_to_bottom_margin(city_para)
+
+
+def generate_title_page(
+    title: TitleData,
+    template_path: Path | str | None = None,
+    *,
+    include_page_break: bool = True,
+    header_mode: str = "short",
+    doc_type: str = "lab",
+    extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+    custom_title_template: Path | str | None = None,
+    output_path: Path | str | None = None,
+) -> DocxDocument:
+    """Сформировать титульный лист (ГУАП или кастомный шаблон вуза) и при необходимости сохранить."""
+    doc = build_title_document(
+        title=title,
+        template_path=template_path,
+        include_page_break=include_page_break,
+        header_mode=header_mode,
+        doc_type=doc_type,
+        extra_meta=extra_meta,
+        custom_title_template=custom_title_template,
+    )
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(out_path))
+    return doc
+
+
 def export_title_only(
     title: TitleData,
     output_path: Path | str,
@@ -854,8 +1267,9 @@ def export_title_only(
     header_mode: str = "short",
     doc_type: str = "lab",
     extra_meta: Mapping[str, Any] | DocExtraMeta | None = None,
+    custom_title_template: Path | str | None = None,
 ) -> Path:
-    """Generate a standalone single-page GUAP title sheet DOCX."""
+    """Generate a standalone single-page title sheet DOCX (GUAP or custom template)."""
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc = build_title_document(
@@ -865,6 +1279,7 @@ def export_title_only(
         header_mode=header_mode,
         doc_type=doc_type,
         extra_meta=extra_meta,
+        custom_title_template=custom_title_template,
     )
     doc.save(str(out_path))
     return out_path
