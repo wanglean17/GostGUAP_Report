@@ -73,10 +73,15 @@ SLIDE_HEIGHT_CM = 19.05
 CONTENT_LEFT_CM = 1.50
 CONTENT_RIGHT_CM = 32.35
 CONTENT_TOP_CM = 3.40
+FOOTER_LINE_TOP_CM = 17.68
+FOOTER_SAFE_GAP_CM = 0.50
+SAFE_CONTENT_BOTTOM_CM = FOOTER_LINE_TOP_CM - FOOTER_SAFE_GAP_CM  # 17.18 см (зазор >= 0.5 см до линии футера)
 CONTENT_BOTTOM_CM = 17.40
 CONTENT_WIDTH_CM = CONTENT_RIGHT_CM - CONTENT_LEFT_CM  # 30.85 см
 CONTENT_HEIGHT_CM = CONTENT_BOTTOM_CM - CONTENT_TOP_CM  # 14.00 см
 CONTENT_3Q_WIDTH_CM = 23.00  # правило ¾ ширины (23.0 см из 30.85 см)
+BULLET_FONT_STEPS_PT: tuple[float, ...] = (18.0, 16.0, 15.0, 14.0, 13.0, 12.0, 11.0)
+_FONT_LINE_HEIGHT_FACTOR = 1.16
 
 _LATEX_BLOCK_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _LATEX_INLINE_RE = re.compile(r"\$([^$\n]+?)\$")
@@ -607,6 +612,126 @@ def _get_placeholder(slide, idx: int):
     return None
 
 
+def _estimate_wrapped_lines(
+    text: str,
+    width_cm: float,
+    font_pt: float,
+    *,
+    char_width_factor: float = 0.56,
+    wrap_safety: float = 0.88,
+    first_line_prefix_chars: int = 0,
+) -> int:
+    """Оценить реальное число визуальных строк текста при переносе по ширине width_cm."""
+    raw = (text or "").strip()
+    if not raw:
+        return 0
+    eff_w_cm = max(width_cm - 0.12, 2.0)
+    chars_per_line = max(10.0, (eff_w_cm * 28.35) / (font_pt * char_width_factor) * wrap_safety)
+
+    total_lines = 0
+    for seg_idx, seg in enumerate(raw.splitlines() or [""]):
+        prefix = first_line_prefix_chars if seg_idx == 0 else 0
+        words = seg.split()
+        if not words:
+            total_lines += 1
+            continue
+        lines_by_words = 1
+        cur_len = float(prefix)
+        for word in words:
+            w_len = len(word)
+            if cur_len > 0 and cur_len + 1 + w_len > chars_per_line:
+                lines_by_words += 1
+                cur_len = 0.0
+            if w_len > chars_per_line:
+                extra = math.ceil(w_len / chars_per_line) - 1
+                lines_by_words += extra
+                cur_len = float(w_len - extra * chars_per_line)
+            else:
+                cur_len = w_len if cur_len == 0 else (cur_len + 1 + w_len)
+        lines_by_chars = max(1, math.ceil((len(seg) + prefix) / chars_per_line))
+        total_lines += max(lines_by_words, lines_by_chars)
+    return max(1, total_lines)
+
+
+def _estimate_bullets_height_cm(
+    items: list[str],
+    width_cm: float,
+    font_pt: float,
+    *,
+    line_spacing: float = 1.24,
+    space_after_pt: float = 9.0,
+    prefix_chars: int = 3,
+    char_width_factor: float = 0.56,
+    wrap_safety: float = 0.88,
+) -> float:
+    """Оценить суммарную высоту блока буллитов в сантиметрах с учётом переносов и интервалов."""
+    cleaned = [t.strip() for t in items if t and t.strip()]
+    if not cleaned:
+        return 0.0
+    total_lines = sum(
+        _estimate_wrapped_lines(
+            item,
+            width_cm,
+            font_pt,
+            char_width_factor=char_width_factor,
+            wrap_safety=wrap_safety,
+            first_line_prefix_chars=prefix_chars,
+        )
+        for item in cleaned
+    )
+    line_h_pt = font_pt * _FONT_LINE_HEIGHT_FACTOR * line_spacing
+    total_pt = total_lines * line_h_pt + max(0, len(cleaned) - 1) * space_after_pt + 8.0
+    return total_pt / 28.3465
+
+
+def _fit_bullets_layout(
+    items: list[str],
+    width_cm: float,
+    available_height_cm: float,
+    *,
+    base_pt: float = 18.0,
+    base_space_after_pt: float = 10.0,
+    line_spacing: float = 1.24,
+    prefix_chars: int = 3,
+    steps: tuple[float, ...] = BULLET_FONT_STEPS_PT,
+) -> tuple[float, float, float]:
+    """Подобрать максимальный кегль из ступеней (18..11 пт), space_after и line_spacing,
+    чтобы буллиты гарантированно поместились в available_height_cm."""
+    cleaned = [t.strip() for t in items if t and t.strip()]
+    cand_steps = [pt for pt in steps if pt <= base_pt + 1e-6]
+    if not cand_steps:
+        cand_steps = [float(base_pt)]
+    if not cleaned:
+        return (cand_steps[0], float(base_space_after_pt), float(line_spacing))
+
+    for pt in cand_steps:
+        scale = pt / max(base_pt, 1.0)
+        sa = round(max(3.0, base_space_after_pt * (scale ** 1.35)), 1)
+        if pt <= 11.0:
+            ls = min(line_spacing, 1.15)
+        elif pt <= 13.0:
+            ls = min(line_spacing, 1.18)
+        elif pt <= 14.0:
+            ls = min(line_spacing, 1.22)
+        else:
+            ls = line_spacing
+        est_h = _estimate_bullets_height_cm(
+            cleaned, width_cm, pt, line_spacing=ls, space_after_pt=sa, prefix_chars=prefix_chars
+        )
+        if est_h <= available_height_cm:
+            return (pt, sa, ls)
+
+    # Крайний случай экстремального объёма текста: минимальная ступень и плотные интервалы
+    min_pt = cand_steps[-1]
+    for sa_try, ls_try in ((2.5, 1.12), (2.0, 1.08)):
+        est_h = _estimate_bullets_height_cm(
+            cleaned, width_cm, min_pt, line_spacing=ls_try, space_after_pt=sa_try, prefix_chars=prefix_chars
+        )
+        if est_h <= available_height_cm:
+            return (min_pt, sa_try, ls_try)
+    return (min_pt, 2.0, 1.08)
+
+
 def _fit_font_size(
     texts: list[str],
     box_width_cm: float,
@@ -622,16 +747,16 @@ def _fit_font_size(
         return base_pt
 
     pt = float(base_pt)
-    w_pt = max(box_width_cm * 28.3465, 60.0)
-    h_pt = max(box_height_cm * 28.3465, 30.0)
     while pt > min_pt:
-        chars_per_line = max(12.0, w_pt / (pt * 0.54))
-        total_lines = 0
-        for item in cleaned:
-            for seg in item.splitlines() or [""]:
-                total_lines += max(1, math.ceil(len(seg) / chars_per_line))
-        est_height = total_lines * (pt * line_spacing) + max(0, len(cleaned) - 1) * space_after_pt
-        if est_height <= h_pt * 0.94:
+        est_h = _estimate_bullets_height_cm(
+            cleaned,
+            box_width_cm,
+            pt,
+            line_spacing=line_spacing,
+            space_after_pt=space_after_pt,
+            prefix_chars=0,
+        )
+        if est_h <= box_height_cm:
             return pt
         pt -= 1.0
     return float(min_pt)
@@ -1106,7 +1231,7 @@ def _render_goal_tasks_slide(
         anchor=MSO_ANCHOR.MIDDLE, line_spacing=1.22,
     )
 
-    # Блок задач
+    # Блок задач (с гарантированным безопасным зазором >= 0.5 см до линии футера)
     tasks_top = CONTENT_TOP_CM + goal_box_h + 0.75
     _add_textbox(
         slide, CONTENT_LEFT_CM, tasks_top, 12.0, 0.62, tasks_label,
@@ -1114,14 +1239,23 @@ def _render_goal_tasks_slide(
     )
     items = [_clean_slide_text(x) for x in (spec.tasks if spec.tasks else spec.bullets) if _clean_slide_text(x)]
     tasks_box_top = tasks_top + 0.68
-    tasks_box_h = CONTENT_BOTTOM_CM - tasks_box_top
+    tasks_box_w = CONTENT_WIDTH_CM - 1.0
+    tasks_box_h = SAFE_CONTENT_BOTTOM_CM - tasks_box_top
     tb = slide.shapes.add_textbox(
-        Cm(CONTENT_LEFT_CM), Cm(tasks_box_top), Cm(CONTENT_WIDTH_CM - 1.0), Cm(tasks_box_h)
+        Cm(CONTENT_LEFT_CM), Cm(tasks_box_top), Cm(tasks_box_w), Cm(tasks_box_h)
     )
-    pt = _fit_font_size(items, CONTENT_WIDTH_CM - 1.5, tasks_box_h, base_pt=17.5, min_pt=12.5, space_after_pt=10.0)
+    pt, sa_pt, ls = _fit_bullets_layout(
+        items,
+        tasks_box_w,
+        tasks_box_h,
+        base_pt=18.0,
+        base_space_after_pt=10.0,
+        line_spacing=1.24,
+        prefix_chars=4,
+    )
     _fill_bullets_frame(
         tb.text_frame, items, font_family=cfg.font_family, size_pt=pt,
-        space_after_pt=10.0, line_spacing=1.24, numbered=True,
+        space_after_pt=sa_pt, line_spacing=ls, numbered=True,
     )
     return slide
 
@@ -1142,21 +1276,20 @@ def _render_text_1col_slide(
     raw_items = spec.bullets if spec.bullets else ([spec.subtitle] if spec.subtitle.strip() else [])
     items = [_clean_slide_text(x) for x in raw_items if _clean_slide_text(x)]
     tb_top = 3.50
-    tb_h = 13.50
+    tb_h = SAFE_CONTENT_BOTTOM_CM - tb_top  # 13.68 см (зазор >= 0.5 см до линии футера 17.68 см)
     tb = slide.shapes.add_textbox(Cm(CONTENT_LEFT_CM), Cm(tb_top), Cm(CONTENT_3Q_WIDTH_CM), Cm(tb_h))
-    pt = _fit_font_size(items, CONTENT_3Q_WIDTH_CM, tb_h, base_pt=18.0, min_pt=13.5, space_after_pt=11.0)
-    # Ограничиваем ступени автокегля аккуратно 18 -> 16 -> 14 (или ниже если очень много текста)
-    if pt >= 17.5:
-        eff_pt = 18.0
-    elif pt >= 15.5:
-        eff_pt = 16.0
-    elif pt >= 13.5:
-        eff_pt = 14.0
-    else:
-        eff_pt = pt
+    eff_pt, eff_sa, eff_ls = _fit_bullets_layout(
+        items,
+        CONTENT_3Q_WIDTH_CM,
+        tb_h,
+        base_pt=18.0,
+        base_space_after_pt=11.0,
+        line_spacing=1.28,
+        prefix_chars=3,
+    )
     _fill_bullets_frame(
         tb.text_frame, items, font_family=cfg.font_family, size_pt=eff_pt,
-        marker="–  ", space_after_pt=11.0, line_spacing=1.28,
+        marker="–  ", space_after_pt=eff_sa, line_spacing=eff_ls,
     )
 
     # Если передан subtitle и отдельные bullets — показываем аккуратный callout справа
@@ -1195,50 +1328,71 @@ def _render_text_2col_slide(
     right_x = 17.60
     col_w = 14.60
     col_top = 3.50
-    col_h = 13.50
 
     left_h_txt = _clean_slide_text(spec.left_heading.strip())
     right_h_txt = _clean_slide_text(spec.right_heading.strip())
-    top_shift = 0.0
+    heading_pt = 17.0
+    heading_line_spacing = 1.15
     if left_h_txt or right_h_txt:
-        top_shift = 1.05
+        left_lines = (
+            _estimate_wrapped_lines(left_h_txt, col_w, heading_pt, char_width_factor=0.60, wrap_safety=0.86)
+            if left_h_txt
+            else 0
+        )
+        right_lines = (
+            _estimate_wrapped_lines(right_h_txt, col_w, heading_pt, char_width_factor=0.60, wrap_safety=0.86)
+            if right_h_txt
+            else 0
+        )
+        max_heading_lines = max(1, left_lines, right_lines)
+        # Пропорциональная высота блока подзаголовка (1 / 2 / 3+ строки) с запасом под жирный шрифт
+        heading_h = round(max_heading_lines * (heading_pt * _FONT_LINE_HEIGHT_FACTOR * heading_line_spacing / 28.3465) + 0.14, 2)
+        heading_bottom = col_top + heading_h
+        line_y = heading_bottom + 0.12
+        body_top = line_y + 0.25
+
         if left_h_txt:
             _add_textbox(
-                slide, left_x, col_top, col_w, 0.78, left_h_txt,
-                font_family=cfg.font_family, size_pt=17.0, color_hex=GUAP_BLUE, bold=True,
-                anchor=MSO_ANCHOR.MIDDLE,
+                slide, left_x, col_top, col_w, heading_h, left_h_txt,
+                font_family=cfg.font_family, size_pt=heading_pt, color_hex=GUAP_BLUE, bold=True,
+                anchor=MSO_ANCHOR.TOP, line_spacing=heading_line_spacing,
             )
-            _add_accent_bar(slide, left_x, col_top + 0.88, 3.6, 0.07, GUAP_CYAN)
+            _add_accent_bar(slide, left_x, line_y, 3.6, 0.07, GUAP_CYAN)
         if right_h_txt:
             _add_textbox(
-                slide, right_x, col_top, col_w, 0.78, right_h_txt,
-                font_family=cfg.font_family, size_pt=17.0, color_hex=GUAP_BLUE, bold=True,
-                anchor=MSO_ANCHOR.MIDDLE,
+                slide, right_x, col_top, col_w, heading_h, right_h_txt,
+                font_family=cfg.font_family, size_pt=heading_pt, color_hex=GUAP_BLUE, bold=True,
+                anchor=MSO_ANCHOR.TOP, line_spacing=heading_line_spacing,
             )
-            _add_accent_bar(slide, right_x, col_top + 0.88, 3.6, 0.07, GUAP_MAGENTA)
+            _add_accent_bar(slide, right_x, line_y, 3.6, 0.07, GUAP_MAGENTA)
+    else:
+        body_top = col_top
 
     # Тонкий вертикальный разделитель между колонками
-    _add_accent_bar(slide, 16.85, 3.60, 0.035, 13.00, GUAP_BORDER)
+    _add_accent_bar(slide, 16.85, 3.60, 0.035, SAFE_CONTENT_BOTTOM_CM - 3.60, GUAP_BORDER)
 
-    # Отодвигаем также чуть ниже в text_2col
-    body_top = col_top + (1.15 if top_shift else 0.0)
-    body_h = col_h - (1.15 if top_shift else 0.0)
+    body_h = SAFE_CONTENT_BOTTOM_CM - body_top
     left_items = [_clean_slide_text(x) for x in spec.bullets if _clean_slide_text(x)]
     right_items = [_clean_slide_text(x) for x in spec.right_bullets if _clean_slide_text(x)]
-    shared_pt = min(
-        _fit_font_size(left_items, col_w, body_h, base_pt=17.5, min_pt=12.0, space_after_pt=9.0),
-        _fit_font_size(right_items, col_w, body_h, base_pt=17.5, min_pt=12.0, space_after_pt=9.0),
+    l_pt, l_sa, l_ls = _fit_bullets_layout(
+        left_items, col_w, body_h, base_pt=18.0, base_space_after_pt=9.0, line_spacing=1.24, prefix_chars=3
     )
+    r_pt, r_sa, r_ls = _fit_bullets_layout(
+        right_items, col_w, body_h, base_pt=18.0, base_space_after_pt=9.0, line_spacing=1.24, prefix_chars=3
+    )
+    shared_pt = min(l_pt, r_pt)
+    shared_sa = min(l_sa, r_sa)
+    shared_ls = min(l_ls, r_ls)
 
     tb_left = slide.shapes.add_textbox(Cm(left_x), Cm(body_top), Cm(col_w), Cm(body_h))
     _fill_bullets_frame(
         tb_left.text_frame, left_items, font_family=cfg.font_family, size_pt=shared_pt,
-        marker="–  ", space_after_pt=9.0,
+        marker="–  ", space_after_pt=shared_sa, line_spacing=shared_ls,
     )
     tb_right = slide.shapes.add_textbox(Cm(right_x), Cm(body_top), Cm(col_w), Cm(body_h))
     _fill_bullets_frame(
         tb_right.text_frame, right_items, font_family=cfg.font_family, size_pt=shared_pt,
-        marker="–  ", space_after_pt=9.0,
+        marker="–  ", space_after_pt=shared_sa, line_spacing=shared_ls,
     )
     return slide
 

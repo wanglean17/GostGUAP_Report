@@ -19,15 +19,18 @@ from core.doc_types import (
 )
 from core.models import TitleData
 from core.pptx_builder import (
+    FOOTER_LINE_TOP_CM,
+    FOOTER_SAFE_GAP_CM,
     GUAP_BLUE,
     GUAP_WHITE,
     PresentationConfig,
     PresentationSpec,
     SlideSpec,
+    _estimate_bullets_height_cm,
     build_presentation,
     get_template_path,
 )
-from core.pptx_extractor import extract_presentation_from_markdown
+from core.pptx_extractor import _shorten, extract_presentation_from_markdown
 from core.pptx_markdown import parse_presentation_markdown, presentation_spec_to_markdown
 from core.prompt_builder import build_presentation_prompt
 
@@ -263,6 +266,151 @@ def test_extractor_no_duplicate_goal_and_filters_connectors() -> None:
     assert "В таблице 1 приведены" not in all_bullets
     assert "$" not in all_bullets
     assert titles[0] == "поиск k-го элемента"
+
+
+def test_text_2col_multiline_heading_pushes_accent_line_and_bullets_down(tmp_path: Path) -> None:
+    long_left_heading = "Архитектура подсистемы хранения и индексации записей о транспортных средствах"
+    spec = PresentationSpec(
+        config=PresentationConfig(title="Структура данных", title_theme="white"),
+        slides=[
+            SlideSpec(
+                kind="text_2col",
+                title="Проектирование модулей",
+                left_heading=long_left_heading,
+                right_heading="Алгоритм",
+                bullets=["Хранение записей в бинарном файле.", "Быстрая проверка целостности."],
+                right_bullets=["Линейный поиск по индексу.", "Сортировка без выделения лишней памяти."],
+            ),
+        ],
+    )
+    out = build_presentation(spec, tmp_path / "two_col_heading.pptx")
+    prs = Presentation(str(out))
+    s = prs.slides[0]
+
+    # Находим блоки подзаголовков колонок, акцентные полоски (width ≈ 3.6 см) и блоки буллитов
+    left_heading_sh = next(
+        sh for sh in s.shapes if sh.has_text_frame and long_left_heading in sh.text_frame.text
+    )
+    right_heading_sh = next(
+        sh for sh in s.shapes if sh.has_text_frame and sh.text_frame.text.strip() == "Алгоритм"
+    )
+    accent_lines = sorted(
+        [
+            sh for sh in s.shapes
+            if 3.4 <= sh.width.cm <= 3.8 and sh.height.cm < 0.2 and (not sh.has_text_frame or not sh.text_frame.text.strip())
+        ],
+        key=lambda sh: sh.left,
+    )
+    bullet_boxes = sorted(
+        [sh for sh in s.shapes if sh.has_text_frame and sh.height.cm >= 8.0 and sh.width.cm >= 14.0],
+        key=lambda sh: sh.left,
+    )
+
+    assert len(accent_lines) == 2
+    assert len(bullet_boxes) == 2
+    # Обе колонки выровнены по одной горизонтали (равная высота подзаголовка, полоски и начало буллитов)
+    assert left_heading_sh.height == right_heading_sh.height
+    assert left_heading_sh.height.cm >= 1.4
+    assert accent_lines[0].top == accent_lines[1].top
+    assert bullet_boxes[0].top == bullet_boxes[1].top
+
+    # Акцентная полоска строго ниже подзаголовка, а буллиты строго ниже полоски
+    assert accent_lines[0].top >= left_heading_sh.top + left_heading_sh.height
+    assert bullet_boxes[0].top > accent_lines[0].top + accent_lines[0].height
+
+
+def test_long_bullets_reduce_font_and_never_overflow_footer(tmp_path: Path) -> None:
+    long_bullets_4 = [
+        "Модуль валидации входных параметров проверяет корректность всех обязательных полей записи, включая идентификатор, марку, год выпуска и стоимость транспортного средства.",
+        "Алгоритм быстрого выбора k-го элемента выполняет разбиение массива относительно опорного элемента со средней линейной временной сложностью O(n) на случайных данных.",
+        "Система журналирования сохраняет метрики производительности, количество сравнений и обменов элементов, а также время выполнения для каждого запуска эксперимента.",
+        "Механизм автоматической сериализации обеспечивает полную обратную совместимость форматов данных и контроль целостности при чтении и записи больших наборов записей.",
+    ]
+    long_bullets_6 = long_bullets_4 + [
+        "Визуализация результатов эксперимента строится автоматически в разрешении 300 DPI с нанесением теоретических и эмпирических кривых зависимости времени от объёма данных.",
+        "Комплексный набор модульных и интеграционных тестов проверяет граничные случаи, пустые выборки, дубликаты ключей и устойчивость работы программы при максимальной нагрузке.",
+    ]
+    spec = PresentationSpec(
+        config=PresentationConfig(title="Исследование производительности", title_theme="white"),
+        slides=[
+            SlideSpec(
+                kind="text_2col",
+                title="Детали реализации",
+                left_heading="Подсистема обработки и валидации входных данных",
+                right_heading="Экспериментальная проверка",
+                bullets=long_bullets_4,
+                right_bullets=long_bullets_4,
+            ),
+            SlideSpec(
+                kind="text_1col",
+                title="Сводка ключевых результатов",
+                bullets=long_bullets_6,
+            ),
+        ],
+    )
+    out = build_presentation(spec, tmp_path / "overflow_guard.pptx")
+    prs = Presentation(str(out))
+
+    # Проверка text_2col
+    s2 = prs.slides[0]
+    cols = [sh for sh in s2.shapes if sh.has_text_frame and sh.height.cm >= 8.0 and sh.width.cm >= 14.0]
+    assert len(cols) == 2
+    for col in cols:
+        p0 = col.text_frame.paragraphs[0]
+        font_pt = p0.runs[-1].font.size.pt
+        sa_pt = p0.space_after.pt if p0.space_after else 0.0
+        ls = float(p0.line_spacing) if p0.line_spacing else 1.24
+        assert font_pt <= 14.0
+        est_h = _estimate_bullets_height_cm(
+            long_bullets_4, col.width.cm, font_pt, line_spacing=ls, space_after_pt=sa_pt, prefix_chars=3
+        )
+        assert col.top.cm + est_h <= FOOTER_LINE_TOP_CM - FOOTER_SAFE_GAP_CM + 0.05
+
+    # Проверка text_1col
+    s1 = prs.slides[1]
+    box1 = next(sh for sh in s1.shapes if sh.has_text_frame and sh.height.cm >= 10.0 and sh.width.cm >= 20.0)
+    p0 = box1.text_frame.paragraphs[0]
+    font_pt_1 = p0.runs[-1].font.size.pt
+    sa_pt_1 = p0.space_after.pt if p0.space_after else 0.0
+    ls_1 = float(p0.line_spacing) if p0.line_spacing else 1.28
+    assert font_pt_1 <= 14.0
+    est_h_1 = _estimate_bullets_height_cm(
+        long_bullets_6, box1.width.cm, font_pt_1, line_spacing=ls_1, space_after_pt=sa_pt_1, prefix_chars=3
+    )
+    assert box1.top.cm + est_h_1 <= FOOTER_LINE_TOP_CM - FOOTER_SAFE_GAP_CM + 0.05
+
+
+def test_extractor_filters_listing_refs_and_trims_unclosed_parens() -> None:
+    md = """## 1 Программная реализация
+
+### 1.1 Структура данных
+
+Запись транспортного средства хранит ключевые атрибуты и поддерживает быструю фильтрацию по цене и году выпуска.
+
+### 1.2 Исходный код программы
+
+Полный исходный код модуля приведен в листинге 1. Дополнительный вспомогательный скрипт представлен в приложении А.
+"""
+    td = TitleData(work_title="Учёт автомобилей", student_name="Иванов И. И.", student_group="4517", year="2026")
+    spec = extract_presentation_from_markdown(md, title_data=td)
+
+    impl_slides = [s for s in spec.slides if "программная реализация" in s.title.lower()]
+    assert len(impl_slides) == 1
+    # 2-й подраздел содержал только ссылки на листинг и приложение -> не создаётся мусорный 2-й столбец
+    assert impl_slides[0].kind == "text_1col"
+    joined = " ".join(impl_slides[0].bullets).lower()
+    assert "приведен в листинге" not in joined
+    assert "представлен в приложении" not in joined
+
+    # Проверка обрезки незакрытой круглой скобки в _shorten()
+    long_with_parens = (
+        "Модель данных описывает карточку транспортного средства и включает следующие обязательные поля "
+        "(марка автомобиля, идентификационный номер VIN, год выпуска, пробег в километрах, рыночная цена и статус)"
+    )
+    shortened = _shorten(long_with_parens, max_len=130)
+    assert shortened.count("(") == shortened.count(")")
+    assert "(" not in shortened
+    assert "следующие обязательные поля." in shortened
 
 
 # ---------------------------------------------------------------------------

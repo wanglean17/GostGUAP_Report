@@ -101,7 +101,8 @@ _LEADING_NUM_RE = re.compile(r"^(?:\d+[.)]\s*|[-–—•*]\s+)")
 _REPORT_CONNECTOR_RE = re.compile(
     r"^(?:на\s+рисунк[еа]\s+\d+|рис\.\s*\d+|в\s+таблиц[еы]\s+\d+|табл\.\s*\d+|"
     r"в\s+листинг[еа]\s+\d+|на\s+схем[еа]\s+\d+|ниже\s+приведен[оаы]?|выше\s+приведен[оаы]?|"
-    r"далее\s+рассмотр|в\s+данном\s+разделе\s+(?:приведен|рассмотрен|представлен))",
+    r"далее\s+рассмотр|в\s+данном\s+разделе\s+(?:приведен|рассмотрен|представлен))"
+    r"|(?:привед[её]н[аоы]?|представлен[аоы]?|расположен[аоы]?|вынесен[аоы]?)\s+в\s+(?:листинг[еа]|приложени[ия])",
     re.IGNORECASE,
 )
 _TASK_VERB_RE = re.compile(
@@ -152,6 +153,27 @@ def _is_similar_to_goal(candidate: str, goal: str) -> bool:
     return overlap >= 0.72
 
 
+def _trim_unclosed_parens(fragment: str) -> str:
+    """Если после обрезки осталась незакрытая '(', обрезать до неё."""
+    depth = 0
+    unclosed_pos = -1
+    for idx, ch in enumerate(fragment):
+        if ch == "(":
+            if depth == 0:
+                unclosed_pos = idx
+            depth += 1
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    unclosed_pos = -1
+    if depth > 0 and unclosed_pos > 0:
+        trimmed = fragment[:unclosed_pos].rstrip(" ,;:-–—")
+        if trimmed:
+            return trimmed
+    return fragment
+
+
 def _shorten(text: str, max_len: int = MAX_BULLET_CHARS) -> str:
     t = _clean_text(text)
     if len(t) <= max_len:
@@ -165,18 +187,26 @@ def _shorten(text: str, max_len: int = MAX_BULLET_CHARS) -> str:
                 acc = f"{acc} {s}"
             else:
                 break
+        cleaned_acc = _trim_unclosed_parens(acc)
+        if cleaned_acc != acc:
+            return cleaned_acc if cleaned_acc.endswith((".", "!", "?")) else f"{cleaned_acc}."
         return acc
     # 2. Иначе режем по границе смысловой части (; , — :) не раньше половины лимита
     head = t[:max_len]
     for sep in ("; ", ": ", " — ", " – ", ", "):
         pos = head.rfind(sep)
         if pos >= int(max_len * 0.55):
-            return head[:pos].rstrip(" ,;:-–—") + "."
+            raw_cut = head[:pos].rstrip(" ,;:-–—")
+            trimmed = _trim_unclosed_parens(raw_cut)
+            return trimmed if trimmed.endswith((".", "!", "?")) else f"{trimmed}."
     # 3. Мягкий срез строго по пробелу между словами
     cut = t[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
     if len(cut) < max_len // 2:
         cut = t[: max_len - 1].rstrip()
-    return f"{cut}…"
+    trimmed = _trim_unclosed_parens(cut)
+    if trimmed != cut:
+        return trimmed if trimmed.endswith((".", "!", "?")) else f"{trimmed}."
+    return f"{trimmed}…"
 
 
 def _split_sentences(text: str) -> list[str]:
