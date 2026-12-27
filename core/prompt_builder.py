@@ -511,3 +511,156 @@ def build_prompt(p: PromptParams) -> str:
         return _build_express_academic_prompt(p)
 
     return _build_express_lab_prompt(p)
+
+
+def _format_assets_hint(assets: object | None) -> str:
+    if not assets:
+        return ""
+    lines: list[str] = []
+    if isinstance(assets, dict):
+        for slot_id, paths in assets.items():
+            if not paths:
+                continue
+            names = ", ".join(str(x).replace("\\", "/").split("/")[-1] for x in list(paths)[:3])
+            lines.append(f"- `{slot_id}` ({names})")
+    elif isinstance(assets, (list, tuple)):
+        for item in assets:
+            txt = str(item).strip()
+            if txt:
+                lines.append(f"- {txt}")
+    return "\n".join(lines)
+
+
+def build_presentation_prompt(
+    *,
+    mode: str = "from_report",  # "from_report" | "from_scratch"
+    topic: str = "",
+    discipline: str = "",
+    report_markdown: str = "",
+    title_data: object | None = None,
+    assets: object | None = None,
+    target_slides: int = 11,
+    language: str = "ru",
+    audience: str = "",
+    requirements: str = "",
+    code_context: str = "",
+) -> str:
+    """Сформировать специализированный офлайн-промт для создания презентации ГУАП (.pptx) в 2 режимах.
+
+    Поддерживаются режимы:
+    - ``"from_report"``: сжатие существующего отчёта (вкладка 2) в живые защитные слайды;
+    - ``"from_scratch"``: проектирование новой презентации с нуля по теме и тезисам.
+    """
+    eff_mode = "from_scratch" if str(mode).strip().lower() == "from_scratch" else "from_report"
+    slides_n = max(8, min(14, int(target_slides)))
+    lang = "en" if str(language).strip().lower() == "en" else "ru"
+
+    t_title = (topic or (getattr(title_data, "work_title", "") if title_data else "") or "").strip()
+    t_disc = (discipline or (getattr(title_data, "course_name", "") if title_data else "") or "").strip()
+    t_author = (getattr(title_data, "student_name", "") if title_data else "") or ""
+    t_group = (getattr(title_data, "student_group", "") if title_data else "") or ""
+    t_teacher = (getattr(title_data, "teacher_name", "") if title_data else "") or ""
+    t_year = (getattr(title_data, "year", "") if title_data else "") or "2026"
+
+    format_spec = (
+        "СТРОГИЙ ФОРМАТ ОТВЕТА — MARKDOWN-СЛАЙДЫ (разделитель `---`):\n"
+        "- Выдай ТОЛЬКО готовые слайды без вступительных реплик и заключительных комментариев.\n"
+        "- Разделяй каждый слайд отдельной строкой `---`.\n"
+        "- Используй единый формат слайдов:\n"
+        "```\n"
+        "# Заголовок слайда\n"
+        "Макет: title | goal_tasks | text_1col | text_2col | table | figure | diagram | section | closing\n"
+        "Подзаголовок: ... (опционально)\n"
+        "Цель: ... (только для goal_tasks)\n"
+        "Задачи:\n"
+        "- Задача 1\n"
+        "Колонка 1: Заголовок левой колонки (только для text_2col)\n"
+        "- Тезис\n"
+        "Колонка 2: Заголовок правой колонки (только для text_2col)\n"
+        "- Тезис\n"
+        "[ВСТАВИТЬ СКРИНШОТ: Подпись] (для figure / diagram)\n"
+        "Заметки: 2–3 живых предложения речи докладчика на этом слайде.\n"
+        "```\n"
+        "- Для `table` выдай компактную Markdown-таблицу (`| a | b |`, максимум 5–6 строк данных и 4–5 столбцов).\n"
+        "- Для последнего слайда `closing` укажи `Контакты:` списком строк (ФИО, группа, институт/кафедра, город и год)."
+    )
+
+    quality_rules = [
+        f"Целевой объём: ровно {slides_n} слайдов (включая титульный `title`, `goal_tasks` и финальный `closing`).",
+        "На каждом текстовом слайде максимум 4–5 коротких тезисов, каждый не длиннее 12–15 слов — никаких сплошных абзацев!",
+        "НЕ используй сырой LaTeX (`$...$`, `\\le`, `\\log`, `\\frac`) — пиши формулы сразу чистым Unicode: `O(n log n)`, `0 ≤ k < n`, `O(log_φ n)`, `n²`.",
+        _guap_brand_rule(),
+        "Язык презентации: " + ("английский (SUAI)." if lang == "en" else "русский (ГУАП)."),
+        "К КАЖДОМУ слайду обязательно добавляй строку `Заметки:` с живой, лаконичной репликой для защиты (не дублируй буллиты дословно).",
+    ]
+
+    if eff_mode == "from_report":
+        head = ["Ты готовишь презентацию для защиты учебной работы ГУАП (.pptx) ПО ГОТОВОМУ ОТЧЁТУ."]
+        if t_title:
+            head.append(f"Тема работы: «{t_title}».")
+        if t_disc:
+            head.append(f"Дисциплина: «{t_disc}».")
+        meta_bits = [x for x in (t_author.strip(), f"гр. {t_group.strip()}" if t_group.strip() else "") if x]
+        if meta_bits:
+            head.append("Автор: " + ", ".join(meta_bits) + ".")
+        if t_teacher.strip():
+            head.append(f"Руководитель / преподаватель: {t_teacher.strip()}.")
+        head.append(f"Год защиты: {t_year}.")
+
+        quality_rules.insert(
+            0,
+            "НЕ копируй абзацы из отчёта! Выжми только суть для устной защиты: проблема → цель и задачи → ключевые решения → эксперименты/таблица/графики → выводы.",
+        )
+        quality_rules.append(
+            "Если к отчёту прикреплены рисунки/графики или в тексте есть таблицы — используй их реальные слоты `[ВСТАВИТЬ СКРИНШОТ: ...]` и самые показательные числа."
+        )
+
+        out = ["\n".join(head), "", "ТРЕБОВАНИЯ К СОДЕРЖАНИЮ И КАЧЕСТВУ:"]
+        out += [f"{i}. {r}" for i, r in enumerate(quality_rules, 1)]
+        out += ["", format_spec]
+
+        assets_hint = _format_assets_hint(assets)
+        if assets_hint:
+            out += ["", "ПРИКРЕПЛЁННЫЕ РИСУНКИ И ГРАФИКИ (вставляй их в `figure` / `diagram` слайды):", assets_hint]
+        if requirements.strip():
+            out += ["", "ДОПОЛНИТЕЛЬНЫЕ ПОЖЕЛАНИЯ:", requirements.strip()]
+        if report_markdown.strip():
+            snippet = report_markdown.strip()
+            if len(snippet) > 24000:
+                snippet = snippet[:24000] + "\n\n... [текст отчёта сокращён]"
+            out += ["", "ИСХОДНЫЙ ТЕКСТ ОТЧЁТА:", "```markdown", snippet, "```"]
+        out += ["", "Начинай ответ сразу с первого слайда (`# ...`)."]
+        return "\n".join(out)
+
+    # Режим "from_scratch" — презентация с нуля
+    head = ["Ты проектируешь фирменную презентацию ГУАП (.pptx) С НУЛЯ."]
+    if t_title:
+        head.append(f"Тема: «{t_title}».")
+    if t_disc:
+        head.append(f"Дисциплина / контекст: «{t_disc}».")
+    if audience.strip():
+        head.append(f"Аудитория / тип защиты: {audience.strip()}.")
+    meta_bits = [x for x in (t_author.strip(), f"гр. {t_group.strip()}" if t_group.strip() else "") if x]
+    if meta_bits:
+        head.append("Автор: " + ", ".join(meta_bits) + ".")
+    head.append(f"Год: {t_year}.")
+
+    quality_rules.append(
+        "Чередуй разные макеты (`goal_tasks`, `text_2col`, `table`, `figure`, `diagram`, `text_1col`), чтобы слайды не выглядели однообразно."
+    )
+    quality_rules.append(
+        "В местах, где уместен график, скриншот или схема, ставь слот `[ВСТАВИТЬ СКРИНШОТ: краткое описание]`."
+    )
+
+    out = ["\n".join(head), "", "ТРЕБОВАНИЯ К СОДЕРЖАНИЮ И КАЧЕСТВУ:"]
+    out += [f"{i}. {r}" for i, r in enumerate(quality_rules, 1)]
+    out += ["", format_spec]
+    if requirements.strip():
+        out += ["", "КЛЮЧЕВЫЕ ТЕЗИСЫ И ТРЕБОВАНИЯ:", requirements.strip()]
+    if code_context.strip():
+        snippet_code = code_context.strip()
+        if len(snippet_code) > 12000:
+            snippet_code = snippet_code[:12000] + "\n... [код сокращён]"
+        out += ["", "КОНТЕКСТ ПРОЕКТА / ИСХОДНИКИ:", "```", snippet_code, "```"]
+    out += ["", "Начинай ответ сразу с первого слайда (`# ...`)."]
+    return "\n".join(out)

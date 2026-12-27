@@ -87,10 +87,13 @@ def test_doc_types_registry_and_skeletons() -> None:
         "vkr_spec_work",
         "vkr_spec_project",
     }
-    assert set(DOC_TYPES.keys()) == expected_student | expected_vkr
+    expected_pres = {"presentation"}
+    assert set(DOC_TYPES.keys()) == expected_student | expected_vkr | expected_pres
     assert len(list_doc_types(category="student_work")) == 6
     assert len(list_doc_types(category="vkr")) == 4
-    assert len(list_doc_types()) == 10
+    assert len(list_doc_types(category="presentation")) == 1
+    assert len(list_doc_types(output_format="docx")) == 10
+    assert len(list_doc_types()) == 11
     assert get_doc_type_spec("unknown_type").id == "lab"
 
     for spec in list_doc_types():

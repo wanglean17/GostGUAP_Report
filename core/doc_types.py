@@ -81,6 +81,72 @@ VKR_PROMPT_SECTIONS_SPEC: tuple[str, ...] = (
 # Стартовые каркасы Markdown (синтаксис GostGUAP Report v2.0.0)
 # ---------------------------------------------------------------------------
 
+_PRESENTATION_SKELETON = """# Название презентации
+Макет: title
+Подзаголовок: Защита работы · Дисциплина
+Заметки: Представить тему работы, автора и научного руководителя.
+
+---
+
+# Цель и задачи работы
+Макет: goal_tasks
+Цель: Кратко сформулируйте главную цель работы (1–2 предложения без сырого LaTeX).
+Задачи:
+- Проанализировать предметную область и существующие решения
+- Разработать и реализовать предложенный подход
+- Провести экспериментальную проверку и оценить результаты
+Заметки: Озвучить цель и ключевые задачи исследования.
+
+---
+
+# Основные решения и архитектура
+Макет: text_2col
+Колонка 1: Подход и алгоритмы
+- Ключевой тезис 1 (до 12–15 слов)
+- Ключевой тезис 2 с оценкой сложности O(n log n)
+Колонка 2: Реализация
+- Стек технологий и структура модулей
+- Ключевые особенности реализации
+Заметки: Коротко пояснить принятые проектные решения.
+
+---
+
+# Результаты экспериментов
+Макет: table
+| Метод | Время, мс | Память, МБ | Примечание |
+|---|---|---|---|
+| Базовый | 120 | 45 | Эталонная реализация |
+| Предложенный | 38 | 28 | Ускорение в 3,2 раза |
+Заметки: Подчеркнуть выигрыш по времени и памяти.
+
+---
+
+# График сравнения производительности
+Макет: figure
+[ВСТАВИТЬ СКРИНШОТ: График сравнения производительности]
+Заметки: Обратить внимание комиссии на ключевой тренд графика.
+
+---
+
+# Заключение и выводы
+Макет: text_1col
+- Поставленная цель достигнута в полном объёме
+- Подтверждена эффективность предложенного решения
+- Подготовлены материалы для дальнейшего развития работы
+Заметки: Подвести итоги выступления.
+
+---
+
+# Спасибо за внимание!
+Макет: closing
+Подзаголовок: Готов ответить на ваши вопросы
+Контакты:
+- ФИО студента, группа
+- Институт, кафедра
+- Санкт-Петербург, 2026
+Заметки: Поблагодарить комиссию и пригласить к вопросам.
+"""
+
 _LAB_SKELETON = """## 1 Цель работы
 
 Кратко сформулируйте цель выполнения лабораторной работы.
@@ -550,6 +616,7 @@ class DocTypeSpec:
     default_teacher_role_label: str = "Преподаватель:"
     markdown_skeleton: str = ""
     prompt_sections: tuple[str, ...] = ()
+    output_format: str = "docx"  # "docx" | "pptx"
     enabled: bool = True
 
 
@@ -785,6 +852,21 @@ DOC_TYPES: dict[str, DocTypeSpec] = {
         markdown_skeleton=_VKR_SPEC_PROJECT_SKELETON,
         prompt_sections=VKR_PROMPT_SECTIONS_SPEC,
     ),
+    "presentation": DocTypeSpec(
+        id="presentation",
+        name="Презентация ГУАП (.pptx)",
+        short_name="През.",
+        prompt_mode="express",
+        default_profile_id="guap_lab_12",
+        template_rel_path="templates/pptx/guap_16_9.pptx",
+        category="presentation",
+        show_work_number=False,
+        show_discipline=True,
+        default_include_code_and_screenshots=True,
+        default_teacher_role_label="Руководитель:",
+        markdown_skeleton=_PRESENTATION_SKELETON,
+        output_format="pptx",
+    ),
 }
 
 
@@ -794,13 +876,25 @@ def get_doc_type_spec(doc_type_id: str | None) -> DocTypeSpec:
     return DOC_TYPES.get(key, DOC_TYPES[DEFAULT_DOC_TYPE])
 
 
-def list_doc_types(*, category: str | None = None, include_disabled: bool = False) -> list[DocTypeSpec]:
+def is_presentation_doc_type(doc_type_id: str | None) -> bool:
+    """Вернуть True, если тип работы соответствует презентации ГУАП (.pptx)."""
+    return get_doc_type_spec(doc_type_id).output_format == "pptx"
+
+
+def list_doc_types(
+    *,
+    category: str | None = None,
+    output_format: str | None = None,
+    include_disabled: bool = False,
+) -> list[DocTypeSpec]:
     """Вернуть список зарегистрированных типов документов."""
     items = list(DOC_TYPES.values())
     if not include_disabled:
         items = [s for s in items if s.enabled]
     if category is not None:
         items = [s for s in items if s.category == category]
+    if output_format is not None:
+        items = [s for s in items if s.output_format == output_format]
     return items
 
 

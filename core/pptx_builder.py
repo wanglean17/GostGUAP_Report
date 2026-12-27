@@ -22,6 +22,7 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Cm, Pt
 
+from core.formula_omml import latex_to_unicode
 from core.paths import get_asset_path
 
 # ---------------------------------------------------------------------------
@@ -34,16 +35,18 @@ GUAP_CYAN = "#00B8EE"
 GUAP_MAGENTA = "#AB3A8D"
 GUAP_RED = "#E4003A"
 GUAP_DARK_TEXT = "#242834"
-GUAP_MUTED_TEXT = "#5A6577"
+GUAP_META_TEXT = "#475467"
+GUAP_MUTED_TEXT = "#64748B"
 GUAP_LIGHT_BG = "#F2F6FA"
 GUAP_ZEBRA_BG = "#F5F8FC"
 GUAP_BORDER = "#CBD5E1"
+GUAP_DIVIDER_LIGHT = "#E2E8F0"
 GUAP_WHITE = "#FFFFFF"
 
 DEFAULT_CORNER_RADIUS_RATIO = 0.12
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("ru", "en")
 SUPPORTED_FONTS: tuple[str, ...] = ("Arial", "Roboto")
-SUPPORTED_TITLE_THEMES: tuple[str, ...] = ("blue", "white")
+SUPPORTED_TITLE_THEMES: tuple[str, ...] = ("white", "arcs", "blue")
 SLIDE_KINDS: tuple[str, ...] = (
     "title",
     "goal_tasks",
@@ -64,13 +67,83 @@ LAYOUT_BLANK_WITH_TITLE = "Пустой слайд с заголовком"
 LAYOUT_CLOSING_CONTACTS = "Завершение презентации 4 - с контактами"
 LAYOUT_BLANK = "Пустой слайд"
 
-# Базовые координаты рабочей области (16:9, 33.87 × 19.05 см)
-CONTENT_LEFT_CM = 1.53
-CONTENT_TOP_CM = 3.55
-CONTENT_WIDTH_CM = 30.81
-CONTENT_BOTTOM_CM = 17.65
-CONTENT_HEIGHT_CM = CONTENT_BOTTOM_CM - CONTENT_TOP_CM  # 14.10 см
-CONTENT_3Q_WIDTH_CM = 20.81  # нативная ширина ¾ колонки из L02
+# Единая строгая сетка контентных слайдов (16:9, 33.87 × 19.05 см)
+SLIDE_WIDTH_CM = 33.87
+SLIDE_HEIGHT_CM = 19.05
+CONTENT_LEFT_CM = 1.50
+CONTENT_RIGHT_CM = 32.35
+CONTENT_TOP_CM = 3.40
+CONTENT_BOTTOM_CM = 17.40
+CONTENT_WIDTH_CM = CONTENT_RIGHT_CM - CONTENT_LEFT_CM  # 30.85 см
+CONTENT_HEIGHT_CM = CONTENT_BOTTOM_CM - CONTENT_TOP_CM  # 14.00 см
+CONTENT_3Q_WIDTH_CM = 23.00  # правило ¾ ширины (23.0 см из 30.85 см)
+
+_LATEX_BLOCK_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+_LATEX_INLINE_RE = re.compile(r"\$([^$\n]+?)\$")
+_CAPTION_PREFIX_RE = re.compile(
+    r"^(?:таблица|table|рисунок|figure|листинг|listing)\s+[\dA-Za-zА-Яа-я.]+\s*[–—-]\s*",
+    re.IGNORECASE,
+)
+
+
+def _clean_latex_fragment(expr: str) -> str:
+    """Перевести один LaTeX-фрагмент в чистый Unicode-текст для PowerPoint."""
+    raw = (expr or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"\\(?:qquad|quad|;|,|:)\s*", " ", raw)
+    raw = raw.replace(r"\!", "")
+    try:
+        uni = latex_to_unicode(raw)
+    except Exception:
+        uni = raw
+    # Дочистка возможных остатков команд LaTeX
+    uni = uni.replace(r"\%", "%").replace(r"\_", "_").replace(r"\{", "{").replace(r"\}", "}")
+    uni = uni.replace("\\", "").replace("$", "")
+    return re.sub(r"\s+", " ", uni).strip()
+
+
+def _clean_slide_text(text: str) -> str:
+    """Очистить текст слайда от сырого LaTeX ($...$ / $$...$$) с переводом в Unicode."""
+    if not text:
+        return ""
+    s = str(text)
+    if "$" not in s and "\\" not in s:
+        return s
+
+    def _repl(match: re.Match[str]) -> str:
+        return _clean_latex_fragment(match.group(1))
+
+    s = _LATEX_BLOCK_RE.sub(_repl, s)
+    s = _LATEX_INLINE_RE.sub(_repl, s)
+    # Если остались одиночные служебные слеши/доллары вроде \le без $
+    if "\\" in s:
+        s = re.sub(r"\\(?:qquad|quad|;|,|:)\s*", " ", s)
+        s = re.sub(r"\\(le|ge|ne|approx|cdot|times|varphi|phi|alpha|beta|gamma|delta|sum|infty|log|ln)\b", lambda m: _clean_latex_fragment(m.group(0)), s)
+    s = s.replace("$", "")
+    # Сохраняем явные переносы строк, нормализуя пробелы внутри каждой строки
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(lines).strip()
+
+
+def _is_duplicate_caption(caption: str, title: str) -> bool:
+    """Вернуть True, если подпись полностью повторяет заголовок слайда (не добавляя новой информации)."""
+    c = _clean_slide_text(caption)
+    t = _clean_slide_text(title)
+    if not c or not t:
+        return False
+
+    def _norm(val: str) -> str:
+        return re.sub(r"\s+", " ", val.lower().replace("ё", "е")).strip(" .:;–—-")
+
+    nc = _norm(c)
+    nt = _norm(t)
+    if nc == nt:
+        return True
+    nc_core = _norm(_CAPTION_PREFIX_RE.sub("", c))
+    if nc_core and nc_core == nt:
+        return True
+    return False
 
 
 class PresentationBuildError(Exception):
@@ -286,7 +359,7 @@ class PresentationConfig:
     institute_code: str = ""
     language: str = "ru"
     font_family: str = "Arial"
-    title_theme: str = "blue"
+    title_theme: str = "white"
     round_image_corner: bool = True
     show_slide_numbers: bool = True
     footer_text: str = ""
@@ -301,7 +374,7 @@ class PresentationConfig:
             raise PresentationBuildError(
                 f"Неподдерживаемый шрифт '{self.font_family}'. Допустимо: {', '.join(SUPPORTED_FONTS)}."
             )
-        self.title_theme = (self.title_theme or "blue").strip().lower()
+        self.title_theme = (self.title_theme or "white").strip().lower()
         if self.title_theme not in SUPPORTED_TITLE_THEMES:
             raise PresentationBuildError(
                 f"Неподдерживаемая тема титульного слайда '{self.title_theme}'. "
@@ -344,7 +417,7 @@ class PresentationConfig:
             institute_code=str(data.get("institute_code", "")),
             language=str(data.get("language", "ru")),
             font_family=str(data.get("font_family", "Arial")),
-            title_theme=str(data.get("title_theme", "blue")),
+            title_theme=str(data.get("title_theme", "white")),
             round_image_corner=bool(data.get("round_image_corner", True)),
             show_slide_numbers=bool(data.get("show_slide_numbers", True)),
             footer_text=str(data.get("footer_text", "")),
@@ -657,56 +730,71 @@ def _add_picture_fit(
     return slide.shapes.add_picture(src_arg, Cm(left), Cm(top), width=Cm(draw_w), height=Cm(draw_h))
 
 
-def _set_slide_title(slide, text: str, font_family: str, *, max_width_cm: float | None = None) -> None:
-    ph = _get_placeholder(slide, 0)
-    if ph is not None:
-        if max_width_cm is not None:
-            ph.width = Cm(max_width_cm)
-        # Разрешаем многострочность для длинных заголовков без наезда на логотип
-        ph.height = Cm(1.28)
-        ph.top = Cm(0.95)
-        tf = ph.text_frame
-        tf.word_wrap = True
-        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
-        tf.clear()
-        p = tf.paragraphs[0]
-        p.alignment = PP_ALIGN.LEFT
-        pt = _fit_font_size([text], ph.width.cm, ph.height.cm, base_pt=22.0, min_pt=15.0, line_spacing=1.08, space_after_pt=0)
-        run = p.add_run()
-        run.text = text
-        _set_run_font(run, font_family, pt, GUAP_BLUE, bold=True)
-    elif text:
-        _add_textbox(
-            slide, CONTENT_LEFT_CM, 0.95, 25.0, 1.28, text,
-            font_family=font_family, size_pt=22.0, color_hex=GUAP_BLUE, bold=True,
-            anchor=MSO_ANCHOR.MIDDLE,
-        )
+def _set_slide_bg(slide, color_hex: str) -> None:
+    """Явно задать сплошной цвет фона слайда."""
+    fill = slide.background.fill
+    fill.solid()
+    fill.fore_color.rgb = _rgb(color_hex)
 
 
-def _decorate_content_chrome(slide, cfg: PresentationConfig) -> None:
-    """Добавить правильный RU/EN логотип в правый верхний угол, футер и при необходимости скрыть номер."""
+def _set_slide_title(slide, text: str, font_family: str, *, max_width_cm: float = 25.5) -> None:
+    clean_title = _clean_slide_text(text)
+    if not clean_title:
+        return
+    pt = _fit_font_size(
+        [clean_title], max_width_cm, 2.0, base_pt=25.0, min_pt=20.0, line_spacing=1.08, space_after_pt=0
+    )
+    _add_textbox(
+        slide, CONTENT_LEFT_CM, 0.75, max_width_cm, 2.0, clean_title,
+        font_family=font_family, size_pt=pt, color_hex=GUAP_BLUE, bold=True,
+        anchor=MSO_ANCHOR.MIDDLE, line_spacing=1.08,
+    )
+
+
+def _decorate_content_chrome(
+    slide,
+    cfg: PresentationConfig,
+    *,
+    slide_num: int = 0,
+) -> None:
+    """Оформить единую шапку (логотип + тонкая полоса-разделитель) и футер на L14."""
     # Логотип университета на белом фоне (правый верхний угол)
     logo = get_university_logo_path(language=cfg.language, on_dark=False, with_descriptor=False)
     if logo.is_file():
-        if cfg.language == "en":
-            _add_picture_fit(slide, logo, 27.65, 0.98, 4.68, 1.05, center_h=True, center_v=True)
-        else:
-            _add_picture_fit(slide, logo, 29.40, 0.95, 2.95, 1.08, center_h=True, center_v=True)
+        _add_picture_fit(slide, logo, 27.80, 0.80, 4.55, 1.15, center_h=True, center_v=True)
 
-    # Небольшой нижний колонтитул слева (если задан)
-    if cfg.footer_text.strip():
+    # Тонкая фирменная градиентно-составная линия-разделитель под шапкой
+    bar_y = 2.95
+    bar_h = 0.055
+    _add_accent_bar(slide, CONTENT_LEFT_CM, bar_y, 9.2, bar_h, GUAP_BLUE)
+    _add_accent_bar(slide, CONTENT_LEFT_CM + 9.2, bar_y, 2.4, bar_h, GUAP_MAGENTA)
+    _add_accent_bar(slide, CONTENT_LEFT_CM + 11.6, bar_y, 1.1, bar_h, GUAP_RED)
+    _add_accent_bar(
+        slide, CONTENT_LEFT_CM + 12.7, bar_y + 0.015, CONTENT_WIDTH_CM - 12.7, 0.025, GUAP_DIVIDER_LIGHT
+    )
+
+    # Тонкая линия над футером
+    _add_accent_bar(slide, CONTENT_LEFT_CM, 17.68, CONTENT_WIDTH_CM, 0.025, GUAP_DIVIDER_LIGHT)
+
+    # Единый нижний колонтитул слева
+    footer_label = _clean_slide_text(cfg.footer_text.strip())
+    if not footer_label:
+        prefix = "SUAI" if cfg.language == "en" else "ГУАП"
+        title_clean = _clean_slide_text(cfg.title.strip())
+        footer_label = f"{prefix} · {title_clean[:56]}" if title_clean else prefix
+    _add_textbox(
+        slide, CONTENT_LEFT_CM, 17.85, 26.0, 0.72, footer_label,
+        font_family=cfg.font_family, size_pt=10.0, color_hex=GUAP_MUTED_TEXT,
+        anchor=MSO_ANCHOR.MIDDLE,
+    )
+
+    # Номер слайда справа
+    if cfg.show_slide_numbers and slide_num > 0:
         _add_textbox(
-            slide, CONTENT_LEFT_CM, 18.08, 22.0, 0.55, cfg.footer_text.strip(),
-            font_family=cfg.font_family, size_pt=9.5, color_hex=GUAP_MUTED_TEXT,
-            anchor=MSO_ANCHOR.MIDDLE,
+            slide, 28.85, 17.85, 3.50, 0.72, str(slide_num),
+            font_family=cfg.font_family, size_pt=10.0, color_hex=GUAP_MUTED_TEXT,
+            align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE,
         )
-
-    # Если нумерация отключена, закрываем мастер-поле ‹#› белой плашкой
-    if not cfg.show_slide_numbers:
-        cover = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Cm(25.4), Cm(17.95), Cm(7.2), Cm(0.85))
-        cover.fill.solid()
-        cover.fill.fore_color.rgb = _rgb(GUAP_WHITE)
-        cover.line.fill.background()
 
 
 def _fill_bullets_frame(
@@ -722,8 +810,13 @@ def _fill_bullets_frame(
     numbered: bool = False,
 ) -> None:
     tf.word_wrap = True
+    tf.vertical_anchor = MSO_ANCHOR.TOP
+    tf.margin_left = Cm(0.06)
+    tf.margin_right = Cm(0.06)
+    tf.margin_top = Cm(0.04)
+    tf.margin_bottom = Cm(0.04)
     tf.clear()
-    cleaned = [x.strip() for x in items if x and x.strip()]
+    cleaned = [_clean_slide_text(x).strip() for x in items if x and _clean_slide_text(x).strip()]
     if not cleaned:
         return
     for idx, item in enumerate(cleaned):
@@ -845,131 +938,155 @@ def _set_speaker_notes(slide, notes_text: str) -> None:
 # Рендереры 9 типов слайдов
 # ---------------------------------------------------------------------------
 
+def _make_white_logo_stream(logo_path: Path) -> BytesIO:
+    """Сформировать в памяти чистый белый вариант прозрачного PNG-логотипа для тёмного фона #005AAA."""
+    with Image.open(logo_path) as im:
+        rgba = im.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        white.putalpha(alpha)
+        buf = BytesIO()
+        white.save(buf, format="PNG")
+        buf.seek(0)
+        return buf
+
+
 def _render_title_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    is_white = cfg.title_theme == "white"
-    layout = _find_layout(prs, LAYOUT_BLANK if is_white else LAYOUT_TITLE)
+    is_blue = cfg.title_theme == "blue"
+    layout = _find_layout(prs, LAYOUT_BLANK if is_blue else LAYOUT_TITLE)
     slide = prs.slides.add_slide(layout)
 
-    title_text = spec.title.strip() or cfg.title.strip() or ("Заголовок презентации" if cfg.language == "ru" else "Presentation Title")
-    subtitle_text = spec.subtitle.strip() or cfg.subtitle.strip()
-    date_text = cfg.date_text.strip()
+    raw_title = spec.title.strip() or cfg.title.strip() or (
+        "Заголовок презентации" if cfg.language == "ru" else "Presentation Title"
+    )
+    title_text = _clean_slide_text(raw_title)
+    subtitle_text = _clean_slide_text(spec.subtitle.strip() or cfg.subtitle.strip())
+    date_text = _clean_slide_text(cfg.date_text.strip())
 
     meta_lines: list[str] = []
     if cfg.author.strip():
-        meta_lines.append(cfg.author.strip())
+        meta_lines.append(_clean_slide_text(cfg.author.strip()))
     if cfg.supervisor.strip():
-        meta_lines.append(cfg.supervisor.strip())
+        meta_lines.append(_clean_slide_text(cfg.supervisor.strip()))
     if cfg.institute_code and cfg.institute_code in GUAP_INSTITUTES:
         meta_lines.append(GUAP_INSTITUTES[cfg.institute_code].display_name(cfg.language))
 
-    on_dark = not is_white
-    text_color = GUAP_WHITE if on_dark else GUAP_BLUE
-    sub_color = "#DCEEFF" if on_dark else GUAP_DARK_TEXT
-    meta_color = GUAP_WHITE if on_dark else GUAP_MUTED_TEXT
+    if is_blue:
+        # Чистая тёмно-синяя обложка на L14 с явной заливкой фона #005AAA и белыми логотипами
+        _set_slide_bg(slide, GUAP_BLUE)
+        # Аккуратные декоративные геометрические акценты в фирменной палитре
+        _add_accent_bar(slide, 0.0, 18.70, SLIDE_WIDTH_CM, 0.35, GUAP_DARK_BLUE)
+        _add_accent_bar(slide, 0.0, 18.58, 12.0, 0.12, GUAP_CYAN)
+        _add_accent_bar(slide, 33.42, 0.0, 0.45, 18.70, GUAP_CYAN)
 
-    # Логотип университета + логотип института (правильный вариант под фон!)
-    uni_logo = get_university_logo_path(language=cfg.language, on_dark=on_dark, with_descriptor=True)
-    if uni_logo.is_file():
-        if on_dark:
-            _add_picture_fit(slide, uni_logo, 1.53, 1.05, 5.4, 2.0, center_h=False, center_v=True)
-        else:
-            _add_picture_fit(slide, uni_logo, 1.53, 1.05, 11.8, 2.0, center_h=False, center_v=True)
+        uni_logo = get_university_logo_path(language=cfg.language, on_dark=True, with_descriptor=True)
+        if uni_logo.is_file():
+            _add_picture_fit(slide, uni_logo, 1.50, 1.05, 6.0, 2.0, center_h=False, center_v=True)
 
-    if cfg.institute_code and cfg.institute_code in GUAP_INSTITUTES:
-        inst_logo = GUAP_INSTITUTES[cfg.institute_code].logo_path(on_dark=on_dark)
-        if inst_logo.is_file():
-            _add_picture_fit(slide, inst_logo, 24.4, 1.15, 7.9, 1.85, center_h=True, center_v=True)
+        if cfg.institute_code and cfg.institute_code in GUAP_INSTITUTES:
+            inst_logo = GUAP_INSTITUTES[cfg.institute_code].logo_path(on_dark=False)
+            if inst_logo.is_file():
+                _add_picture_fit(
+                    slide, _make_white_logo_stream(inst_logo), 23.60, 1.15, 8.60, 1.85, center_h=True, center_v=True
+                )
 
-    if is_white:
-        # Фирменная градиентно-составная линейка (синий + фиолетовый + алый)
-        _add_accent_bar(slide, 1.53, 3.65, 19.5, 0.10, GUAP_BLUE)
-        _add_accent_bar(slide, 21.03, 3.65, 7.5, 0.10, GUAP_MAGENTA)
-        _add_accent_bar(slide, 28.53, 3.65, 3.8, 0.10, GUAP_RED)
-
-        title_pt = _fit_font_size([title_text], 27.0, 4.6, base_pt=38.0, min_pt=24.0, line_spacing=1.12)
+        title_pt = _fit_font_size([title_text], 26.0, 4.6, base_pt=36.0, min_pt=24.0, line_spacing=1.12)
         _add_textbox(
-            slide, 1.53, 5.15, 27.5, 4.6, title_text,
-            font_family=cfg.font_family, size_pt=title_pt, color_hex=text_color, bold=True, line_spacing=1.12,
+            slide, 1.50, 4.95, 26.0, 4.6, title_text,
+            font_family=cfg.font_family, size_pt=title_pt, color_hex=GUAP_WHITE, bold=True,
+            anchor=MSO_ANCHOR.BOTTOM, line_spacing=1.12,
         )
+        _add_accent_bar(slide, 1.50, 9.95, 4.2, 0.09, GUAP_CYAN)
         if subtitle_text:
+            sub_pt = _fit_font_size([subtitle_text], 23.5, 1.6, base_pt=19.0, min_pt=14.0, line_spacing=1.2)
             _add_textbox(
-                slide, 1.53, 10.1, 25.0, 1.8, subtitle_text,
-                font_family=cfg.font_family, size_pt=20.0, color_hex=sub_color, line_spacing=1.2,
+                slide, 1.50, 10.30, 23.5, 1.6, subtitle_text,
+                font_family=cfg.font_family, size_pt=sub_pt, color_hex="#DCEEFF", line_spacing=1.2,
             )
         if meta_lines:
             _add_textbox(
-                slide, 1.53, 12.9, 20.5, 3.6, "\n".join(meta_lines),
-                font_family=cfg.font_family, size_pt=15.0, color_hex=meta_color, line_spacing=1.35,
+                slide, 1.50, 12.60, 20.5, 3.6, "\n".join(meta_lines),
+                font_family=cfg.font_family, size_pt=15.0, color_hex=GUAP_WHITE, line_spacing=1.35,
             )
         if date_text:
             _add_textbox(
-                slide, 22.65, 16.55, 9.69, 1.0, date_text,
-                font_family=cfg.font_family, size_pt=15.0, color_hex=GUAP_BLUE,
+                slide, 22.65, 16.45, 9.70, 1.0, date_text,
+                font_family=cfg.font_family, size_pt=15.0, color_hex="#DCEEFF",
                 align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.BOTTOM,
             )
-    else:
-        ph_title = _get_placeholder(slide, 0)
-        if ph_title is not None:
-            ph_title.top = Cm(5.6)
-            ph_title.height = Cm(4.3)
-            ph_title.width = Cm(24.5)
-            tf = ph_title.text_frame
-            tf.word_wrap = True
-            tf.vertical_anchor = MSO_ANCHOR.BOTTOM
-            tf.clear()
-            p = tf.paragraphs[0]
-            title_pt = _fit_font_size([title_text], 24.5, 4.3, base_pt=36.0, min_pt=22.0, line_spacing=1.12)
-            r = p.add_run()
-            r.text = title_text
-            _set_run_font(r, cfg.font_family, title_pt, text_color, bold=True)
-        if subtitle_text:
-            _add_accent_bar(slide, 1.53, 10.35, 3.2, 0.08, GUAP_CYAN)
-            _add_textbox(
-                slide, 1.53, 10.65, 22.5, 1.65, subtitle_text,
-                font_family=cfg.font_family, size_pt=18.5, color_hex=sub_color, line_spacing=1.2,
-            )
-        ph_meta = _get_placeholder(slide, 10)
-        if ph_meta is not None:
-            ph_meta.top = Cm(12.75)
-            ph_meta.height = Cm(3.7)
-            ph_meta.width = Cm(20.0)
-            tf = ph_meta.text_frame
-            tf.word_wrap = True
-            tf.clear()
-            for idx, line in enumerate(meta_lines):
-                p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
-                p.space_after = Pt(4)
-                p.line_spacing = 1.2
-                r = p.add_run()
-                r.text = line
-                _set_run_font(r, cfg.font_family, 15.0, meta_color)
-        ph_date = _get_placeholder(slide, 12)
-        if ph_date is not None:
-            tf = ph_date.text_frame
-            tf.clear()
-            if date_text:
-                p = tf.paragraphs[0]
-                p.alignment = PP_ALIGN.RIGHT
-                r = p.add_run()
-                r.text = date_text
-                _set_run_font(r, cfg.font_family, 15.0, GUAP_WHITE)
+        return slide
 
+    # Фирменная белая обложка с дугами поверх нативного L01
+    # Очищаем встроенные плейсхолдеры L01, чтобы не осталось фантомного текста
+    for ph_idx in (0, 10, 12):
+        ph = _get_placeholder(slide, ph_idx)
+        if ph is not None:
+            ph.text_frame.clear()
+
+    # Цветной/синий логотип ГУАП/SUAI слева + синий логотип института строго в свободной белой зоне
+    uni_logo = get_university_logo_path(language=cfg.language, on_dark=False, with_descriptor=True)
+    if uni_logo.is_file():
+        _add_picture_fit(slide, uni_logo, 1.50, 0.95, 7.90, 1.60, center_h=False, center_v=True)
+
+    if cfg.institute_code and cfg.institute_code in GUAP_INSTITUTES:
+        inst_logo = GUAP_INSTITUTES[cfg.institute_code].logo_path(on_dark=False)
+        if inst_logo.is_file():
+            _add_picture_fit(slide, inst_logo, 10.00, 0.95, 8.00, 1.55, center_h=False, center_v=True)
+
+    # Тонкая фирменная линейка строго в левой белой зоне до дуг
+    _add_accent_bar(slide, 1.50, 3.20, 6.2, 0.085, GUAP_BLUE)
+    _add_accent_bar(slide, 7.70, 3.20, 2.4, 0.085, GUAP_MAGENTA)
+    _add_accent_bar(slide, 10.10, 3.20, 1.3, 0.085, GUAP_RED)
+
+    # Заголовок работы: тёмно-синий #005AAA, строго до правой малиновой дуги
+    title_pt = _fit_font_size([title_text], 19.5, 4.5, base_pt=34.0, min_pt=22.0, line_spacing=1.12)
+    _add_textbox(
+        slide, 1.50, 4.05, 19.5, 4.5, title_text,
+        font_family=cfg.font_family, size_pt=title_pt, color_hex=GUAP_BLUE, bold=True,
+        anchor=MSO_ANCHOR.MIDDLE, line_spacing=1.12,
+    )
+    if subtitle_text:
+        sub_pt = _fit_font_size([subtitle_text], 18.5, 1.45, base_pt=18.0, min_pt=13.5, line_spacing=1.2)
+        _add_textbox(
+            slide, 1.50, 8.85, 18.5, 1.45, subtitle_text,
+            font_family=cfg.font_family, size_pt=sub_pt, color_hex=GUAP_DARK_TEXT, line_spacing=1.2,
+        )
+    if meta_lines:
+        meta_pt = _fit_font_size(meta_lines, 18.2, 3.0, base_pt=14.5, min_pt=12.0, line_spacing=1.3)
+        _add_textbox(
+            slide, 1.50, 10.65, 18.2, 3.05, "\n".join(meta_lines),
+            font_family=cfg.font_family, size_pt=meta_pt, color_hex=GUAP_META_TEXT, line_spacing=1.32,
+        )
+    if date_text:
+        _add_textbox(
+            slide, 22.65, 16.45, 9.70, 1.0, date_text,
+            font_family=cfg.font_family, size_pt=14.5, color_hex=GUAP_BLUE, bold=False,
+            align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.BOTTOM,
+        )
     return slide
 
 
-def _render_goal_tasks_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK_WITH_TITLE))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
+def _render_goal_tasks_slide(
+    prs: Presentation,
+    spec: SlideSpec,
+    cfg: PresentationConfig,
+    *,
+    slide_num: int = 0,
+) -> object:
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
     default_title = "Цель и задачи" if cfg.language == "ru" else "Goal and Objectives"
-    _set_slide_title(slide, spec.title.strip() or default_title, cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+    _set_slide_title(slide, spec.title.strip() or default_title, cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
 
     goal_label = "ЦЕЛЬ РАБОТЫ" if cfg.language == "ru" else "GOAL"
     tasks_label = "ЗАДАЧИ" if cfg.language == "ru" else "OBJECTIVES"
 
     # Выделенный блок цели (левая синяя акцент-полоса + светлая плашка)
-    goal_box_h = 3.85
-    card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Cm(CONTENT_LEFT_CM), Cm(CONTENT_TOP_CM), Cm(CONTENT_WIDTH_CM), Cm(goal_box_h))
+    goal_box_h = 3.70
+    card = slide.shapes.add_shape(
+        MSO_SHAPE.RECTANGLE, Cm(CONTENT_LEFT_CM), Cm(CONTENT_TOP_CM), Cm(CONTENT_WIDTH_CM), Cm(goal_box_h)
+    )
     card.fill.solid()
     card.fill.fore_color.rgb = _rgb(GUAP_LIGHT_BG)
     card.line.color.rgb = _rgb(GUAP_BORDER)
@@ -978,13 +1095,13 @@ def _render_goal_tasks_slide(prs: Presentation, spec: SlideSpec, cfg: Presentati
     _add_accent_bar(slide, CONTENT_LEFT_CM + 0.28, CONTENT_TOP_CM, 0.08, goal_box_h, GUAP_CYAN)
 
     _add_textbox(
-        slide, CONTENT_LEFT_CM + 0.75, CONTENT_TOP_CM + 0.35, 12.0, 0.6, goal_label,
+        slide, CONTENT_LEFT_CM + 0.75, CONTENT_TOP_CM + 0.30, 12.0, 0.58, goal_label,
         font_family=cfg.font_family, size_pt=12.5, color_hex=GUAP_BLUE, bold=True,
     )
-    goal_text = spec.goal_text.strip() or spec.subtitle.strip()
-    goal_pt = _fit_font_size([goal_text], CONTENT_WIDTH_CM - 1.4, goal_box_h - 1.25, base_pt=19.0, min_pt=13.0)
+    goal_text = _clean_slide_text(spec.goal_text.strip() or spec.subtitle.strip())
+    goal_pt = _fit_font_size([goal_text], CONTENT_WIDTH_CM - 1.5, goal_box_h - 1.15, base_pt=18.5, min_pt=13.0)
     _add_textbox(
-        slide, CONTENT_LEFT_CM + 0.75, CONTENT_TOP_CM + 1.0, CONTENT_WIDTH_CM - 1.4, goal_box_h - 1.25, goal_text,
+        slide, CONTENT_LEFT_CM + 0.75, CONTENT_TOP_CM + 0.92, CONTENT_WIDTH_CM - 1.5, goal_box_h - 1.15, goal_text,
         font_family=cfg.font_family, size_pt=goal_pt, color_hex=GUAP_DARK_TEXT, bold=False,
         anchor=MSO_ANCHOR.MIDDLE, line_spacing=1.22,
     )
@@ -992,14 +1109,16 @@ def _render_goal_tasks_slide(prs: Presentation, spec: SlideSpec, cfg: Presentati
     # Блок задач
     tasks_top = CONTENT_TOP_CM + goal_box_h + 0.75
     _add_textbox(
-        slide, CONTENT_LEFT_CM, tasks_top, 12.0, 0.65, tasks_label,
+        slide, CONTENT_LEFT_CM, tasks_top, 12.0, 0.62, tasks_label,
         font_family=cfg.font_family, size_pt=12.5, color_hex=GUAP_BLUE, bold=True,
     )
-    items = spec.tasks if spec.tasks else spec.bullets
-    tasks_box_top = tasks_top + 0.7
+    items = [_clean_slide_text(x) for x in (spec.tasks if spec.tasks else spec.bullets) if _clean_slide_text(x)]
+    tasks_box_top = tasks_top + 0.68
     tasks_box_h = CONTENT_BOTTOM_CM - tasks_box_top
-    tb = slide.shapes.add_textbox(Cm(CONTENT_LEFT_CM), Cm(tasks_box_top), Cm(CONTENT_WIDTH_CM - 1.0), Cm(tasks_box_h))
-    pt = _fit_font_size(items, CONTENT_WIDTH_CM - 1.5, tasks_box_h, base_pt=18.0, min_pt=12.0, space_after_pt=10.0)
+    tb = slide.shapes.add_textbox(
+        Cm(CONTENT_LEFT_CM), Cm(tasks_box_top), Cm(CONTENT_WIDTH_CM - 1.0), Cm(tasks_box_h)
+    )
+    pt = _fit_font_size(items, CONTENT_WIDTH_CM - 1.5, tasks_box_h, base_pt=17.5, min_pt=12.5, space_after_pt=10.0)
     _fill_bullets_frame(
         tb.text_frame, items, font_family=cfg.font_family, size_pt=pt,
         space_after_pt=10.0, line_spacing=1.24, numbered=True,
@@ -1007,98 +1126,167 @@ def _render_goal_tasks_slide(prs: Presentation, spec: SlideSpec, cfg: Presentati
     return slide
 
 
-def _render_text_1col_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_TEXT_1COL))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
-    _set_slide_title(slide, spec.title.strip(), cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+def _render_text_1col_slide(
+    prs: Presentation,
+    spec: SlideSpec,
+    cfg: PresentationConfig,
+    *,
+    slide_num: int = 0,
+) -> object:
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
+    _set_slide_title(slide, spec.title.strip(), cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
 
-    # Правило ¾ ширины: используем нативный плейсхолдер L02 (w=20.81 см из 30.81 см)
-    ph = _get_placeholder(slide, 12)
-    items = spec.bullets if spec.bullets else ([spec.subtitle] if spec.subtitle.strip() else [])
-    if ph is not None:
-        ph.width = Cm(CONTENT_3Q_WIDTH_CM)
-        pt = _fit_font_size(items, ph.width.cm, ph.height.cm, base_pt=18.0, min_pt=12.0, space_after_pt=10.0)
-        _fill_bullets_frame(
-            ph.text_frame, items, font_family=cfg.font_family, size_pt=pt,
-            marker="–  ", space_after_pt=10.0, line_spacing=1.28,
-        )
+    # Явный textbox строго в рабочей зоне (правило ¾ ширины: 23.0 см из 30.85 см)
+    raw_items = spec.bullets if spec.bullets else ([spec.subtitle] if spec.subtitle.strip() else [])
+    items = [_clean_slide_text(x) for x in raw_items if _clean_slide_text(x)]
+    tb_top = 3.50
+    tb_h = 13.50
+    tb = slide.shapes.add_textbox(Cm(CONTENT_LEFT_CM), Cm(tb_top), Cm(CONTENT_3Q_WIDTH_CM), Cm(tb_h))
+    pt = _fit_font_size(items, CONTENT_3Q_WIDTH_CM, tb_h, base_pt=18.0, min_pt=13.5, space_after_pt=11.0)
+    # Ограничиваем ступени автокегля аккуратно 18 -> 16 -> 14 (или ниже если очень много текста)
+    if pt >= 17.5:
+        eff_pt = 18.0
+    elif pt >= 15.5:
+        eff_pt = 16.0
+    elif pt >= 13.5:
+        eff_pt = 14.0
+    else:
+        eff_pt = pt
+    _fill_bullets_frame(
+        tb.text_frame, items, font_family=cfg.font_family, size_pt=eff_pt,
+        marker="–  ", space_after_pt=11.0, line_spacing=1.28,
+    )
 
-    # Если передан subtitle и отдельные bullets — показываем аккуратный callout справа (не нарушая ¾ текста!)
-    if spec.subtitle.strip() and spec.bullets:
-        c_left = CONTENT_LEFT_CM + CONTENT_3Q_WIDTH_CM + 1.25
-        c_w = CONTENT_WIDTH_CM - CONTENT_3Q_WIDTH_CM - 1.25
-        card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Cm(c_left), Cm(3.73), Cm(c_w), Cm(6.5))
+    # Если передан subtitle и отдельные bullets — показываем аккуратный callout справа
+    subtitle_clean = _clean_slide_text(spec.subtitle.strip())
+    if subtitle_clean and spec.bullets:
+        c_left = CONTENT_LEFT_CM + CONTENT_3Q_WIDTH_CM + 0.90  # 25.40 см
+        c_w = CONTENT_RIGHT_CM - c_left  # 6.95 см
+        card = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Cm(c_left), Cm(tb_top), Cm(c_w), Cm(6.5))
         card.fill.solid()
         card.fill.fore_color.rgb = _rgb(GUAP_LIGHT_BG)
         card.line.color.rgb = _rgb(GUAP_BORDER)
         card.line.width = Pt(0.75)
-        _add_accent_bar(slide, c_left, 3.73, c_w, 0.14, GUAP_CYAN)
-        sub_pt = _fit_font_size([spec.subtitle], c_w - 0.8, 5.7, base_pt=15.0, min_pt=11.0)
+        _add_accent_bar(slide, c_left, tb_top, c_w, 0.14, GUAP_CYAN)
+        sub_pt = _fit_font_size([subtitle_clean], c_w - 0.75, 5.7, base_pt=14.5, min_pt=11.0)
         _add_textbox(
-            slide, c_left + 0.4, 4.15, c_w - 0.8, 5.7, spec.subtitle.strip(),
+            slide, c_left + 0.38, tb_top + 0.42, c_w - 0.76, 5.7, subtitle_clean,
             font_family=cfg.font_family, size_pt=sub_pt, color_hex=GUAP_DARK_BLUE,
             anchor=MSO_ANCHOR.MIDDLE, line_spacing=1.25,
         )
     return slide
 
 
-def _render_text_2col_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_TEXT_2COL))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
-    _set_slide_title(slide, spec.title.strip(), cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+def _render_text_2col_slide(
+    prs: Presentation,
+    spec: SlideSpec,
+    cfg: PresentationConfig,
+    *,
+    slide_num: int = 0,
+) -> object:
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
+    _set_slide_title(slide, spec.title.strip(), cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
 
-    left_ph = _get_placeholder(slide, 12)
-    right_ph = _get_placeholder(slide, 13)
-    col_w = 14.4
+    left_x = 1.50
+    right_x = 17.60
+    col_w = 14.60
+    col_top = 3.50
+    col_h = 13.50
+
+    left_h_txt = _clean_slide_text(spec.left_heading.strip())
+    right_h_txt = _clean_slide_text(spec.right_heading.strip())
     top_shift = 0.0
-    if spec.left_heading.strip() or spec.right_heading.strip():
+    if left_h_txt or right_h_txt:
         top_shift = 1.05
-        if spec.left_heading.strip():
+        if left_h_txt:
             _add_textbox(
-                slide, CONTENT_LEFT_CM, 3.62, col_w, 0.8, spec.left_heading.strip(),
+                slide, left_x, col_top, col_w, 0.78, left_h_txt,
                 font_family=cfg.font_family, size_pt=17.0, color_hex=GUAP_BLUE, bold=True,
+                anchor=MSO_ANCHOR.MIDDLE,
             )
-            _add_accent_bar(slide, CONTENT_LEFT_CM, 4.40, 3.4, 0.07, GUAP_CYAN)
-        if spec.right_heading.strip():
+            _add_accent_bar(slide, left_x, col_top + 0.88, 3.6, 0.07, GUAP_CYAN)
+        if right_h_txt:
             _add_textbox(
-                slide, 17.93, 3.62, col_w, 0.8, spec.right_heading.strip(),
+                slide, right_x, col_top, col_w, 0.78, right_h_txt,
                 font_family=cfg.font_family, size_pt=17.0, color_hex=GUAP_BLUE, bold=True,
+                anchor=MSO_ANCHOR.MIDDLE,
             )
-            _add_accent_bar(slide, 17.93, 4.40, 3.4, 0.07, GUAP_MAGENTA)
+            _add_accent_bar(slide, right_x, col_top + 0.88, 3.6, 0.07, GUAP_MAGENTA)
 
     # Тонкий вертикальный разделитель между колонками
-    _add_accent_bar(slide, 16.92, 3.73, 0.03, 13.6, GUAP_BORDER)
+    _add_accent_bar(slide, 16.85, 3.60, 0.035, 13.00, GUAP_BORDER)
 
-    body_top = 3.73 + top_shift
-    body_h = 14.0 - top_shift
-    left_items = spec.bullets
-    right_items = spec.right_bullets
+    # Отодвигаем также чуть ниже в text_2col
+    body_top = col_top + (1.15 if top_shift else 0.0)
+    body_h = col_h - (1.15 if top_shift else 0.0)
+    left_items = [_clean_slide_text(x) for x in spec.bullets if _clean_slide_text(x)]
+    right_items = [_clean_slide_text(x) for x in spec.right_bullets if _clean_slide_text(x)]
     shared_pt = min(
-        _fit_font_size(left_items, col_w, body_h, base_pt=17.5, min_pt=11.5, space_after_pt=8.0),
-        _fit_font_size(right_items, col_w, body_h, base_pt=17.5, min_pt=11.5, space_after_pt=8.0),
+        _fit_font_size(left_items, col_w, body_h, base_pt=17.5, min_pt=12.0, space_after_pt=9.0),
+        _fit_font_size(right_items, col_w, body_h, base_pt=17.5, min_pt=12.0, space_after_pt=9.0),
     )
 
-    if left_ph is not None:
-        left_ph.top = Cm(body_top)
-        left_ph.height = Cm(body_h)
-        _fill_bullets_frame(left_ph.text_frame, left_items, font_family=cfg.font_family, size_pt=shared_pt, marker="–  ", space_after_pt=8.0)
-    if right_ph is not None:
-        right_ph.top = Cm(body_top)
-        right_ph.height = Cm(body_h)
-        _fill_bullets_frame(right_ph.text_frame, right_items, font_family=cfg.font_family, size_pt=shared_pt, marker="–  ", space_after_pt=8.0)
+    tb_left = slide.shapes.add_textbox(Cm(left_x), Cm(body_top), Cm(col_w), Cm(body_h))
+    _fill_bullets_frame(
+        tb_left.text_frame, left_items, font_family=cfg.font_family, size_pt=shared_pt,
+        marker="–  ", space_after_pt=9.0,
+    )
+    tb_right = slide.shapes.add_textbox(Cm(right_x), Cm(body_top), Cm(col_w), Cm(body_h))
+    _fill_bullets_frame(
+        tb_right.text_frame, right_items, font_family=cfg.font_family, size_pt=shared_pt,
+        marker="–  ", space_after_pt=9.0,
+    )
     return slide
 
 
-def _render_table_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK_WITH_TITLE))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
-    _set_slide_title(slide, spec.title.strip(), cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+def _compute_smart_col_widths(headers: list[str], rows: list[list[str]], total_width_cm: float) -> list[float]:
+    """Умный расчёт ширин столбцов: учитывает и длину ячеек, и самое длинное неразрывное слово/имя метода."""
+    n_cols = len(headers)
+    if n_cols == 0:
+        return []
+    if n_cols == 1:
+        return [total_width_cm]
 
-    headers = list(spec.table_headers)
-    rows = [list(r) for r in spec.table_rows]
+    weights: list[float] = []
+    for c in range(n_cols):
+        cells = [headers[c]] + [r[c] for r in rows]
+        max_len = max((len(x) for x in cells), default=8)
+        max_tok = 0
+        for x in cells:
+            for tok in re.split(r"\s+", x or ""):
+                if len(tok) > max_tok:
+                    max_tok = len(tok)
+        # Приоритет длинным неразрывным токенам (например quickselect_by_price(k)), чтобы не ломались перед ')'
+        score = max(float(max_len) * 0.72, float(max_tok) * 1.25)
+        weights.append(max(8.0, min(52.0, score)))
+
+    min_share = 0.09 if n_cols <= 6 else 0.07
+    max_share = 0.48
+    total_w = sum(weights) or 1.0
+    shares = [max(min_share, min(max_share, w / total_w)) for w in weights]
+    s_sum = sum(shares) or 1.0
+    return [total_width_cm * (sh / s_sum) for sh in shares]
+
+
+def _render_table_slide(
+    prs: Presentation,
+    spec: SlideSpec,
+    cfg: PresentationConfig,
+    *,
+    slide_num: int = 0,
+) -> object:
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
+    title_clean = _clean_slide_text(spec.title.strip())
+    _set_slide_title(slide, title_clean, cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
+
+    headers = [_clean_slide_text(h) for h in spec.table_headers]
+    rows = [[_clean_slide_text(c) for c in r] for r in spec.table_rows]
     n_cols = max([len(headers)] + [len(r) for r in rows] + [1])
     if not headers:
         headers = [f"Колонка {i + 1}" if cfg.language == "ru" else f"Column {i + 1}" for i in range(n_cols)]
@@ -1107,25 +1295,19 @@ def _render_table_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationCon
     norm_rows = [r + [""] * (n_cols - len(r)) for r in rows]
     n_rows = 1 + len(norm_rows)
 
-    caption_h = 1.05 if spec.table_caption.strip() else 0.0
-    max_table_h = CONTENT_HEIGHT_CM - (caption_h + 0.35 if caption_h else 0.0)
-    # Авторасчёт высоты таблицы без чрезмерного растягивания при 2–4 строках
+    raw_caption = _clean_slide_text(spec.table_caption.strip())
+    show_caption = bool(raw_caption) and not _is_duplicate_caption(raw_caption, title_clean)
+    caption_h = 0.95 if show_caption else 0.0
+    max_table_h = CONTENT_HEIGHT_CM - (caption_h + 0.35 if show_caption else 0.0)
     desired_row_h = 1.35 if n_rows <= 6 else (1.05 if n_rows <= 10 else 0.85)
     table_h = min(max_table_h, max(3.2, n_rows * desired_row_h))
 
-    # Авторасчёт ширин столбцов пропорционально длине содержимого
-    col_weights: list[float] = []
-    for c in range(n_cols):
-        lens = [len(headers[c])] + [len(r[c]) for r in norm_rows]
-        col_weights.append(max(8.0, min(42.0, float(max(lens) if lens else 8))))
-    weight_sum = sum(col_weights)
-    col_widths = [CONTENT_WIDTH_CM * (w / weight_sum) for w in col_weights]
+    col_widths = _compute_smart_col_widths(headers, norm_rows, CONTENT_WIDTH_CM)
 
-    # Кегль по правилу брендбука 14±2 пт с мягким уменьшением для плотных таблиц
     if n_rows <= 6 and n_cols <= 5:
-        cell_pt = 14.5
+        cell_pt = 14.0
     elif n_rows <= 9 and n_cols <= 6:
-        cell_pt = 13.0
+        cell_pt = 12.5
     else:
         cell_pt = 11.0
 
@@ -1142,10 +1324,10 @@ def _render_table_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationCon
         cell.fill.solid()
         cell.fill.fore_color.rgb = _rgb(GUAP_BLUE)
         cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-        cell.margin_left = Cm(0.22)
-        cell.margin_right = Cm(0.22)
-        cell.margin_top = Cm(0.12)
-        cell.margin_bottom = Cm(0.12)
+        cell.margin_left = Cm(0.20)
+        cell.margin_right = Cm(0.20)
+        cell.margin_top = Cm(0.11)
+        cell.margin_bottom = Cm(0.11)
         _set_cell_borders(cell, GUAP_BLUE, width_emu=6350)
         tf = cell.text_frame
         tf.word_wrap = True
@@ -1163,8 +1345,8 @@ def _render_table_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationCon
             cell.fill.solid()
             cell.fill.fore_color.rgb = _rgb(bg_hex)
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            cell.margin_left = Cm(0.22)
-            cell.margin_right = Cm(0.22)
+            cell.margin_left = Cm(0.20)
+            cell.margin_right = Cm(0.20)
             cell.margin_top = Cm(0.10)
             cell.margin_bottom = Cm(0.10)
             _set_cell_borders(cell, GUAP_BORDER, width_emu=6350)
@@ -1176,11 +1358,11 @@ def _render_table_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationCon
             r.text = val
             _set_run_font(r, cfg.font_family, max(10.0, cell_pt - 0.5), GUAP_DARK_TEXT, bold=False)
 
-    if spec.table_caption.strip():
-        cap_top = CONTENT_TOP_CM + table_h + 0.35
+    if show_caption:
+        cap_top = min(CONTENT_BOTTOM_CM - caption_h, CONTENT_TOP_CM + table_h + 0.30)
         _add_textbox(
-            slide, CONTENT_LEFT_CM, cap_top, CONTENT_WIDTH_CM, caption_h, spec.table_caption.strip(),
-            font_family=cfg.font_family, size_pt=13.5, color_hex=GUAP_MUTED_TEXT, italic=True,
+            slide, CONTENT_LEFT_CM, cap_top, CONTENT_WIDTH_CM, caption_h, raw_caption,
+            font_family=cfg.font_family, size_pt=13.0, color_hex=GUAP_MUTED_TEXT, italic=True,
         )
     return slide
 
@@ -1190,56 +1372,67 @@ def _render_figure_slide(
     spec: SlideSpec,
     cfg: PresentationConfig,
     base_dir: Path | None,
+    *,
+    slide_num: int = 0,
 ) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK_WITH_TITLE))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
-    _set_slide_title(slide, spec.title.strip(), cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
+    title_clean = _clean_slide_text(spec.title.strip())
+    _set_slide_title(slide, title_clean, cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
 
-    has_bullets = bool([b for b in spec.bullets if b.strip()])
-    cap_h = 0.85 if spec.image_caption.strip() else 0.0
+    bullets_clean = [_clean_slide_text(b) for b in spec.bullets if _clean_slide_text(b)]
+    has_bullets = bool(bullets_clean)
+    raw_caption = _clean_slide_text(spec.image_caption.strip())
+    show_caption = bool(raw_caption) and not _is_duplicate_caption(raw_caption, title_clean)
+    cap_h = 0.80 if show_caption else 0.0
     ph_label = "Изображение / график" if cfg.language == "ru" else "Figure / Chart"
+    max_fig_area_h = 13.80  # 3.40 .. 17.20 см
 
     if has_bullets:
-        img_w = 19.2
-        img_h = CONTENT_HEIGHT_CM - (cap_h + 0.25 if cap_h else 0.0)
+        img_w = 19.20
+        img_h = max_fig_area_h - (cap_h + 0.20 if show_caption else 0.0)
         _place_slide_image(
             slide, spec, cfg,
             left_cm=CONTENT_LEFT_CM, top_cm=CONTENT_TOP_CM, width_cm=img_w, height_cm=img_h,
             default_round=cfg.round_image_corner, placeholder_label=ph_label, base_dir=base_dir,
         )
-        if spec.image_caption.strip():
+        if show_caption:
             _add_textbox(
-                slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + img_h + 0.18, img_w, cap_h,
-                spec.image_caption.strip(),
+                slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + img_h + 0.16, img_w, cap_h,
+                raw_caption,
                 font_family=cfg.font_family, size_pt=12.5, color_hex=GUAP_MUTED_TEXT,
                 italic=True, align=PP_ALIGN.CENTER,
             )
-        side_left = CONTENT_LEFT_CM + img_w + 1.0
-        side_w = CONTENT_WIDTH_CM - img_w - 1.0
-        if spec.right_heading.strip():
+        side_left = CONTENT_LEFT_CM + img_w + 1.00
+        side_w = CONTENT_WIDTH_CM - img_w - 1.00
+        r_head = _clean_slide_text(spec.right_heading.strip())
+        if r_head:
             _add_textbox(
-                slide, side_left, CONTENT_TOP_CM, side_w, 0.75, spec.right_heading.strip(),
+                slide, side_left, CONTENT_TOP_CM, side_w, 0.75, r_head,
                 font_family=cfg.font_family, size_pt=16.5, color_hex=GUAP_BLUE, bold=True,
             )
             b_top = CONTENT_TOP_CM + 0.85
         else:
-            b_top = CONTENT_TOP_CM + 0.2
+            b_top = CONTENT_TOP_CM + 0.20
         b_h = CONTENT_BOTTOM_CM - b_top
         tb = slide.shapes.add_textbox(Cm(side_left), Cm(b_top), Cm(side_w), Cm(b_h))
-        pt = _fit_font_size(spec.bullets, side_w, b_h, base_pt=16.5, min_pt=11.5, space_after_pt=8.0)
-        _fill_bullets_frame(tb.text_frame, spec.bullets, font_family=cfg.font_family, size_pt=pt, marker="–  ", space_after_pt=8.0)
+        pt = _fit_font_size(bullets_clean, side_w, b_h, base_pt=16.5, min_pt=11.5, space_after_pt=8.0)
+        _fill_bullets_frame(
+            tb.text_frame, bullets_clean, font_family=cfg.font_family, size_pt=pt,
+            marker="–  ", space_after_pt=8.0,
+        )
     else:
-        img_h = CONTENT_HEIGHT_CM - (cap_h + 0.25 if cap_h else 0.0)
+        img_h = max_fig_area_h - (cap_h + 0.20 if show_caption else 0.0)
         _place_slide_image(
             slide, spec, cfg,
             left_cm=CONTENT_LEFT_CM, top_cm=CONTENT_TOP_CM, width_cm=CONTENT_WIDTH_CM, height_cm=img_h,
             default_round=cfg.round_image_corner, placeholder_label=ph_label, base_dir=base_dir,
         )
-        if spec.image_caption.strip():
+        if show_caption:
             _add_textbox(
-                slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + img_h + 0.18, CONTENT_WIDTH_CM, cap_h,
-                spec.image_caption.strip(),
+                slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + img_h + 0.16, CONTENT_WIDTH_CM, cap_h,
+                raw_caption,
                 font_family=cfg.font_family, size_pt=13.0, color_hex=GUAP_MUTED_TEXT,
                 italic=True, align=PP_ALIGN.CENTER,
             )
@@ -1251,16 +1444,21 @@ def _render_diagram_slide(
     spec: SlideSpec,
     cfg: PresentationConfig,
     base_dir: Path | None,
+    *,
+    slide_num: int = 0,
 ) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK_WITH_TITLE))
-    max_title_w = 25.0 if cfg.language == "en" else 26.7
-    _set_slide_title(slide, spec.title.strip(), cfg.font_family, max_width_cm=max_title_w)
-    _decorate_content_chrome(slide, cfg)
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_WHITE)
+    title_clean = _clean_slide_text(spec.title.strip())
+    _set_slide_title(slide, title_clean, cfg.font_family)
+    _decorate_content_chrome(slide, cfg, slide_num=slide_num)
 
-    # Для схем (UML/ER/gost-flow) по умолчанию прямые углы (round_top_left=False по решению 4а)
-    footer_note = spec.image_caption.strip() or spec.subtitle.strip()
-    note_h = 0.9 if footer_note else 0.0
-    diag_h = CONTENT_HEIGHT_CM - (note_h + 0.25 if note_h else 0.0)
+    # Для схем (UML/ER/gost-flow) по умолчанию прямые углы
+    raw_note = _clean_slide_text(spec.image_caption.strip() or spec.subtitle.strip())
+    show_note = bool(raw_note) and not _is_duplicate_caption(raw_note, title_clean)
+    note_h = 0.85 if show_note else 0.0
+    max_diag_area_h = 13.80
+    diag_h = max_diag_area_h - (note_h + 0.20 if show_note else 0.0)
     ph_label = "Схема / блок-схема / UML / ER" if cfg.language == "ru" else "Diagram / Flowchart / UML / ER"
 
     _place_slide_image(
@@ -1268,100 +1466,108 @@ def _render_diagram_slide(
         left_cm=CONTENT_LEFT_CM, top_cm=CONTENT_TOP_CM, width_cm=CONTENT_WIDTH_CM, height_cm=diag_h,
         default_round=False, placeholder_label=ph_label, base_dir=base_dir,
     )
-    if footer_note:
+    if show_note:
         _add_textbox(
-            slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + diag_h + 0.2, CONTENT_WIDTH_CM, note_h,
-            footer_note,
-            font_family=cfg.font_family, size_pt=13.5, color_hex=GUAP_DARK_BLUE,
+            slide, CONTENT_LEFT_CM, CONTENT_TOP_CM + diag_h + 0.16, CONTENT_WIDTH_CM, note_h,
+            raw_note,
+            font_family=cfg.font_family, size_pt=13.0, color_hex=GUAP_DARK_BLUE,
             align=PP_ALIGN.CENTER,
         )
     return slide
 
 
 def _render_section_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
-    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_TITLE))
+    # Используем чистый L14 с явной заливкой #005AAA (без белого текста на белом L01!)
+    slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_BLANK))
+    _set_slide_bg(slide, GUAP_BLUE)
+    _add_accent_bar(slide, 0.0, 0.0, 0.45, SLIDE_HEIGHT_CM, GUAP_CYAN)
+    _add_accent_bar(slide, 0.0, 18.70, SLIDE_WIDTH_CM, 0.35, GUAP_DARK_BLUE)
+
     uni_logo = get_university_logo_path(language=cfg.language, on_dark=True, with_descriptor=False)
     if uni_logo.is_file():
-        _add_picture_fit(slide, uni_logo, 1.53, 1.05, 4.2, 1.5, center_h=False, center_v=True)
+        _add_picture_fit(slide, uni_logo, 1.50, 1.05, 4.4, 1.55, center_h=False, center_v=True)
 
-    # Скрываем нижние плейсхолдеры даты/исполнителя — разделитель минималистичен
-    for idx in (10, 12):
-        ph = _get_placeholder(slide, idx)
-        if ph is not None:
-            ph.text_frame.clear()
-
-    if spec.subtitle.strip():
+    sub_clean = _clean_slide_text(spec.subtitle.strip())
+    if sub_clean:
         _add_textbox(
-            slide, 1.53, 6.2, 22.0, 1.0, spec.subtitle.strip().upper(),
+            slide, 1.50, 6.20, 24.0, 1.0, sub_clean.upper(),
             font_family=cfg.font_family, size_pt=14.0, color_hex=GUAP_CYAN, bold=True,
         )
-    _add_accent_bar(slide, 1.53, 7.25, 3.6, 0.10, GUAP_CYAN)
+    _add_accent_bar(slide, 1.50, 7.25, 3.8, 0.10, GUAP_CYAN)
 
-    ph_title = _get_placeholder(slide, 0)
-    if ph_title is not None:
-        ph_title.top = Cm(7.65)
-        ph_title.height = Cm(4.2)
-        ph_title.width = Cm(25.5)
-        tf = ph_title.text_frame
-        tf.word_wrap = True
-        tf.vertical_anchor = MSO_ANCHOR.TOP
-        tf.clear()
-        p = tf.paragraphs[0]
-        pt = _fit_font_size([spec.title], 25.5, 4.2, base_pt=38.0, min_pt=24.0, line_spacing=1.12)
-        r = p.add_run()
-        r.text = spec.title.strip()
-        _set_run_font(r, cfg.font_family, pt, GUAP_WHITE, bold=True)
+    title_clean = _clean_slide_text(spec.title.strip())
+    pt = _fit_font_size([title_clean], 26.0, 4.4, base_pt=38.0, min_pt=24.0, line_spacing=1.12)
+    _add_textbox(
+        slide, 1.50, 7.65, 26.0, 4.4, title_clean,
+        font_family=cfg.font_family, size_pt=pt, color_hex=GUAP_WHITE, bold=True, line_spacing=1.12,
+    )
     return slide
 
 
 def _render_closing_slide(prs: Presentation, spec: SlideSpec, cfg: PresentationConfig) -> object:
+    # Нативный L13: БЕЛЫЙ фон, дуги снизу-слева и QR-код https://guap.ru справа!
     slide = prs.slides.add_slide(_find_layout(prs, LAYOUT_CLOSING_CONTACTS))
 
-    # Динамический белый логотип ГУАП/SUAI + логотип института
-    uni_logo = get_university_logo_path(language=cfg.language, on_dark=True, with_descriptor=False)
+    # Цветной логотип ГУАП/SUAI и синий логотип института строго в верхней центральной белой зоне
+    # (правее малиновой дуги x≈5.0 см и левее QR-кода x≈28.8 см — ноль наложений!)
+    uni_logo = get_university_logo_path(language=cfg.language, on_dark=False, with_descriptor=False)
     if uni_logo.is_file():
-        _add_picture_fit(slide, uni_logo, 1.53, 1.15, 4.4, 1.55, center_h=False, center_v=True)
+        if cfg.language == "en":
+            _add_picture_fit(slide, uni_logo, 6.20, 0.98, 4.90, 1.35, center_h=False, center_v=True)
+        else:
+            _add_picture_fit(slide, uni_logo, 6.30, 0.98, 4.10, 1.35, center_h=False, center_v=True)
 
     if cfg.institute_code and cfg.institute_code in GUAP_INSTITUTES:
-        inst_logo = GUAP_INSTITUTES[cfg.institute_code].logo_path(on_dark=True)
+        inst_logo = GUAP_INSTITUTES[cfg.institute_code].logo_path(on_dark=False)
         if inst_logo.is_file():
-            _add_picture_fit(slide, inst_logo, 1.53, 14.95, 7.8, 1.85, center_h=False, center_v=True)
+            _add_picture_fit(slide, inst_logo, 11.70, 0.95, 8.60, 1.55, center_h=False, center_v=True)
 
+    # Заголовок «Спасибо за внимание!» и подзаголовок строго в свободной белой зоне (ниже QR и правее дуг)
     default_thanks = "Спасибо за внимание!" if cfg.language == "ru" else "Thank you for your attention!"
-    heading = spec.title.strip() or default_thanks
-    h_pt = _fit_font_size([heading], 15.2, 4.2, base_pt=36.0, min_pt=24.0, line_spacing=1.12)
+    heading = _clean_slide_text(spec.title.strip() or default_thanks)
+    h_pt = _fit_font_size([heading], 19.2, 2.1, base_pt=31.0, min_pt=24.0, line_spacing=1.12)
     _add_textbox(
-        slide, 1.53, 6.9, 15.2, 4.2, heading,
-        font_family=cfg.font_family, size_pt=h_pt, color_hex=GUAP_WHITE, bold=True, line_spacing=1.12,
+        slide, 13.10, 6.75, 19.25, 2.05, heading,
+        font_family=cfg.font_family, size_pt=h_pt, color_hex=GUAP_BLUE, bold=True,
+        align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.BOTTOM, line_spacing=1.12,
     )
-    if spec.subtitle.strip():
+    sub_clean = _clean_slide_text(spec.subtitle.strip())
+    if sub_clean:
         _add_textbox(
-            slide, 1.53, 11.15, 15.0, 2.0, spec.subtitle.strip(),
-            font_family=cfg.font_family, size_pt=16.0, color_hex="#DCEEFF", line_spacing=1.25,
+            slide, 14.00, 8.95, 18.35, 0.95, sub_clean,
+            font_family=cfg.font_family, size_pt=16.5, color_hex=GUAP_DARK_TEXT,
+            align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.TOP, line_spacing=1.2,
         )
 
-    # Контакты в нативном плейсхолдере idx=10 макета L13 (x=17.93, y=9.10, w=14.40, h=5.55)
+    # Контакты докладчика в нативном плейсхолдере idx=10 макета L13 (тёмный читаемый текст!)
     ph_contacts = _get_placeholder(slide, 10)
-    contact_lines = [c.strip() for c in spec.contacts if c and c.strip()]
+    contact_lines = [_clean_slide_text(c) for c in spec.contacts if _clean_slide_text(c)]
     if not contact_lines:
-        contact_lines = [x for x in (cfg.author.strip(), cfg.supervisor.strip()) if x]
+        contact_lines = [_clean_slide_text(x) for x in (cfg.author.strip(), cfg.supervisor.strip()) if _clean_slide_text(x)]
     if ph_contacts is not None:
+        ph_contacts.left = Cm(17.50)
+        ph_contacts.top = Cm(10.35)
+        ph_contacts.width = Cm(14.85)
+        ph_contacts.height = Cm(5.40)
         tf = ph_contacts.text_frame
         tf.word_wrap = True
+        tf.vertical_anchor = MSO_ANCHOR.TOP
         tf.clear()
         hdr = "Контакты" if cfg.language == "ru" else "Contacts"
         p0 = tf.paragraphs[0]
-        p0.space_after = Pt(8)
+        p0.alignment = PP_ALIGN.RIGHT
+        p0.space_after = Pt(6)
         r0 = p0.add_run()
         r0.text = hdr
-        _set_run_font(r0, cfg.font_family, 18.0, GUAP_CYAN, bold=True)
+        _set_run_font(r0, cfg.font_family, 16.5, GUAP_BLUE, bold=True)
         for line in contact_lines:
             p = tf.add_paragraph()
-            p.space_after = Pt(5)
+            p.alignment = PP_ALIGN.RIGHT
+            p.space_after = Pt(4)
             p.line_spacing = 1.22
             r = p.add_run()
             r.text = line
-            _set_run_font(r, cfg.font_family, 15.0, GUAP_WHITE)
+            _set_run_font(r, cfg.font_family, 14.0, GUAP_DARK_TEXT)
     return slide
 
 
@@ -1383,26 +1589,26 @@ def build_presentation(
 
     prs = Presentation(str(tpl))
     cfg = spec.config
-    prs.core_properties.title = cfg.title or "GUAP Presentation"
-    prs.core_properties.author = cfg.author or "GUAP"
-    prs.core_properties.subject = cfg.subtitle or ""
+    prs.core_properties.title = _clean_slide_text(cfg.title) or "GUAP Presentation"
+    prs.core_properties.author = _clean_slide_text(cfg.author) or "GUAP"
+    prs.core_properties.subject = _clean_slide_text(cfg.subtitle) or ""
 
-    for s_spec in spec.slides:
+    for idx, s_spec in enumerate(spec.slides, start=1):
         kind = s_spec.kind
         if kind == "title":
             slide = _render_title_slide(prs, s_spec, cfg)
         elif kind == "goal_tasks":
-            slide = _render_goal_tasks_slide(prs, s_spec, cfg)
+            slide = _render_goal_tasks_slide(prs, s_spec, cfg, slide_num=idx)
         elif kind == "text_1col":
-            slide = _render_text_1col_slide(prs, s_spec, cfg)
+            slide = _render_text_1col_slide(prs, s_spec, cfg, slide_num=idx)
         elif kind == "text_2col":
-            slide = _render_text_2col_slide(prs, s_spec, cfg)
+            slide = _render_text_2col_slide(prs, s_spec, cfg, slide_num=idx)
         elif kind == "table":
-            slide = _render_table_slide(prs, s_spec, cfg)
+            slide = _render_table_slide(prs, s_spec, cfg, slide_num=idx)
         elif kind == "figure":
-            slide = _render_figure_slide(prs, s_spec, cfg, base_dir)
+            slide = _render_figure_slide(prs, s_spec, cfg, base_dir, slide_num=idx)
         elif kind == "diagram":
-            slide = _render_diagram_slide(prs, s_spec, cfg, base_dir)
+            slide = _render_diagram_slide(prs, s_spec, cfg, base_dir, slide_num=idx)
         elif kind == "section":
             slide = _render_section_slide(prs, s_spec, cfg)
         elif kind == "closing":
@@ -1423,7 +1629,7 @@ def build_sample_presentation_spec(
     language: str = "ru",
     institute_code: str = "i04",
     font_family: str = "Arial",
-    title_theme: str = "blue",
+    title_theme: str = "white",
     round_image_corner: bool = True,
     image_path: str = "",
 ) -> PresentationSpec:

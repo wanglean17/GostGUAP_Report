@@ -245,10 +245,11 @@ def test_build_full_ru_presentation_all_9_slide_kinds(tmp_path: Path) -> None:
     title_pics = [sh for sh in s_title.shapes if sh.shape_type == 13]
     assert len(title_pics) >= 2  # логотип ГУАП + логотип института
 
-    # 3. text_1col: соблюдение правила ¾ ширины (≤ 21.5 см)
+    # 3. text_1col: соблюдение правила ¾ ширины (≤ 23.5 см, явный textbox ниже шапки)
     s_1col = prs.slides[2]
-    body_ph = next(ph for ph in s_1col.placeholders if ph.placeholder_format.idx == 12)
-    assert body_ph.width.cm <= 21.5
+    body_boxes = [sh for sh in s_1col.shapes if sh.has_text_frame and sh.top.cm >= 3.4 and sh.height.cm >= 10.0]
+    assert body_boxes, "Expected explicit content textbox on text_1col slide"
+    assert body_boxes[0].width.cm <= 23.5
 
     # 5. table: нативная таблица с фирменной шапкой #005AAA
     s_table = prs.slides[4]

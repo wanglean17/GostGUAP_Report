@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import threading
 from typing import Mapping, Sequence
@@ -73,6 +74,7 @@ from core.blank_generator import export_companion_blanks
 from core.cross_refs import get_block_anchor_id
 from core.doc_types import (
     get_doc_type_spec,
+    is_presentation_doc_type,
     list_doc_types,
     parse_extra_meta,
     suggest_output_filename,
@@ -1374,6 +1376,9 @@ class MainWindow(QMainWindow):
             if hasattr(self, "options_widget")
             else "",
             report_options_provider=self.get_report_options,
+            assets_provider=lambda: self.assets_panel.get_assets()
+            if hasattr(self, "assets_panel")
+            else {},
         )
         self.prompt_tab.sync_requested.connect(self._sync_prompt_from_title)
         self.prompt_tab.pdf_extract_requested.connect(self.open_pdf_extractor_dialog)
@@ -1383,6 +1388,9 @@ class MainWindow(QMainWindow):
             self._on_ai_draft_replace_section_requested
         )
         self.prompt_tab.starter_apply_requested.connect(self._on_starter_apply_requested)
+        self.prompt_tab.presentation_slides_apply_requested.connect(
+            self._on_presentation_slides_apply_requested
+        )
         self.prompt_tab.work_type_changed.connect(self._on_external_work_type_changed)
         return self.prompt_tab
 
@@ -1469,6 +1477,35 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "build_vkr_bundle_btn"):
             self.build_vkr_bundle_btn.setVisible(spec.is_vkr)
+
+        is_pres = spec.output_format == "pptx"
+        if hasattr(self, "build_docx_btn"):
+            self.build_docx_btn.setText(
+                "Собрать презентацию (.pptx)" if is_pres else "Сформировать отчёт .docx"
+            )
+        if hasattr(self, "open_docx_btn"):
+            self.open_docx_btn.setText("Открыть .pptx" if is_pres else "Открыть готовый файл")
+            has_target = (
+                self._last_pptx_path is not None and self._last_pptx_path.exists()
+                if is_pres
+                else self._last_docx_path is not None and self._last_docx_path.exists()
+            )
+            self.open_docx_btn.setEnabled(has_target)
+        if hasattr(self, "open_folder_btn"):
+            has_target_dir = (
+                self._last_pptx_path is not None and self._last_pptx_path.parent.exists()
+                if is_pres
+                else self._last_docx_path is not None and self._last_docx_path.parent.exists()
+            )
+            self.open_folder_btn.setEnabled(has_target_dir)
+        if hasattr(self, "open_presentation_btn"):
+            self.open_presentation_btn.setText(
+                "Открыть визуальный редактор слайдов..." if is_pres else "Презентация (.pptx)..."
+            )
+        if is_pres and hasattr(self, "title_form") and isinstance(self._presentation_spec, dict):
+            cfg_dict = self._presentation_spec.get("config")
+            if isinstance(cfg_dict, dict):
+                self.title_form.set_presentation_settings(cfg_dict)
 
         if prev_type != spec.id and hasattr(self, "build_result_label"):
             self.build_result_label.clear()
@@ -1701,7 +1738,92 @@ class MainWindow(QMainWindow):
 
     def _on_pptx_exported(self, path: Path) -> None:
         self._last_pptx_path = path
+        if is_presentation_doc_type(self._doc_type):
+            if hasattr(self, "open_docx_btn"):
+                self.open_docx_btn.setEnabled(path.exists())
+            if hasattr(self, "open_folder_btn"):
+                self.open_folder_btn.setEnabled(path.parent.exists())
         self.statusBar().showMessage(f"Презентация сохранена: {path.name}", 6000)
+
+    def _on_presentation_slides_apply_requested(self, md_slides: str) -> None:
+        """Принять ответ ИИ в Markdown-формате слайдов из вкладки 5."""
+        from core.pptx_markdown import parse_presentation_markdown
+
+        cleaned = (md_slides or "").strip()
+        if not cleaned:
+            return
+        if not is_presentation_doc_type(self._doc_type):
+            self.set_doc_type("presentation", auto_apply_profile=False)
+        self.markdown_edit.setPlainText(cleaned)
+        base_dir = self._project_path.parent if self._project_path else None
+        spec = parse_presentation_markdown(
+            cleaned,
+            assets=self.assets_panel.get_assets() if hasattr(self, "assets_panel") else None,
+            base_dir=base_dir,
+            title_data=self.title_form.get_title_data() if hasattr(self, "title_form") else None,
+        )
+        if hasattr(self, "title_form"):
+            ps = self.title_form.get_presentation_settings()
+            if ps:
+                spec.config.institute_code = str(ps.get("institute_code", spec.config.institute_code) or "")
+                spec.config.language = str(ps.get("language", spec.config.language) or "ru")
+                spec.config.font_family = str(ps.get("font_family", spec.config.font_family) or "Arial")
+                spec.config.title_theme = str(ps.get("title_theme", spec.config.title_theme) or "white")
+                spec.config.round_image_corner = bool(ps.get("round_image_corner", True))
+        spec.validate()
+        self._presentation_spec = spec.to_dict()
+        self._mark_dirty()
+        self.tabs.setCurrentIndex(1)
+        self.statusBar().showMessage(
+            f"Загружено слайдов из ответа ИИ: {len(spec.slides)}", 6000
+        )
+
+    def _build_presentation_from_tab4(self) -> Path | None:
+        """Собрать презентацию ГУАП (.pptx) напрямую с вкладки 4 (когда doc_type='presentation')."""
+        from core.pptx_builder import PresentationBuildError, build_presentation
+        from core.pptx_extractor import suggest_presentation_filename
+        from core.pptx_markdown import parse_presentation_markdown
+
+        td = self.title_form.get_title_data()
+        suggested = suggest_presentation_filename(td)
+        default_dir = (
+            self._last_pptx_path.parent
+            if self._last_pptx_path is not None and self._last_pptx_path.parent.is_dir()
+            else (self._project_path.parent if self._project_path else Path.cwd())
+        )
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить презентацию ГУАП (.pptx)",
+            str(default_dir / suggested),
+            "PowerPoint (*.pptx)",
+        )
+        if not out_path:
+            return None
+        base_dir = self._project_path.parent if self._project_path else None
+        spec = parse_presentation_markdown(
+            self.markdown_edit.toPlainText(),
+            assets=self.assets_panel.get_assets(),
+            base_dir=base_dir,
+            title_data=td,
+        )
+        ps = self.title_form.get_presentation_settings()
+        if ps:
+            spec.config.institute_code = str(ps.get("institute_code", spec.config.institute_code) or "")
+            spec.config.language = str(ps.get("language", spec.config.language) or "ru")
+            spec.config.font_family = str(ps.get("font_family", spec.config.font_family) or "Arial")
+            spec.config.title_theme = str(ps.get("title_theme", spec.config.title_theme) or "white")
+            spec.config.round_image_corner = bool(ps.get("round_image_corner", True))
+        try:
+            saved = build_presentation(spec, out_path, base_dir=base_dir)
+        except (PresentationBuildError, OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Сборка презентации (.pptx)", str(exc))
+            return None
+        self._presentation_spec = spec.to_dict()
+        self._on_pptx_exported(saved)
+        if hasattr(self, "build_result_label"):
+            self.build_result_label.setText(f"Презентация готова: {saved.name} ({len(spec.slides)} сл.)")
+            self.build_result_label.setVisible(True)
+        return saved
 
     def _build_pptx_for_submission(self) -> Path | None:
         """Автоматически собрать .pptx для включения в ZIP сдачи, если файл ещё не готов."""
@@ -2897,6 +3019,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_build_docx(self) -> None:
+        if is_presentation_doc_type(self._doc_type):
+            self._build_presentation_from_tab4()
+            return
         self.ensure_markdown_parsed()
         if self._parse_result is None:
             QMessageBox.warning(
@@ -3340,12 +3465,28 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"PDF сохранён: {Path(target_path).name}", 5000)
 
     def _open_last_docx(self) -> None:
-        if self._last_docx_path and self._last_docx_path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_docx_path)))
+        target = (
+            self._last_pptx_path
+            if is_presentation_doc_type(self._doc_type) and self._last_pptx_path is not None
+            else self._last_docx_path
+        )
+        if target and target.exists():
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                try:
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+                    return
+                except OSError:
+                    pass
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _open_last_folder(self) -> None:
-        if self._last_docx_path and self._last_docx_path.parent.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._last_docx_path.parent)))
+        target = (
+            self._last_pptx_path
+            if is_presentation_doc_type(self._doc_type) and self._last_pptx_path is not None
+            else self._last_docx_path
+        )
+        if target and target.parent.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
 
     # ------------------------------------------------------------------
     # Проекты .gostrep и отдельное окно титульника

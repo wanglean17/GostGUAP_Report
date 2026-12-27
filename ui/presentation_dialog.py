@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import sys
 from typing import Any, Callable, Iterable, Mapping
 
-from PySide6.QtCore import QRectF, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QRectF, QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -55,7 +57,11 @@ from core.doc_types import DocExtraMeta, parse_extra_meta
 from core.models import TitleData
 from core.pptx_builder import (
     GUAP_BLUE,
+    GUAP_CYAN,
     GUAP_DARK_BLUE,
+    GUAP_DARK_TEXT,
+    GUAP_MAGENTA,
+    GUAP_RED,
     GUAP_WHITE,
     PresentationBuildError,
     PresentationConfig,
@@ -70,6 +76,7 @@ from core.pptx_extractor import (
     spec_from_project_or_extract,
     suggest_presentation_filename,
 )
+from core.pptx_markdown import parse_presentation_markdown
 from ui.theme import set_badge_style, theme_colors
 
 _KIND_LABELS: dict[str, str] = {
@@ -146,16 +153,24 @@ class SlideBlueprintPreview(QWidget):
         card = QRectF(x0, y0, w, h)
 
         slide = self._slide
-        is_dark_cover = (
+        is_blue_cover = (
             slide is not None
             and slide.kind == "title"
             and self._config.title_theme == "blue"
         )
+        is_white_arcs_cover = (
+            slide is not None
+            and slide.kind == "title"
+            and self._config.title_theme != "blue"
+        )
+        is_section = slide is not None and slide.kind == "section"
         is_closing = slide is not None and slide.kind == "closing"
-        bg_hex = GUAP_BLUE if (is_dark_cover or is_closing) else colors["bg_card"]
-        fg_hex = GUAP_WHITE if (is_dark_cover or is_closing) else colors["text_primary"]
-        accent_hex = "#7DD3FC" if (is_dark_cover or is_closing) else colors["accent"]
-        box_hex = "#1E4B85" if (is_dark_cover or is_closing) else colors["bg_input"]
+        is_dark_slide = is_blue_cover or is_section
+
+        bg_hex = GUAP_BLUE if is_dark_slide else (GUAP_WHITE if (is_white_arcs_cover or is_closing) else colors["bg_card"])
+        fg_hex = GUAP_WHITE if is_dark_slide else (GUAP_BLUE if (is_white_arcs_cover or is_closing) else colors["text_primary"])
+        accent_hex = "#7DD3FC" if is_dark_slide else GUAP_BLUE
+        box_hex = "#1E4B85" if is_dark_slide else colors["bg_input"]
         border_hex = colors["border_card"]
 
         painter.setPen(QPen(QColor(border_hex), 1.2))
@@ -167,11 +182,54 @@ class SlideBlueprintPreview(QWidget):
             painter.drawText(card, Qt.AlignmentFlag.AlignCenter, "Выберите слайд")
             return
 
-        # Мини-логотип в правом верхнем углу (кроме closing)
-        logo_rect = QRectF(x0 + w - 34, y0 + 7, 26, 9)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(GUAP_WHITE if (is_dark_cover or is_closing) else GUAP_DARK_BLUE))
-        painter.drawRoundedRect(logo_rect, 2, 2)
+        # Симуляция фирменных дуг на белой обложке L01 и финальном слайде L13
+        if is_white_arcs_cover:
+            painter.save()
+            painter.setClipRect(card)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            arc_m = QPainterPath()
+            arc_m.moveTo(x0 + w * 0.25, y0 + h * 1.05)
+            arc_m.quadTo(x0 + w * 0.68, y0 + h * 0.72, x0 + w * 0.90, y0 - h * 0.05)
+            painter.setPen(QPen(QColor(GUAP_MAGENTA), 3.0))
+            painter.drawPath(arc_m)
+            arc_b = QPainterPath()
+            arc_b.moveTo(x0 - w * 0.05, y0 + h * 0.80)
+            arc_b.quadTo(x0 + w * 0.55, y0 + h * 0.88, x0 + w * 1.05, y0 + h * 0.48)
+            painter.setPen(QPen(QColor(GUAP_CYAN), 2.8))
+            painter.drawPath(arc_b)
+            painter.restore()
+        elif is_closing:
+            painter.save()
+            painter.setClipRect(card)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            arc_m = QPainterPath()
+            arc_m.moveTo(x0 + w * 0.10, y0 - h * 0.05)
+            arc_m.quadTo(x0 + w * 0.32, y0 + h * 0.72, x0 + w * 0.74, y0 + h * 1.05)
+            painter.setPen(QPen(QColor(GUAP_MAGENTA), 3.0))
+            painter.drawPath(arc_m)
+            arc_b = QPainterPath()
+            arc_b.moveTo(x0 - w * 0.05, y0 + h * 0.50)
+            arc_b.quadTo(x0 + w * 0.45, y0 + h * 0.88, x0 + w * 1.05, y0 + h * 0.80)
+            painter.setPen(QPen(QColor(GUAP_CYAN), 2.8))
+            painter.drawPath(arc_b)
+            # Мини QR-код в правом верхнем углу L13
+            qr_r = QRectF(x0 + w - 26, y0 + 12, 16, 16)
+            painter.setPen(QPen(QColor(GUAP_MAGENTA), 1.0))
+            painter.setBrush(QColor("#F1F5F9"))
+            painter.drawRect(qr_r)
+            painter.restore()
+
+        # Мини-логотип
+        if not is_closing:
+            logo_rect = QRectF(x0 + 10 if is_white_arcs_cover else x0 + w - 34, y0 + 7, 26, 9)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(GUAP_WHITE if is_dark_slide else GUAP_DARK_BLUE))
+            painter.drawRoundedRect(logo_rect, 2, 2)
+        else:
+            logo_rect = QRectF(x0 + w * 0.24, y0 + 7, 22, 8)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(GUAP_DARK_BLUE))
+            painter.drawRoundedRect(logo_rect, 2, 2)
 
         # Заголовочная полоса
         painter.setPen(QColor(fg_hex))
@@ -186,31 +244,49 @@ class SlideBlueprintPreview(QWidget):
         inner_w = w - 20
 
         if kind == "title":
-            painter.drawText(QRectF(inner_x, y0 + h * 0.34, inner_w, h * 0.25), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_txt)
-            painter.setPen(QColor(accent_hex))
-            painter.setBrush(QColor(accent_hex))
-            painter.drawRect(QRectF(inner_x, y0 + h * 0.62, inner_w * 0.45, 2.5))
+            t_w = inner_w * 0.62 if is_white_arcs_cover else inner_w * 0.85
+            painter.drawText(
+                QRectF(inner_x, y0 + h * 0.26, t_w, h * 0.26),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_txt,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(GUAP_BLUE if is_white_arcs_cover else GUAP_CYAN))
+            painter.drawRect(QRectF(inner_x, y0 + h * 0.20, t_w * 0.35, 2.5))
+            if is_white_arcs_cover:
+                painter.setBrush(QColor(GUAP_RED))
+                painter.drawRect(QRectF(inner_x + t_w * 0.35, y0 + h * 0.20, t_w * 0.10, 2.5))
             f_sub = QFont(self.font())
             f_sub.setPointSize(max(6, int(h * 0.042)))
             painter.setFont(f_sub)
-            painter.setPen(QColor(fg_hex))
-            painter.drawText(QRectF(inner_x, y0 + h * 0.68, inner_w, h * 0.22), Qt.AlignmentFlag.AlignLeft, (self._config.author or "Автор")[:40])
+            painter.setPen(QColor(GUAP_DARK_TEXT if is_white_arcs_cover else GUAP_WHITE))
+            painter.drawText(QRectF(inner_x, y0 + h * 0.56, t_w, h * 0.18), Qt.AlignmentFlag.AlignLeft, (self._config.author or "Автор")[:36])
             return
 
         if kind == "section":
-            painter.setPen(QColor(accent_hex))
-            painter.setBrush(QColor(accent_hex))
-            painter.drawRect(QRectF(x0, y0, 6, h))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(GUAP_CYAN))
+            painter.drawRect(QRectF(x0, y0, 5, h))
             painter.setPen(QColor(fg_hex))
             painter.drawText(QRectF(inner_x + 6, y0 + h * 0.38, inner_w - 8, h * 0.26), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_txt)
             return
 
         if kind == "closing":
-            painter.drawText(QRectF(inner_x, y0 + h * 0.28, inner_w, h * 0.24), Qt.AlignmentFlag.AlignCenter, title_txt)
+            painter.setPen(QColor(GUAP_BLUE))
+            painter.drawText(
+                QRectF(inner_x + inner_w * 0.30, y0 + h * 0.38, inner_w * 0.68, h * 0.18),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                title_txt,
+            )
             f_sub = QFont(self.font())
             f_sub.setPointSize(max(6, int(h * 0.042)))
             painter.setFont(f_sub)
-            painter.drawText(QRectF(inner_x, y0 + h * 0.56, inner_w, h * 0.28), Qt.AlignmentFlag.AlignCenter, " · ".join(slide.contacts[:2]) or "Контакты")
+            painter.setPen(QColor(GUAP_DARK_TEXT))
+            painter.drawText(
+                QRectF(inner_x + inner_w * 0.35, y0 + h * 0.58, inner_w * 0.63, h * 0.24),
+                Qt.AlignmentFlag.AlignRight,
+                "\n".join(slide.contacts[:2]) or "Контакты",
+            )
             return
 
         # Стандартный заголовок сверху
@@ -360,18 +436,22 @@ class PresentationWizardDialog(QDialog):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        # Верхняя панель настроек презентации
+        # Верхняя панель настроек презентации — 2 компактные строки (без обрезания на 1024×700 @ 125% DPI)
         top_bar = QFrame()
         top_bar.setObjectName("CardFrame")
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(8, 6, 8, 6)
-        top_layout.setSpacing(8)
+        top_outer = QVBoxLayout(top_bar)
+        top_outer.setContentsMargins(8, 6, 8, 6)
+        top_outer.setSpacing(6)
+
+        top_row1 = QHBoxLayout()
+        top_row1.setSpacing(8)
 
         self.institute_combo = QComboBox()
         self.institute_combo.addItem("Общеуниверситетский (ГУАП)", "")
         for info in list_institutes():
             self.institute_combo.addItem(f"{info.code.upper()} — {info.name_ru}", info.code)
-        self.institute_combo.setMinimumWidth(190)
+        self.institute_combo.setMinimumWidth(180)
+        self.institute_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.institute_combo.currentIndexChanged.connect(self._on_config_changed)
 
         self.lang_combo = QComboBox()
@@ -385,11 +465,31 @@ class PresentationWizardDialog(QDialog):
         self.font_combo.currentIndexChanged.connect(self._on_config_changed)
 
         self.cover_combo = QComboBox()
+        self.cover_combo.addItem("Фирменная с дугами (белая)", "white")
         self.cover_combo.addItem("Синяя обложка", "blue")
-        self.cover_combo.addItem("Белая обложка", "white")
+        self.cover_combo.setMinimumWidth(185)
         self.cover_combo.currentIndexChanged.connect(self._on_config_changed)
 
-        self.round_corner_check = QCheckBox("Скруглять угол рис.")
+        top_row1.addWidget(QLabel("Подразд.:"))
+        top_row1.addWidget(self.institute_combo, 1)
+        top_row1.addWidget(QLabel("Язык:"))
+        top_row1.addWidget(self.lang_combo)
+        top_row1.addWidget(QLabel("Шрифт:"))
+        top_row1.addWidget(self.font_combo)
+        top_row1.addWidget(QLabel("Обложка:"))
+        top_row1.addWidget(self.cover_combo)
+
+        top_row2 = QHBoxLayout()
+        top_row2.setSpacing(8)
+
+        self.source_mode_combo = QComboBox()
+        self.source_mode_combo.addItem("По отчёту", "from_report")
+        self.source_mode_combo.addItem("С нуля", "from_scratch")
+        self.source_mode_combo.setMinimumWidth(120)
+        self.source_mode_combo.setMaximumWidth(180)
+        self.source_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+
+        self.round_corner_check = QCheckBox("Скруглять углы")
         self.round_corner_check.setToolTip("Фирменное скругление верхнего левого угла рисунков")
         self.round_corner_check.stateChanged.connect(self._on_config_changed)
 
@@ -397,13 +497,19 @@ class PresentationWizardDialog(QDialog):
         self.extract_btn.setToolTip("Заново сформировать 8–14 слайдов из текущего отчёта")
         self.extract_btn.clicked.connect(self.extract_from_report)
 
-        top_layout.addWidget(QLabel("Подразд.:"))
-        top_layout.addWidget(self.institute_combo, 1)
-        top_layout.addWidget(self.lang_combo)
-        top_layout.addWidget(self.font_combo)
-        top_layout.addWidget(self.cover_combo)
-        top_layout.addWidget(self.round_corner_check)
-        top_layout.addWidget(self.extract_btn)
+        self.load_md_slides_btn = QPushButton("Загрузить из Markdown слайдов")
+        self.load_md_slides_btn.setToolTip("Разобрать слайды из текста с разделителем '---' (вкладка 2)")
+        self.load_md_slides_btn.clicked.connect(self.load_from_slide_markdown)
+
+        top_row2.addWidget(QLabel("Режим:"))
+        top_row2.addWidget(self.source_mode_combo)
+        top_row2.addWidget(self.round_corner_check)
+        top_row2.addStretch(1)
+        top_row2.addWidget(self.extract_btn)
+        top_row2.addWidget(self.load_md_slides_btn)
+
+        top_outer.addLayout(top_row1)
+        top_outer.addLayout(top_row2)
         root.addWidget(top_bar)
 
         # Главные вкладки
@@ -425,12 +531,22 @@ class PresentationWizardDialog(QDialog):
         self.export_pptx_btn.setProperty("variant", "primary")
         self.export_pptx_btn.clicked.connect(self._on_export_pptx_clicked)
 
+        self.open_pptx_btn = QPushButton("Открыть .pptx")
+        self.open_pptx_btn.setEnabled(False)
+        self.open_pptx_btn.clicked.connect(self._on_open_pptx_clicked)
+
+        self.open_folder_btn = QPushButton("Открыть папку")
+        self.open_folder_btn.setEnabled(False)
+        self.open_folder_btn.clicked.connect(self._on_open_folder_clicked)
+
         self.close_btn = QPushButton("Закрыть")
         self.close_btn.clicked.connect(self.close)
 
         bottom.addWidget(self.status_badge, 1)
         bottom.addWidget(self.save_plan_btn)
         bottom.addWidget(self.export_pptx_btn)
+        bottom.addWidget(self.open_pptx_btn)
+        bottom.addWidget(self.open_folder_btn)
         bottom.addWidget(self.close_btn)
         root.addLayout(bottom)
 
@@ -740,7 +856,8 @@ class PresentationWizardDialog(QDialog):
             self.lang_combo.setCurrentIndex(idx if idx >= 0 else 0)
             idx = self.font_combo.findData(cfg.font_family)
             self.font_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            idx = self.cover_combo.findData(cfg.title_theme)
+            theme_key = "blue" if cfg.title_theme == "blue" else "white"
+            idx = self.cover_combo.findData(theme_key)
             self.cover_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.round_corner_check.setChecked(bool(cfg.round_image_corner))
         finally:
@@ -753,7 +870,7 @@ class PresentationWizardDialog(QDialog):
         cfg.institute_code = str(self.institute_combo.currentData() or "")
         cfg.language = str(self.lang_combo.currentData() or "ru")
         cfg.font_family = str(self.font_combo.currentData() or "Arial")
-        cfg.title_theme = str(self.cover_combo.currentData() or "blue")
+        cfg.title_theme = str(self.cover_combo.currentData() or "white")
         cfg.round_image_corner = self.round_corner_check.isChecked()
         self.preview_widget.set_data(self._current_slide(), cfg)
         self._set_status("neutral", f"Слайдов: {len(self._spec.slides)} | Шрифт: {cfg.font_family}")
@@ -1110,9 +1227,48 @@ class PresentationWizardDialog(QDialog):
         self._set_status("ok", f"План презентации сохранён в проект ({len(self._spec.slides)} сл.)")
         return payload
 
+    def load_from_slide_markdown(self, md_override: str | None = None) -> PresentationSpec:
+        text = self._markdown if md_override is None else md_override
+        cfg = self._spec.config
+        self._spec = parse_presentation_markdown(
+            text,
+            config=cfg,
+            assets=self._assets,
+            base_dir=self._base_dir,
+            title_data=self._title_data,
+        )
+        self._sync_config_widgets()
+        self._rebuild_slides_list(select_index=0)
+        self._set_status("ok", f"Загружено слайдов из Markdown: {len(self._spec.slides)}")
+        return self._spec
+
+    def _open_local_path(self, target: Path) -> None:
+        if not target.exists():
+            self._set_status("error", f"Путь не найден: {target.name}")
+            return
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            try:
+                os.startfile(str(target))  # type: ignore[attr-defined]
+                return
+            except OSError:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _on_open_pptx_clicked(self) -> None:
+        if self._last_pptx_path is not None:
+            self._open_local_path(self._last_pptx_path)
+
+    def _on_open_folder_clicked(self) -> None:
+        if self._last_pptx_path is not None:
+            self._open_local_path(self._last_pptx_path.parent)
+
     def export_pptx_to(self, output_path: Path | str) -> Path:
         saved = build_presentation(self._spec, output_path, base_dir=self._base_dir)
         self._last_pptx_path = saved
+        if hasattr(self, "open_pptx_btn"):
+            self.open_pptx_btn.setEnabled(True)
+        if hasattr(self, "open_folder_btn"):
+            self.open_folder_btn.setEnabled(True)
         if self._on_save_plan is not None:
             self._on_save_plan(self._spec.to_dict())
         if self._on_pptx_exported is not None:

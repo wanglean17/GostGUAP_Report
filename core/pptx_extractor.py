@@ -20,6 +20,7 @@ from core.pptx_builder import (
     PresentationConfig,
     PresentationSpec,
     SlideSpec,
+    _clean_slide_text,
     resolve_institute_code,
 )
 
@@ -29,7 +30,7 @@ DEFAULT_TARGET_SLIDES = 12
 DEFAULT_MAX_TABLE_ROWS = 6
 DEFAULT_MAX_TABLE_COLS = 5
 MAX_BULLETS_PER_SLIDE = 6
-MAX_BULLET_CHARS = 180
+MAX_BULLET_CHARS = 165
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -97,6 +98,18 @@ _TASKS_INTRO_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_NUM_RE = re.compile(r"^(?:\d+[.)]\s*|[-–—•*]\s+)")
+_REPORT_CONNECTOR_RE = re.compile(
+    r"^(?:на\s+рисунк[еа]\s+\d+|рис\.\s*\d+|в\s+таблиц[еы]\s+\d+|табл\.\s*\d+|"
+    r"в\s+листинг[еа]\s+\d+|на\s+схем[еа]\s+\d+|ниже\s+приведен[оаы]?|выше\s+приведен[оаы]?|"
+    r"далее\s+рассмотр|в\s+данном\s+разделе\s+(?:приведен|рассмотрен|представлен))",
+    re.IGNORECASE,
+)
+_TASK_VERB_RE = re.compile(
+    r"\b(?:разработ(?:ать|ка)|реализова(?:ть|ция)|провести|исследова(?:ть|ние)|"
+    r"спроектирова(?:ть|ние)|проанализирова(?:ть|ние)|выполнить|оценить|сравнить|"
+    r"построить|изучить|внедрить|протестирова(?:ть|ние)|настроить|оформить|определить)\b",
+    re.IGNORECASE,
+)
 
 
 def _clean_text(text: str) -> str:
@@ -107,13 +120,59 @@ def _clean_text(text: str) -> str:
     plain = re.sub(r"\[(?:рис|табл|лист|форм|прил|разд):[^\]]+\]", "", plain, flags=re.IGNORECASE)
     plain = re.sub(r"\[\^[^\]]+\]", "", plain)
     plain = re.sub(r"\{#[^}]+\}", "", plain)
+    plain = _clean_slide_text(plain)
     return _WHITESPACE_RE.sub(" ", plain).strip()
+
+
+def _is_report_connector(text: str) -> bool:
+    t = _clean_text(text)
+    if not t:
+        return True
+    return bool(_REPORT_CONNECTOR_RE.search(t))
+
+
+def _norm_overlap_key(text: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]+", " ", _clean_text(text).lower().replace("ё", "е")).strip()
+
+
+def _is_similar_to_goal(candidate: str, goal: str) -> bool:
+    if not candidate or not goal:
+        return False
+    nc = _norm_overlap_key(candidate)
+    ng = _norm_overlap_key(goal)
+    if not nc or not ng:
+        return False
+    if nc == ng or nc in ng or ng in nc:
+        return True
+    c_words = {w for w in nc.split() if len(w) > 3}
+    g_words = {w for w in ng.split() if len(w) > 3}
+    if not c_words or not g_words:
+        return False
+    overlap = len(c_words & g_words) / min(len(c_words), len(g_words))
+    return overlap >= 0.72
 
 
 def _shorten(text: str, max_len: int = MAX_BULLET_CHARS) -> str:
     t = _clean_text(text)
     if len(t) <= max_len:
         return t
+    # 1. Предпочитаем границу законченного предложения
+    sents = _split_sentences(t)
+    if sents and len(sents[0]) <= max_len:
+        acc = sents[0]
+        for s in sents[1:]:
+            if len(acc) + 1 + len(s) <= max_len:
+                acc = f"{acc} {s}"
+            else:
+                break
+        return acc
+    # 2. Иначе режем по границе смысловой части (; , — :) не раньше половины лимита
+    head = t[:max_len]
+    for sep in ("; ", ": ", " — ", " – ", ", "):
+        pos = head.rfind(sep)
+        if pos >= int(max_len * 0.55):
+            return head[:pos].rstrip(" ,;:-–—") + "."
+    # 3. Мягкий срез строго по пробелу между словами
     cut = t[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
     if len(cut) < max_len // 2:
         cut = t[: max_len - 1].rstrip()
@@ -416,20 +475,47 @@ def _extract_goal_and_tasks(
                 candidate_items = paras
 
         if not candidate_items and intro_blocks:
-            # Мягкий fallback: тезисы из введения (без предложения про цель)
-            fallback_texts: list[str] = []
+            # Ищем предложения с глаголами задач (исключая саму цель)
+            verb_hits: list[str] = []
             for blk in intro_blocks:
                 if blk.block_type == BlockType.LIST_ITEM:
-                    fallback_texts.append(blk.text)
+                    if not _is_similar_to_goal(blk.text, goal):
+                        verb_hits.append(blk.text)
                 elif blk.block_type == BlockType.PARAGRAPH:
                     for sent in _split_sentences(blk.text):
-                        if goal and _clean_text(sent).lower() in goal.lower():
+                        cs = _clean_text(sent)
+                        if len(cs) < 20 or _is_report_connector(cs):
                             continue
-                        if len(_clean_text(sent)) >= 20:
-                            fallback_texts.append(sent)
-            candidate_items = fallback_texts[:5]
+                        if _is_similar_to_goal(cs, goal):
+                            continue
+                        if _TASK_VERB_RE.search(cs):
+                            verb_hits.append(cs)
+            candidate_items = verb_hits[:5]
 
-        tasks = _compress_to_bullets(candidate_items, max_items=6)
+        # Если явного списка задач нет — формируем их из названий основных разделов работы
+        if not candidate_items:
+            sec_tasks: list[str] = []
+            for sec_title, _ in sections:
+                if (
+                    not sec_title
+                    or _is_skipped_section(sec_title)
+                    or _is_intro_section(sec_title)
+                    or _is_conclusion_section(sec_title)
+                    or _is_goal_section(sec_title)
+                    or _is_task_section(sec_title)
+                ):
+                    continue
+                clean_st = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", _clean_text(sec_title)).strip(" .:")
+                if clean_st and not _is_similar_to_goal(clean_st, goal):
+                    sec_tasks.append(clean_st)
+            candidate_items = sec_tasks[:5]
+
+        # Строго убираем дублирование формулировки цели из списка задач
+        filtered_candidates = [
+            it for it in candidate_items
+            if _clean_text(it) and not _is_similar_to_goal(it, goal)
+        ]
+        tasks = _compress_to_bullets(filtered_candidates, max_items=6)
 
     if not goal and intro_blocks:
         first_para = next((b.text for b in intro_blocks if b.block_type == BlockType.PARAGRAPH and _clean_text(b.text)), "")
@@ -518,9 +604,15 @@ def _build_section_text_slides(
             cur_texts = []
         elif blk.block_type in (BlockType.PARAGRAPH, BlockType.LIST_ITEM, BlockType.NOTE):
             txt = _clean_text(blk.text)
-            if txt and not txt.lower().startswith("в таблице ") and not txt.lower().startswith("на рисунке "):
-                cur_texts.append(txt)
-            elif txt and len(txt) > 90:
+            if not txt:
+                continue
+            # Отфильтровываем служебные отчётные связки («На рисунке 1 показаны…», «В таблице 2 приведены…»)
+            sents = _split_sentences(txt)
+            if sents:
+                kept = [s for s in sents if not _is_report_connector(s)]
+                for k in kept:
+                    cur_texts.append(k)
+            elif not _is_report_connector(txt):
                 cur_texts.append(txt)
 
     if cur_texts:
@@ -618,7 +710,7 @@ def extract_presentation_from_markdown(
     target_slides: int = DEFAULT_TARGET_SLIDES,
     language: str = "ru",
     font_family: str = "Arial",
-    title_theme: str = "blue",
+    title_theme: str = "white",
     round_image_corner: bool = True,
     institute_code: str = "",
 ) -> PresentationSpec:
@@ -658,7 +750,7 @@ def extract_presentation_from_markdown(
         institute_code=eff_inst,
         language=lang,
         font_family=font_family if font_family in ("Arial", "Roboto") else "Arial",
-        title_theme=title_theme if title_theme in ("blue", "white") else "blue",
+        title_theme=title_theme if title_theme in ("white", "arcs", "blue") else "white",
         round_image_corner=bool(round_image_corner),
         footer_text=f"{'SUAI' if lang == 'en' else 'ГУАП'} · {_shorten(title_text, 48)}",
     )
@@ -704,7 +796,14 @@ def extract_presentation_from_markdown(
             continue
 
         current_section_title = _shorten(sec_title or ("Results" if lang == "en" else "Основные результаты"), 85)
-        if not _is_intro_section(sec_title):
+        # Не создаём дублирующий текстовый слайд «Цель работы» / «Постановка задачи»,
+        # если цель и задачи уже извлечены в слайд goal_tasks
+        skip_dup_text = (
+            _is_intro_section(sec_title)
+            or (goal_slide is not None and _is_goal_section(sec_title))
+            or (goal_slide is not None and _is_task_section(sec_title) and bool(task_list))
+        )
+        if not skip_dup_text:
             built = _build_section_text_slides(sec_title, sec_blocks)
             text_slides.extend(built)
 
@@ -883,7 +982,7 @@ def extract_presentation_from_project(
     target_slides: int = DEFAULT_TARGET_SLIDES,
     language: str = "ru",
     font_family: str = "Arial",
-    title_theme: str = "blue",
+    title_theme: str = "white",
     round_image_corner: bool = True,
     institute_code: str = "",
 ) -> PresentationSpec:

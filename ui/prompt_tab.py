@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -54,6 +55,7 @@ from core.project_starter import (
 )
 from core.prompt_builder import (
     PromptParams,
+    build_presentation_prompt,
     build_prompt,
     extract_report_context_for_abstract,
 )
@@ -152,6 +154,7 @@ class PromptTab(QWidget):
     draft_append_requested = Signal(str, list)  # (markdown, attached_source_paths)
     draft_replace_section_requested = Signal(str, list)  # (markdown, attached_source_paths)
     starter_apply_requested = Signal(object, str, bool)  # (ProjectStarterResult, discipline, insert_intro)
+    presentation_slides_apply_requested = Signal(str)  # (markdown_slides)
     work_type_changed = Signal(str)  # обратная синхронизация ЛАБОРАТОРНОЙ / ПРАКТИЧЕСКОЙ
 
     def __init__(
@@ -162,6 +165,7 @@ class PromptTab(QWidget):
         report_text_provider: Callable[[], str] | None = None,
         profile_name_provider: Callable[[], str] | None = None,
         report_options_provider: Callable[[], ReportOptions] | None = None,
+        assets_provider: Callable[[], dict[str, list[str]]] | None = None,
     ) -> None:
         super().__init__(parent)
         self._doc_type: str = "lab"
@@ -178,6 +182,7 @@ class PromptTab(QWidget):
         self._report_text_provider = report_text_provider
         self._profile_name_provider = profile_name_provider
         self._report_options_provider = report_options_provider
+        self._assets_provider = assets_provider
         self._attached_sources: list[str] = []
         self._gen_worker: AIGenerationWorker | None = None
         self._cancel_event: threading.Event | None = None
@@ -235,6 +240,7 @@ class PromptTab(QWidget):
         self.workspace_mode_combo.addItem("Конструктор промта (авто)", "standard")
         self.workspace_mode_combo.addItem("Пошаговый мастер (4 шага + Handoff)", "pipeline")
         self.workspace_mode_combo.addItem("Мастер старта проекта (темы, цель, задачи)", "starter")
+        self.workspace_mode_combo.addItem("Презентация ГУАП (.pptx)", "presentation")
         form.addRow(self.workspace_mode_label, self.workspace_mode_combo)
 
         self.mode_badge_label = QLabel("Режим: Экспресс (1-шаговый промт)")
@@ -386,6 +392,10 @@ class PromptTab(QWidget):
         # Страница 2: U6 Мастер старта проекта
         self.starter_page = self._build_starter_page()
         self.mode_stack.addWidget(self.starter_page)
+
+        # Страница 3: Презентация ГУАП (.pptx) — 2 режима («По текущему отчёту» / «С нуля»)
+        self.presentation_page = self._build_presentation_page()
+        self.mode_stack.addWidget(self.presentation_page)
 
         # --- Группа требований методички (видна в standard и pipeline) ---
         self.req_group = QGroupBox("Требования методички / задание")
@@ -887,6 +897,94 @@ class PromptTab(QWidget):
     # Тема и переключение режимов вкладки
     # ------------------------------------------------------------------
 
+    def _build_presentation_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        grp = QGroupBox("Презентация ГУАП (.pptx) — 2 режима")
+        g_lay = QVBoxLayout(grp)
+        g_lay.setSpacing(6)
+
+        p_form = QFormLayout()
+        p_form.setSpacing(6)
+        self.pres_prompt_mode_combo = QComboBox()
+        _configure_compact_combo(self.pres_prompt_mode_combo, popup_min_width=290)
+        self.pres_prompt_mode_combo.addItem("По текущему отчёту", "from_report")
+        self.pres_prompt_mode_combo.addItem("С нуля (по теме и тезисам)", "from_scratch")
+        p_form.addRow("Режим:", self.pres_prompt_mode_combo)
+
+        row_opt = QHBoxLayout()
+        row_opt.setSpacing(8)
+        self.pres_slides_spin = QSpinBox()
+        self.pres_slides_spin.setRange(8, 14)
+        self.pres_slides_spin.setValue(11)
+        self.pres_slides_lang_combo = QComboBox()
+        self.pres_slides_lang_combo.addItem("RU (ГУАП)", "ru")
+        self.pres_slides_lang_combo.addItem("EN (SUAI)", "en")
+        row_opt.addWidget(QLabel("Слайдов:"))
+        row_opt.addWidget(self.pres_slides_spin)
+        row_opt.addWidget(QLabel("Язык:"))
+        row_opt.addWidget(self.pres_slides_lang_combo)
+        row_opt.addStretch(1)
+        p_form.addRow("Параметры:", row_opt)
+
+        self.pres_audience_label = QLabel("Аудитория / защита:")
+        self.pres_audience_edit = QLineEdit()
+        self.pres_audience_edit.setPlaceholderText("Например: комиссия кафедры, защита ЛР/КР/ВКР")
+        p_form.addRow(self.pres_audience_label, self.pres_audience_edit)
+        self._pres_form = p_form
+        g_lay.addLayout(p_form)
+
+        hint = QLabel(
+            "Скопируйте промт во внешний ИИ-чат или нажмите «Сгенерировать слайды через ИИ». "
+            "Ответ вставляется сюда в Markdown-формате слайдов (разделитель '---')."
+        )
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        g_lay.addWidget(hint)
+
+        self.pres_response_edit = QPlainTextEdit()
+        self.pres_response_edit.setMinimumHeight(88)
+        self.pres_response_edit.setPlaceholderText(
+            "Вставьте сюда ответ ИИ в формате слайдов (# Заголовок / Макет: ... / ---)..."
+        )
+        g_lay.addWidget(self.pres_response_edit, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.apply_pres_slides_btn = QPushButton("Загрузить ответ ИИ в слайды")
+        self.apply_pres_slides_btn.setProperty("variant", "primary")
+        self.apply_pres_slides_btn.clicked.connect(self.apply_presentation_response_to_slides)
+        btn_row.addWidget(self.apply_pres_slides_btn)
+        btn_row.addStretch(1)
+        g_lay.addLayout(btn_row)
+
+        layout.addWidget(grp)
+
+        self.pres_prompt_mode_combo.currentIndexChanged.connect(self._on_pres_prompt_mode_changed)
+        self.pres_slides_spin.valueChanged.connect(self.refresh_preview)
+        self.pres_slides_lang_combo.currentIndexChanged.connect(self.refresh_preview)
+        self.pres_audience_edit.textChanged.connect(self.refresh_preview)
+        return page
+
+    def _on_pres_prompt_mode_changed(self) -> None:
+        self._apply_workspace_mode_visibility()
+        self.refresh_preview()
+
+    def apply_presentation_response_to_slides(self) -> bool:
+        raw = self.pres_response_edit.toPlainText().strip()
+        if not raw:
+            QMessageBox.information(
+                self,
+                "Презентация (.pptx)",
+                "Сначала вставьте ответ ИИ в поле выше (или выполните генерацию через API).",
+            )
+            return False
+        self.presentation_slides_apply_requested.emit(raw)
+        return True
+
     def refresh_theme(self) -> None:
         """Обновить динамические цвета/бейджи при переключении тёмной и светлой темы."""
         c = theme_colors()
@@ -928,9 +1026,17 @@ class PromptTab(QWidget):
         is_standard = mode == "standard"
         is_pipeline = mode == "pipeline"
         is_starter = mode == "starter"
+        is_presentation = mode == "presentation"
 
-        self.mode_stack.setCurrentIndex(0 if is_standard else (1 if is_pipeline else 2))
+        stack_idx = 0 if is_standard else (1 if is_pipeline else (2 if is_starter else 3))
+        self.mode_stack.setCurrentIndex(stack_idx)
         self.mode_stack.updateGeometry()
+
+        if is_presentation and hasattr(self, "_pres_form"):
+            is_scratch = str(self.pres_prompt_mode_combo.currentData() or "from_report") == "from_scratch"
+            self._pres_form.setRowVisible(self.pres_audience_edit, is_scratch)
+            self.pres_audience_label.setVisible(is_scratch)
+            self.pres_audience_edit.setVisible(is_scratch)
 
         # Поля, специфичные для стандартного режима
         self._params_form.setRowVisible(self.project_submode_combo, is_standard and is_project)
@@ -947,8 +1053,8 @@ class PromptTab(QWidget):
         )
         self.include_code_screenshots_check.setVisible(is_standard and is_academic_express)
 
-        # Поля, скрываемые в Мастере старта (U6) для компактности
-        show_work_num = (not is_starter) and spec.show_work_number
+        # Поля, скрываемые в Мастере старта (U6) и режиме презентаций для компактности
+        show_work_num = (not is_starter) and (not is_presentation) and spec.show_work_number
         self._params_form.setRowVisible(self.type_row_widget, show_work_num)
         self.type_row_label.setVisible(show_work_num)
         self.type_row_widget.setVisible(show_work_num)
@@ -957,15 +1063,15 @@ class PromptTab(QWidget):
         self.topic_label.setVisible(not is_starter)
         self.topic_edit.setVisible(not is_starter)
 
-        self._params_form.setRowVisible(self.variant_edit, not is_starter)
-        self.variant_label.setVisible(not is_starter)
-        self.variant_edit.setVisible(not is_starter)
+        self._params_form.setRowVisible(self.variant_edit, (not is_starter) and (not is_presentation))
+        self.variant_label.setVisible((not is_starter) and (not is_presentation))
+        self.variant_edit.setVisible((not is_starter) and (not is_presentation))
 
         self._params_form.setRowVisible(self.include_refs_check, is_standard)
         self.include_refs_check.setVisible(is_standard)
 
-        self._params_form.setRowVisible(self.include_diagrams_check, not is_starter)
-        self.include_diagrams_check.setVisible(not is_starter)
+        self._params_form.setRowVisible(self.include_diagrams_check, (not is_starter) and (not is_presentation))
+        self.include_diagrams_check.setVisible((not is_starter) and (not is_presentation))
 
         self.req_group.setVisible(not is_starter)
 
@@ -974,6 +1080,8 @@ class PromptTab(QWidget):
             self.generate_ai_btn.setText("Выполнить шаг через ИИ")
         elif is_starter:
             self.generate_ai_btn.setText("Подобрать тему и паспорт через ИИ")
+        elif is_presentation:
+            self.generate_ai_btn.setText("Сгенерировать слайды через ИИ")
         else:
             self.generate_ai_btn.setText("Сгенерировать черновик через ИИ")
 
@@ -1234,6 +1342,10 @@ class PromptTab(QWidget):
                 self.pipeline_chapter_combo.addItem(ch)
             self.pipeline_chapter_combo.blockSignals(False)
 
+        if spec.output_format == "pptx" and self.workspace_mode() != "presentation":
+            self.set_workspace_mode("presentation")
+            return
+
         self._apply_workspace_mode_visibility()
         self.refresh_preview()
 
@@ -1270,6 +1382,18 @@ class PromptTab(QWidget):
                 self.mode_badge_label,
                 "ok",
                 f"Мастер старта проекта ({spec.short_name})",
+            )
+        elif mode == "presentation":
+            pres_mode_lbl = (
+                "С нуля"
+                if hasattr(self, "pres_prompt_mode_combo")
+                and str(self.pres_prompt_mode_combo.currentData() or "from_report") == "from_scratch"
+                else "По отчёту"
+            )
+            set_badge_style(
+                self.mode_badge_label,
+                "ok",
+                f"Презентация ГУАП (.pptx) · {pres_mode_lbl}",
             )
         elif spec.prompt_mode == "project":
             sub = str(self.project_submode_combo.currentData() or "chapter")
@@ -1397,6 +1521,20 @@ class PromptTab(QWidget):
             )
         elif mode == "starter":
             prompt = build_project_starter_prompt(self.get_starter_params())
+        elif mode == "presentation":
+            pres_mode = str(self.pres_prompt_mode_combo.currentData() or "from_report")
+            assets = self._assets_provider() if self._assets_provider is not None else None
+            prompt = build_presentation_prompt(
+                mode=pres_mode,
+                topic=self.topic_edit.text().strip(),
+                discipline=self.discipline_edit.text().strip(),
+                report_markdown=self._get_current_report_markdown() if pres_mode == "from_report" else "",
+                assets=assets if pres_mode == "from_report" else None,
+                target_slides=self.pres_slides_spin.value(),
+                language=str(self.pres_slides_lang_combo.currentData() or "ru"),
+                audience=self.pres_audience_edit.text().strip(),
+                requirements=self.requirements_edit.toPlainText().strip(),
+            )
         else:
             prompt = build_prompt(self.get_params())
         self.preview_edit.setPlainText(prompt)
@@ -1534,6 +1672,8 @@ class PromptTab(QWidget):
 
         if mode == "starter":
             base_msg = "Предложи темы, формулировки (Тема, Цель, Объект, Предмет, Задачи) и план строго в указанной структуре."
+        elif mode == "presentation":
+            base_msg = "Сформируй презентацию ГУАП строго в Markdown-формате слайдов с разделителем '---' и заметками докладчика."
         elif mode == "pipeline":
             step = self.pipeline_step()
             if step == 1:
@@ -1665,6 +1805,10 @@ class PromptTab(QWidget):
         if gen_mode == "starter":
             self.starter_response_edit.setPlainText(result.markdown)
             self.parse_starter_response_from_ui()
+            return
+
+        if gen_mode == "presentation":
+            self.pres_response_edit.setPlainText(result.markdown)
             return
 
         if gen_mode == "pipeline":

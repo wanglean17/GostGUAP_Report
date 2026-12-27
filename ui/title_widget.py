@@ -275,6 +275,53 @@ class TitleFormWidget(QWidget):
 
         root.addWidget(student_group)
 
+        # 3b. Компактная карточка настроек презентации ГУАП (.pptx) — только для doc_type="presentation"
+        from core.pptx_builder import list_institutes
+
+        self.presentation_group = QGroupBox("Настройки презентации ГУАП (.pptx)")
+        pres_form = QFormLayout(self.presentation_group)
+        pres_form.setSpacing(8)
+        self.pres_institute_combo = QComboBox()
+        self.pres_institute_combo.addItem("Общеуниверситетский (ГУАП)", "")
+        for info in list_institutes():
+            self.pres_institute_combo.addItem(f"{info.code.upper()} — {info.name_ru}", info.code)
+        pres_form.addRow("Подразделение:", self.pres_institute_combo)
+
+        pres_row = QHBoxLayout()
+        pres_row.setSpacing(8)
+        self.pres_lang_combo = QComboBox()
+        self.pres_lang_combo.addItem("RU (ГУАП)", "ru")
+        self.pres_lang_combo.addItem("EN (SUAI)", "en")
+        self.pres_font_combo = QComboBox()
+        self.pres_font_combo.addItem("Arial", "Arial")
+        self.pres_font_combo.addItem("Roboto", "Roboto")
+        self.pres_cover_combo = QComboBox()
+        self.pres_cover_combo.addItem("Фирменная с дугами (белая)", "white")
+        self.pres_cover_combo.addItem("Синяя обложка", "blue")
+        pres_row.addWidget(QLabel("Язык:"))
+        pres_row.addWidget(self.pres_lang_combo)
+        pres_row.addWidget(QLabel("Шрифт:"))
+        pres_row.addWidget(self.pres_font_combo)
+        pres_row.addWidget(QLabel("Обложка:"))
+        pres_row.addWidget(self.pres_cover_combo, 1)
+        pres_form.addRow("Оформление:", pres_row)
+
+        self.pres_round_corner_check = QCheckBox("Фирменное скругление верхнего левого угла рисунков")
+        self.pres_round_corner_check.setChecked(True)
+        pres_form.addRow("", self.pres_round_corner_check)
+
+        for w_sig in (
+            self.pres_institute_combo.currentIndexChanged,
+            self.pres_lang_combo.currentIndexChanged,
+            self.pres_font_combo.currentIndexChanged,
+            self.pres_cover_combo.currentIndexChanged,
+            self.pres_round_corner_check.stateChanged,
+        ):
+            w_sig.connect(lambda *_: self._emit_changed())
+
+        self.presentation_group.setVisible(False)
+        root.addWidget(self.presentation_group)
+
         # 4. Командный состав студентов (только для coursework)
         self.team_group = QGroupBox("Командный состав (необязательно — если 2+ студента)")
         team_layout = QVBoxLayout(self.team_group)
@@ -1064,6 +1111,37 @@ class TitleFormWidget(QWidget):
     def doc_type(self) -> str:
         return self._doc_type
 
+    def get_presentation_settings(self) -> dict[str, Any]:
+        if not hasattr(self, "pres_institute_combo"):
+            return {}
+        return {
+            "institute_code": str(self.pres_institute_combo.currentData() or ""),
+            "language": str(self.pres_lang_combo.currentData() or "ru"),
+            "font_family": str(self.pres_font_combo.currentData() or "Arial"),
+            "title_theme": str(self.pres_cover_combo.currentData() or "white"),
+            "round_image_corner": bool(self.pres_round_corner_check.isChecked()),
+        }
+
+    def set_presentation_settings(self, cfg: Mapping[str, Any] | None) -> None:
+        if not hasattr(self, "pres_institute_combo") or not cfg:
+            return
+        prev = self._updating
+        self._updating = True
+        try:
+            idx = self.pres_institute_combo.findData(str(cfg.get("institute_code", "") or ""))
+            self.pres_institute_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            idx = self.pres_lang_combo.findData(str(cfg.get("language", "ru") or "ru"))
+            self.pres_lang_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            idx = self.pres_font_combo.findData(str(cfg.get("font_family", "Arial") or "Arial"))
+            self.pres_font_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            theme_val = "blue" if str(cfg.get("title_theme", "white")) == "blue" else "white"
+            idx = self.pres_cover_combo.findData(theme_val)
+            self.pres_cover_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            if "round_image_corner" in cfg:
+                self.pres_round_corner_check.setChecked(bool(cfg.get("round_image_corner", True)))
+        finally:
+            self._updating = prev
+
     def set_doc_type(self, doc_type: str) -> None:
         spec = get_doc_type_spec(doc_type)
         self._doc_type = spec.id
@@ -1118,6 +1196,8 @@ class TitleFormWidget(QWidget):
 
         # Командный состав скрыт для всех 4 типов ВКР
         self.team_group.setVisible(spec.supports_team_authors and not spec.is_vkr)
+        if hasattr(self, "presentation_group"):
+            self.presentation_group.setVisible(spec.output_format == "pptx")
 
         # Общий блок направления / специальности и падежей ФИО (internship + VKR)
         show_dir_block = spec.show_practice_fields or spec.is_vkr
