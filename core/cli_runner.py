@@ -47,6 +47,7 @@ from core.parser import parse_markdown
 from core.pptx_builder import (
     GUAP_INSTITUTES,
     PresentationBuildError,
+    PresentationConfig,
     PresentationSpec,
     SUPPORTED_FONTS,
     SUPPORTED_LANGUAGES,
@@ -59,6 +60,7 @@ from core.pptx_extractor import (
     extract_presentation_from_markdown,
     spec_from_project_or_extract,
 )
+from core.pptx_markdown import is_presentation_markdown, parse_presentation_markdown
 from core.profiles import (
     ProfileError,
     ProfileManager,
@@ -956,15 +958,28 @@ def _cmd_build_pptx(args: argparse.Namespace) -> int:
             elif suffix in (".md", ".markdown", ".txt"):
                 try:
                     raw_md = _read_utf8(in_path)
-                    spec = extract_presentation_from_markdown(
-                        raw_md,
-                        base_dir=in_path.parent,
-                        target_slides=args.slides,
-                        language=args.lang or "ru",
-                        font_family=args.font or "Arial",
-                        round_image_corner=not args.no_round_corners,
-                        institute_code=args.institute or "",
-                    )
+                    if is_presentation_markdown(raw_md):
+                        base_cfg = PresentationConfig(
+                            language=args.lang or "ru",
+                            font_family=args.font or "Arial",
+                            round_image_corner=not args.no_round_corners,
+                            institute_code=args.institute or "",
+                        )
+                        spec = parse_presentation_markdown(
+                            raw_md,
+                            config=base_cfg,
+                            base_dir=in_path.parent,
+                        )
+                    else:
+                        spec = extract_presentation_from_markdown(
+                            raw_md,
+                            base_dir=in_path.parent,
+                            target_slides=args.slides,
+                            language=args.lang or "ru",
+                            font_family=args.font or "Arial",
+                            round_image_corner=not args.no_round_corners,
+                            institute_code=args.institute or "",
+                        )
                 except (PresentationBuildError, OSError, UnicodeDecodeError, ValueError) as exc:
                     _print_err(f"Не удалось извлечь презентацию из '{in_path}': {exc}")
                     return EXIT_USAGE_OR_IO_ERROR

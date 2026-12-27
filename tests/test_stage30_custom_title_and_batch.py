@@ -279,6 +279,47 @@ def test_builtin_guap_title_unchanged_without_custom_template(tmp_path: Path) ->
     assert doc.paragraphs[0].text.strip() == "ГУАП"
 
 
+def test_custom_title_multi_row_table_no_gc_id_collision(tmp_path: Path) -> None:
+    """Регрессия: в таблице на 3+ строк все ячейки должны инспектироваться и подставляться без пропусков."""
+    from docx import Document
+
+    tpl = tmp_path / "multi_row_tpl.docx"
+    d = Document()
+    tbl = d.add_table(rows=4, cols=2)
+    tbl.cell(0, 0).text = "{{university}}"
+    tbl.cell(0, 1).text = "{{city}}"
+    tbl.cell(1, 0).text = "{{student}}"
+    tbl.cell(1, 1).text = "{{group}}"
+    tbl.cell(2, 0).text = "{{teacher}}"
+    tbl.cell(2, 1).text = "{{department}}"
+    tbl.cell(3, 0).text = "{{year}}"
+    tbl.cell(3, 1).text = "{{title}}"
+    d.save(str(tpl))
+
+    insp = inspect_custom_title_template(tpl)
+    assert insp.valid is True
+    for tag in ("{{university}}", "{{city}}", "{{student}}", "{{group}}", "{{teacher}}", "{{department}}", "{{year}}", "{{title}}"):
+        assert tag in insp.found_placeholders, f"Пропущен плейсхолдер {tag}: {insp.found_placeholders}"
+
+    out_doc = generate_title_page(
+        TitleData(
+            department="Кафедра ИБ",
+            teacher_name="Смирнов А.А.",
+            work_title="Тест таблицы",
+            student_group="ИУ8-51",
+            student_name="Петрова М.С.",
+            year="2026",
+        ),
+        custom_title_template=tpl,
+        extra_meta={"university": "МГТУ", "city": "Москва"},
+        include_page_break=False,
+    )
+    all_cells_text = "\n".join(c.text for t in out_doc.tables for r in t.rows for c in r.cells)
+    assert "{{" not in all_cells_text and "}}" not in all_cells_text
+    for expected in ("МГТУ", "Москва", "Петрова М.С.", "ИУ8-51", "Смирнов А.А.", "Кафедра ИБ", "2026", "Тест таблицы"):
+        assert expected in all_cells_text
+
+
 # ---------------------------------------------------------------------------
 # 3. N14 — Пакетная заготовка семестра («Создать серию лабораторных»)
 # ---------------------------------------------------------------------------

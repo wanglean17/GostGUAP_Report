@@ -252,13 +252,13 @@ def _set_cell_text_preserving_style(cell, text: str) -> None:
 
 
 def _unique_row_cells(row) -> list:
-    seen: set[int] = set()
+    seen: set = set()
     result = []
     for cell in row.cells:
-        cid = id(cell._tc)
-        if cid in seen:
+        tc = cell._tc
+        if tc in seen:
             continue
-        seen.add(cid)
+        seen.add(tc)
         result.append(cell)
     return result
 
@@ -720,13 +720,13 @@ def _fill_vkr_title(
 
 def _iter_table_paragraphs(table) -> Iterator[Paragraph]:
     """Обойти все абзацы таблицы (включая вложенные таблицы), без дубликатов объединённых ячеек."""
-    seen_tcs: set[int] = set()
+    seen_tcs: set = set()
     for row in table.rows:
         for cell in row.cells:
-            tc_id = id(cell._tc)
-            if tc_id in seen_tcs:
+            tc = cell._tc
+            if tc in seen_tcs:
                 continue
-            seen_tcs.add(tc_id)
+            seen_tcs.add(tc)
             for p in cell.paragraphs:
                 yield p
             for nested in cell.tables:

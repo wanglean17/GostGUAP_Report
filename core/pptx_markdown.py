@@ -91,6 +91,27 @@ def _normalize_layout(raw: str) -> str:
     return _LAYOUT_ALIASES.get(val, "")
 
 
+def is_presentation_markdown(md_text: str) -> bool:
+    """Определить, является ли текст Markdown-слайдами (формат ``---`` + макеты/заметки), а не отчётом."""
+    chunks = _split_slide_chunks(md_text)
+    if len(chunks) < 2:
+        return False
+    if _COMMENT_LAYOUT_RE.search(md_text or ""):
+        return True
+    slide_meta_re = re.compile(
+        r"^\s*(?:Макет|Layout|Слайд|Заметки|Заметки докладчика|Speaker\s+notes|Контакты|Contacts)\s*:",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if slide_meta_re.search(md_text or ""):
+        return True
+    # Если 3+ блоков через '---' и каждый начинается с заголовка — это слайды
+    if len(chunks) >= 3:
+        headed = sum(1 for ch in chunks if _HEADING_RE.match(ch.splitlines()[0] if ch.splitlines() else ""))
+        if headed >= 2:
+            return True
+    return False
+
+
 def _split_slide_chunks(md_text: str) -> list[str]:
     """Разделить Markdown на блоки слайдов по строкам ``---`` вне fenced-кода."""
     text = (md_text or "").replace("\r\n", "\n").replace("\r", "\n")

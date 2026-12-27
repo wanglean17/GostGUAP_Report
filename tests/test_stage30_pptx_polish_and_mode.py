@@ -601,3 +601,43 @@ def test_prompt_tab_presentation_mode_and_main_window_integration() -> None:
         assert not win.title_form.presentation_group.isVisible()
     finally:
         win.close()
+
+
+def test_cli_build_pptx_recognizes_slide_markdown(tmp_path: Path) -> None:
+    """Регрессия: cli.py build-pptx <slides.md> должен парсить Markdown-слайды, а не схлопывать их в 2 слайда."""
+    from core.cli_runner import main as cli_main
+    from core.pptx_markdown import is_presentation_markdown
+
+    slides_md = tmp_path / "deck.md"
+    slides_md.write_text(
+        "# Защита проекта\n"
+        "Макет: title\n"
+        "Подзаголовок: Курсовая работа\n"
+        "Заметки: Приветствие.\n\n"
+        "---\n\n"
+        "# Цель и задачи\n"
+        "Макет: goal_tasks\n"
+        "Цель: Разработать модуль.\n"
+        "Задачи:\n"
+        "- Анализ\n"
+        "- Реализация\n\n"
+        "---\n\n"
+        "# Результаты\n"
+        "- Ускорение в 2 раза\n"
+        "Заметки: Главный вывод.\n\n"
+        "---\n\n"
+        "# Спасибо за внимание!\n"
+        "Макет: closing\n"
+        "Контакты: Иванов И.И., гр. 4231\n",
+        encoding="utf-8",
+    )
+    assert is_presentation_markdown(slides_md.read_text(encoding="utf-8")) is True
+
+    out_pptx = tmp_path / "cli_deck.pptx"
+    rc = cli_main(["build-pptx", str(slides_md), "-o", str(out_pptx)])
+    assert rc == 0
+    assert out_pptx.is_file()
+    prs = Presentation(str(out_pptx))
+    assert len(prs.slides) == 4
+    assert "Приветствие." in prs.slides[0].notes_slide.notes_text_frame.text
+    assert "Главный вывод." in prs.slides[2].notes_slide.notes_text_frame.text
