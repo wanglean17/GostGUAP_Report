@@ -148,6 +148,7 @@ from ui.command_palette import CommandPaletteDialog, PaletteCommand
 from ui.diagram_dialog import DiagramGeneratorDialog
 from ui.formula_dialog import FormulaDialog
 from ui.normcontrol_dialog import NormControlDialog
+from ui.presentation_dialog import PresentationWizardDialog
 from ui.snapshots_dialog import SnapshotsDialog
 from ui.spell_highlighter import SpellSyntaxHighlighter
 from ui.submission_dialog import SubmissionPackDialog
@@ -411,6 +412,8 @@ class VkrBundleWorker(QThread):
         base_dir: Path | None = None,
         office_status: OfficeBackendStatus | None = None,
         update_fields: bool = False,
+        include_pptx: bool = False,
+        presentation_spec: dict[str, Any] | None = None,
         extra_mermaid_cache_dirs: Sequence[Path] = (),
         parent: QWidget | None = None,
     ) -> None:
@@ -421,6 +424,8 @@ class VkrBundleWorker(QThread):
         self._base_dir = base_dir
         self._office_status = office_status or OfficeBackendStatus()
         self._update_fields = update_fields
+        self._include_pptx = include_pptx
+        self._presentation_spec = dict(presentation_spec) if presentation_spec else None
         self._extra_mermaid_cache_dirs = list(extra_mermaid_cache_dirs)
 
     def run(self) -> None:
@@ -432,6 +437,8 @@ class VkrBundleWorker(QThread):
                 base_dir=self._base_dir,
                 extra_mermaid_cache_dirs=self._extra_mermaid_cache_dirs,
                 update_fields=self._update_fields,
+                include_pptx=self._include_pptx,
+                presentation_spec=self._presentation_spec,
                 progress_callback=self.progress_text.emit,
                 backend_status=self._office_status,
             )
@@ -534,6 +541,8 @@ class MainWindow(QMainWindow):
         self._last_lint_issues: list[LintIssue] = []
         self._last_docx_path: Path | None = None
         self._last_pdf_path: Path | None = None
+        self._last_pptx_path: Path | None = None
+        self._presentation_spec: dict[str, Any] | None = None
         self._preview_temp_dir: Path | None = None
         self._pdf_renderer: PdfPreviewRenderer | None = None
         self._syncing_table_align = False
@@ -547,6 +556,7 @@ class MainWindow(QMainWindow):
         self._bibliography_dialog: BibliographyDialog | None = None
         self._docx_import_dialog: DocxImportDialog | None = None
         self._normcontrol_dialog: NormControlDialog | None = None
+        self._presentation_dialog: PresentationWizardDialog | None = None
         self._profile_editor_dialog: ProfileEditorDialog | None = None
         self._cheatsheet_dialog: GostCheatsheetDialog | None = None
         self._snapshots: list[ProjectSnapshot] = []
@@ -671,6 +681,10 @@ class MainWindow(QMainWindow):
         self.action_diagram_generator = QAction("Генератор UML / ER-диаграмм...", self)
         self.action_diagram_generator.triggered.connect(self.open_diagram_generator_dialog)
         self.tools_menu.addAction(self.action_diagram_generator)
+
+        self.action_presentation = QAction("Презентация для защиты (.pptx)...", self)
+        self.action_presentation.triggered.connect(lambda: self.open_presentation_dialog(0))
+        self.tools_menu.addAction(self.action_presentation)
 
         self.action_profile_editor = QAction("Редактор профилей оформления...", self)
         self.action_profile_editor.triggered.connect(self.open_profile_editor_dialog)
@@ -1256,6 +1270,12 @@ class MainWindow(QMainWindow):
         )
         align_row.addWidget(self.export_table_align_label)
         align_row.addWidget(self.export_table_align_combo)
+        self.include_pptx_in_vkr_check = QCheckBox("Включить презентацию (.pptx) в пакет ВКР")
+        self.include_pptx_in_vkr_check.setToolTip(
+            "При сборке комплекта ВКР сохранить рядом фирменную презентацию ГУАП (.pptx)"
+        )
+        align_row.addSpacing(12)
+        align_row.addWidget(self.include_pptx_in_vkr_check)
         align_row.addStretch(1)
         export_layout.addLayout(align_row)
 
@@ -1307,18 +1327,30 @@ class MainWindow(QMainWindow):
 
         self.pack_submission_zip_btn = QPushButton("Собрать ZIP для сдачи...")
         self.pack_submission_zip_btn.setToolTip(
-            "Упаковать отчёт (.docx, .pdf, бланки) и очищенные исходники проекта в ZIP для преподавателя"
+            "Упаковать отчёт (.docx, .pdf, бланки, .pptx) и очищенные исходники проекта в ZIP для преподавателя"
         )
         self.pack_submission_zip_btn.clicked.connect(self.open_submission_pack_dialog)
+
+        self.open_presentation_btn = QPushButton("Презентация (.pptx)...")
+        self.open_presentation_btn.setToolTip(
+            "Открыть мастер фирменной презентации ГУАП (.pptx) и подготовки к защите"
+        )
+        self.open_presentation_btn.clicked.connect(lambda: self.open_presentation_dialog(0))
 
         actions.addWidget(self.build_docx_btn)
         actions.addWidget(self.build_vkr_bundle_btn)
         actions.addWidget(self.save_pdf_btn)
         actions.addWidget(self.open_docx_btn)
         actions.addWidget(self.open_folder_btn)
-        actions.addWidget(self.pack_submission_zip_btn)
         actions.addStretch(1)
         layout.addLayout(actions)
+
+        actions_row2 = QHBoxLayout()
+        actions_row2.setSpacing(8)
+        actions_row2.addWidget(self.pack_submission_zip_btn)
+        actions_row2.addWidget(self.open_presentation_btn)
+        actions_row2.addStretch(1)
+        layout.addLayout(actions_row2)
 
         # Нижняя часть: панель миниатюр PDF
         self.pdf_preview_panel = PdfPreviewPanel(parent=page)
@@ -1663,6 +1695,78 @@ class MainWindow(QMainWindow):
         self.set_dirty(True)
         self.statusBar().showMessage("Текст отчёта восстановлен из снимка (создан авто-бэкап)", 5000)
 
+    def _on_presentation_plan_saved(self, spec_dict: dict[str, Any]) -> None:
+        self._presentation_spec = dict(spec_dict)
+        self._mark_dirty()
+
+    def _on_pptx_exported(self, path: Path) -> None:
+        self._last_pptx_path = path
+        self.statusBar().showMessage(f"Презентация сохранена: {path.name}", 6000)
+
+    def _build_pptx_for_submission(self) -> Path | None:
+        """Автоматически собрать .pptx для включения в ZIP сдачи, если файл ещё не готов."""
+        from core.pptx_builder import build_presentation
+        from core.pptx_extractor import spec_from_project_or_extract, suggest_presentation_filename
+
+        extra_meta = (
+            self.title_form.get_extra_meta()
+            if hasattr(self, "title_form")
+            else dict(self._extra_meta)
+        )
+        base_dir = self._project_path.parent if self._project_path else None
+        out_dir = (
+            self._last_docx_path.parent
+            if self._last_docx_path is not None and self._last_docx_path.parent.is_dir()
+            else (base_dir if (base_dir and base_dir.is_dir()) else Path.cwd())
+        )
+        spec = spec_from_project_or_extract(
+            presentation_spec=self._presentation_spec,
+            markdown=self.markdown_edit.toPlainText(),
+            title_data=self.title_form.get_title_data(),
+            extra_meta=extra_meta,
+            doc_type=self._doc_type,
+            assets=self.assets_panel.get_assets(),
+            base_dir=base_dir,
+        )
+        out_path = out_dir / suggest_presentation_filename(self.title_form.get_title_data())
+        saved = build_presentation(spec, out_path, base_dir=base_dir)
+        self._last_pptx_path = saved
+        return saved
+
+    def open_presentation_dialog(self, initial_tab: int = 0) -> PresentationWizardDialog:
+        """Открыть мастер презентаций ГУАП (.pptx) и подготовки к защите (N1)."""
+        extra_meta = (
+            self.title_form.get_extra_meta()
+            if hasattr(self, "title_form")
+            else dict(self._extra_meta)
+        )
+        base_dir = self._project_path.parent if self._project_path else None
+        default_dir = (
+            self._last_docx_path.parent
+            if self._last_docx_path is not None and self._last_docx_path.parent.is_dir()
+            else (base_dir if (base_dir and base_dir.is_dir()) else Path.cwd())
+        )
+        dlg = PresentationWizardDialog(
+            markdown=self.markdown_edit.toPlainText(),
+            title_data=self.title_form.get_title_data(),
+            extra_meta=extra_meta,
+            doc_type=self._doc_type,
+            assets=self.assets_panel.get_assets(),
+            base_dir=base_dir,
+            presentation_spec=self._presentation_spec,
+            initial_tab=initial_tab,
+            default_dir=default_dir,
+            on_save_plan=self._on_presentation_plan_saved,
+            on_pptx_exported=self._on_pptx_exported,
+            parent=self,
+        )
+        self._presentation_dialog = dlg
+        dlg.exec()
+        if dlg.last_pptx_path() is not None:
+            self._last_pptx_path = dlg.last_pptx_path()
+        self._presentation_dialog = None
+        return dlg
+
     def open_submission_pack_dialog(self) -> SubmissionPackDialog:
         """Открыть диалог сборки ZIP-архива для сдачи преподавателю (N11)."""
         attached_code = self._get_attached_code_files()
@@ -1686,9 +1790,11 @@ class MainWindow(QMainWindow):
             extra_meta=extra_meta,
             docx_path=self._last_docx_path,
             pdf_path=self._last_pdf_path,
+            pptx_path=self._last_pptx_path,
             source_project_dir=self.assets_panel.source_project_dir() or None,
             attached_code_files=attached_code,
             default_dir=default_dir,
+            on_build_pptx_if_missing=self._build_pptx_for_submission,
             parent=self,
         )
         dlg.exec()
@@ -3091,6 +3197,11 @@ class MainWindow(QMainWindow):
         self.build_result_label.setVisible(True)
         set_badge_style(self.build_result_label, "neutral", "Идёт сборка пакета ВКР...")
 
+        include_pptx = (
+            self.include_pptx_in_vkr_check.isChecked()
+            if hasattr(self, "include_pptx_in_vkr_check")
+            else False
+        )
         worker = VkrBundleWorker(
             report=doc,
             output_dir=output_dir,
@@ -3098,6 +3209,8 @@ class MainWindow(QMainWindow):
             base_dir=base_dir,
             office_status=self._office_status,
             update_fields=update_fields,
+            include_pptx=include_pptx,
+            presentation_spec=self._presentation_spec,
             extra_mermaid_cache_dirs=(
                 [self._project_mermaid_cache_dir]
                 if self._project_mermaid_cache_dir is not None
@@ -3118,6 +3231,8 @@ class MainWindow(QMainWindow):
         self.build_vkr_bundle_btn.setEnabled(True)
         self.build_progress.setVisible(False)
         self._last_docx_path = result.main_docx_path
+        if getattr(result, "pptx_path", None) is not None:
+            self._last_pptx_path = result.pptx_path
         self.open_docx_btn.setEnabled(True)
         self.open_folder_btn.setEnabled(True)
 
@@ -3277,6 +3392,7 @@ class MainWindow(QMainWindow):
             extra_meta=extra_meta,
             source_project_dir=self.assets_panel.source_project_dir(),
             snapshots=list(self._snapshots),
+            presentation_spec=dict(self._presentation_spec) if isinstance(self._presentation_spec, dict) else None,
         )
 
     def _replace_project_temp_dir(self, new_temp_dir: Path | None) -> None:
@@ -3300,6 +3416,9 @@ class MainWindow(QMainWindow):
             self._project_mermaid_cache_dir = mermaid_cache_dir
             self._project_path = project_path
             self._snapshots = list(getattr(draft, "snapshots", None) or [])
+            raw_pres = getattr(draft, "presentation_spec", None)
+            self._presentation_spec = dict(raw_pres) if isinstance(raw_pres, dict) and raw_pres else None
+            self._last_pptx_path = None
             self._doc_type = draft.doc_type or "lab"
             self._extra_meta = dict(draft.extra_meta or {})
             self._profile_manually_selected = bool(draft.profile_overrides)
@@ -3493,6 +3612,7 @@ class MainWindow(QMainWindow):
             self._bibliography_dialog,
             self._docx_import_dialog,
             self._normcontrol_dialog,
+            self._presentation_dialog,
             self._profile_editor_dialog,
             self._cheatsheet_dialog,
         ):
@@ -4503,6 +4623,8 @@ class MainWindow(QMainWindow):
             PaletteCommand("submission_zip", "Собрать ZIP для сдачи преподавателю...", self.open_submission_pack_dialog, category="Файл"),
             PaletteCommand("import_docx", "Переверстать .docx по ГОСТ...", self.open_docx_import_dialog, category="Инструменты"),
             PaletteCommand("normcontrol", "Нормоконтроль чужого .docx (ГОСТ)...", self.open_normcontrol_dialog, category="Инструменты"),
+            PaletteCommand("presentation_pptx", "Презентация для защиты (.pptx)", lambda: self.open_presentation_dialog(0), category="Инструменты"),
+            PaletteCommand("defense_prep", "Подготовка к защите: речь и вопросы", lambda: self.open_presentation_dialog(1), category="Инструменты"),
             PaletteCommand("pdf_extractor", "PDF-методичка...", self.open_pdf_extractor_dialog, category="Инструменты"),
             PaletteCommand("tree_dialog", "Сгенерировать дерево каталогов проекта...", self.assets_panel.open_directory_tree_dialog, category="Инструменты"),
             PaletteCommand("sync_project", "Синхронизировать слоты с папкой проекта", self.assets_panel.sync_with_project, category="Инструменты"),

@@ -711,6 +711,7 @@ class ProjectDraft:
     extra_meta: dict[str, Any] = field(default_factory=dict)
     source_project_dir: str = ""
     snapshots: list[Any] = field(default_factory=list)
+    presentation_spec: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         eff_profile_id = self.profile_id or self.options.profile_id or DEFAULT_PROFILE_ID
@@ -739,6 +740,8 @@ class ProjectDraft:
             }
         if self.source_project_dir:
             payload["source_project_dir"] = self.source_project_dir
+        if isinstance(self.presentation_spec, dict) and self.presentation_spec:
+            payload["presentation_spec"] = dict(self.presentation_spec)
         return payload
 
     @classmethod
@@ -806,6 +809,8 @@ class ProjectDraft:
         extra_meta = dict(raw_extra) if isinstance(raw_extra, dict) else {}
         raw_src_dir = data.get("source_project_dir")
         source_project_dir = raw_src_dir.strip() if isinstance(raw_src_dir, str) else ""
+        raw_pres = data.get("presentation_spec")
+        presentation_spec = dict(raw_pres) if isinstance(raw_pres, dict) and raw_pres else None
 
         return cls(
             version=int(data.get("version", 1)),
@@ -819,4 +824,5 @@ class ProjectDraft:
             doc_type=doc_type,
             extra_meta=extra_meta,
             source_project_dir=source_project_dir,
+            presentation_spec=presentation_spec,
         )

@@ -54,6 +54,11 @@ from core.pptx_builder import (
     build_sample_presentation_spec,
     list_institutes,
 )
+from core.pptx_extractor import (
+    DEFAULT_TARGET_SLIDES,
+    extract_presentation_from_markdown,
+    spec_from_project_or_extract,
+)
 from core.profiles import ProfileError, ProfileManager, StyleProfile
 from core.project_io import ProjectIOError, cleanup_temp_dir, load_project_bundle
 from core.validator import IssueLevel, validate_report
@@ -324,13 +329,13 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- build-pptx ---
     p_pptx = subparsers.add_parser(
         "build-pptx",
-        help="Собрать фирменную презентацию ГУАП (.pptx) из JSON-спецификации или демо-пресета",
+        help="Собрать фирменную презентацию ГУАП (.pptx) из .json, .gostrep, .md или --demo",
     )
     p_pptx.add_argument(
         "input",
         nargs="?",
         default=None,
-        help="Путь к JSON-файлу спецификации ({config, slides}); можно опустить при --demo",
+        help="Путь к .json (спецификация), .gostrep (проект), .md (отчёт); можно опустить при --demo",
     )
     p_pptx.add_argument(
         "-o", "--output",
@@ -341,6 +346,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--demo",
         action="store_true",
         help="Собрать встроенную демо-презентацию со всеми 9 типами слайдов",
+    )
+    p_pptx.add_argument(
+        "--slides",
+        type=int,
+        default=DEFAULT_TARGET_SLIDES,
+        help="Целевое число слайдов при автосборке из .gostrep / .md (8–14, по умолчанию 12)",
     )
     p_pptx.add_argument(
         "--institute",
@@ -887,63 +898,104 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _cmd_build_pptx(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     base_dir: Path | None = None
+    temp_dir_to_clean: Path | None = None
 
-    if args.demo:
-        if args.input:
-            _print_err("При использовании --demo не указывайте входной JSON-файл.")
-            return EXIT_USAGE_OR_IO_ERROR
-        spec = build_sample_presentation_spec(
-            language=args.lang or "ru",
-            institute_code=args.institute if args.institute is not None else "i04",
-            font_family=args.font or "Arial",
-            round_image_corner=not args.no_round_corners,
-        )
-    else:
-        if not args.input:
-            _print_err("Укажите путь к JSON-спецификации презентации или используйте флаг --demo.")
-            return EXIT_USAGE_OR_IO_ERROR
-        in_path = Path(args.input)
-        if not in_path.is_file():
-            _print_err(f"Файл спецификации презентации не найден: {in_path}")
-            return EXIT_USAGE_OR_IO_ERROR
-        base_dir = in_path.parent
-        try:
-            raw_text = _read_utf8(in_path)
-            payload = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError) as exc:
-            _print_err(f"Не удалось прочитать файл спецификации '{in_path}': {exc}")
-            return EXIT_USAGE_OR_IO_ERROR
-        except json.JSONDecodeError as exc:
-            _print_err(f"Некорректный JSON в '{in_path}': {exc}")
-            return EXIT_USAGE_OR_IO_ERROR
+    try:
+        if args.demo:
+            if args.input:
+                _print_err("При использовании --demo не указывайте входной файл.")
+                return EXIT_USAGE_OR_IO_ERROR
+            spec = build_sample_presentation_spec(
+                language=args.lang or "ru",
+                institute_code=args.institute if args.institute is not None else "i04",
+                font_family=args.font or "Arial",
+                round_image_corner=not args.no_round_corners,
+            )
+        else:
+            if not args.input:
+                _print_err("Укажите путь к файлу (.json, .gostrep, .md) или используйте флаг --demo.")
+                return EXIT_USAGE_OR_IO_ERROR
+            in_path = Path(args.input)
+            if not in_path.is_file():
+                _print_err(f"Входной файл для сборки презентации не найден: {in_path}")
+                return EXIT_USAGE_OR_IO_ERROR
+            base_dir = in_path.parent
+            suffix = in_path.suffix.lower()
+
+            if suffix == ".gostrep":
+                try:
+                    loaded = load_project_bundle(in_path)
+                    temp_dir_to_clean = loaded.temp_dir
+                    draft = loaded.draft
+                    spec = spec_from_project_or_extract(
+                        presentation_spec=draft.presentation_spec,
+                        markdown=draft.markdown,
+                        title_data=draft.title,
+                        extra_meta=draft.extra_meta,
+                        doc_type=draft.doc_type,
+                        assets=draft.assets,
+                        base_dir=in_path.parent,
+                        target_slides=args.slides,
+                    )
+                except (ProjectIOError, PresentationBuildError, OSError, ValueError) as exc:
+                    _print_err(f"Не удалось собрать спецификацию из '{in_path}': {exc}")
+                    return EXIT_USAGE_OR_IO_ERROR
+            elif suffix in (".md", ".markdown", ".txt"):
+                try:
+                    raw_md = _read_utf8(in_path)
+                    spec = extract_presentation_from_markdown(
+                        raw_md,
+                        base_dir=in_path.parent,
+                        target_slides=args.slides,
+                        language=args.lang or "ru",
+                        font_family=args.font or "Arial",
+                        round_image_corner=not args.no_round_corners,
+                        institute_code=args.institute or "",
+                    )
+                except (PresentationBuildError, OSError, UnicodeDecodeError, ValueError) as exc:
+                    _print_err(f"Не удалось извлечь презентацию из '{in_path}': {exc}")
+                    return EXIT_USAGE_OR_IO_ERROR
+            else:
+                try:
+                    raw_text = _read_utf8(in_path)
+                    payload = json.loads(raw_text)
+                except (OSError, UnicodeDecodeError) as exc:
+                    _print_err(f"Не удалось прочитать файл спецификации '{in_path}': {exc}")
+                    return EXIT_USAGE_OR_IO_ERROR
+                except json.JSONDecodeError as exc:
+                    _print_err(f"Некорректный JSON в '{in_path}': {exc}")
+                    return EXIT_USAGE_OR_IO_ERROR
+
+                try:
+                    spec = PresentationSpec.from_dict(payload)
+                except PresentationBuildError as exc:
+                    _print_err(str(exc))
+                    return EXIT_USAGE_OR_IO_ERROR
+
+            if args.institute is not None:
+                spec.config.institute_code = args.institute
+            if args.lang is not None:
+                spec.config.language = args.lang
+            if args.font is not None:
+                spec.config.font_family = args.font
+            if args.no_round_corners:
+                spec.config.round_image_corner = False
 
         try:
-            spec = PresentationSpec.from_dict(payload)
-        except PresentationBuildError as exc:
+            saved = build_presentation(spec, out_path, base_dir=base_dir)
+        except (PresentationBuildError, OSError, ValueError) as exc:
             _print_err(str(exc))
             return EXIT_USAGE_OR_IO_ERROR
 
-        if args.institute is not None:
-            spec.config.institute_code = args.institute
-        if args.lang is not None:
-            spec.config.language = args.lang
-        if args.font is not None:
-            spec.config.font_family = args.font
-        if args.no_round_corners:
-            spec.config.round_image_corner = False
-
-    try:
-        saved = build_presentation(spec, out_path, base_dir=base_dir)
-    except (PresentationBuildError, OSError, ValueError) as exc:
-        _print_err(str(exc))
-        return EXIT_USAGE_OR_IO_ERROR
-
-    print(
-        f"Презентация собрана: {saved} "
-        f"(слайдов: {len(spec.slides)}, язык: {spec.config.language}, "
-        f"шрифт: {spec.config.font_family}, подразделение: {spec.config.institute_code or '—'})"
-    )
-    return EXIT_OK
+        print(
+            f"Презентация собрана: {saved} "
+            f"(слайдов: {len(spec.slides)}, язык: {spec.config.language}, "
+            f"шрифт: {spec.config.font_family}, подразделение: {spec.config.institute_code or '—'})"
+        )
+        return EXIT_OK
+    finally:
+        if temp_dir_to_clean is not None:
+            cleanup_temp_dir(temp_dir_to_clean)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

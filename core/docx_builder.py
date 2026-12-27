@@ -3364,6 +3364,7 @@ class VkrBundleResult:
     fields_updated: bool = False
     backend_used: str = "none"
     warnings: list[str] = field(default_factory=list)
+    pptx_path: Path | None = None
 
 
 def _describe_companion_path(path: Path) -> str:
@@ -3389,6 +3390,8 @@ def export_vkr_bundle(
     mermaid_cache_dir: str | Path | None = None,
     extra_mermaid_cache_dirs: Sequence[str | Path] = (),
     update_fields: bool = False,
+    include_pptx: bool = False,
+    presentation_spec: dict[str, Any] | Any | None = None,
     progress_callback=None,
     backend_status=None,
 ) -> VkrBundleResult:
@@ -3468,6 +3471,38 @@ def export_vkr_bundle(
     for cp in companion_paths:
         created_files.append((cp, _describe_companion_path(cp)))
 
+    saved_pptx: Path | None = None
+    if include_pptx:
+        if progress_callback is not None:
+            progress_callback("Сборка фирменной презентации ГУАП (.pptx)...")
+        try:
+            from core.pptx_builder import build_presentation
+            from core.pptx_extractor import (
+                extract_markdown_from_report_document,
+                spec_from_project_or_extract,
+                suggest_presentation_filename,
+            )
+
+            md_fallback = extract_markdown_from_report_document(report)
+            p_spec = spec_from_project_or_extract(
+                presentation_spec=presentation_spec,
+                markdown=md_fallback,
+                title_data=report.title,
+                extra_meta=extra,
+                doc_type=report.doc_type,
+                assets=assets,
+                base_dir=base_dir,
+            )
+            pptx_target = target_dir / suggest_presentation_filename(report.title)
+            saved_pptx = build_presentation(
+                p_spec,
+                pptx_target,
+                base_dir=Path(base_dir) if base_dir is not None else None,
+            )
+            created_files.append((saved_pptx, "Презентация для защиты (.pptx)"))
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"Не удалось собрать презентацию .pptx: {exc}")
+
     return VkrBundleResult(
         output_dir=target_dir,
         main_docx_path=main_path,
@@ -3476,4 +3511,5 @@ def export_vkr_bundle(
         fields_updated=fields_updated,
         backend_used=backend_used,
         warnings=warnings,
+        pptx_path=saved_pptx,
     )

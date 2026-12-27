@@ -104,12 +104,24 @@ class SubmissionPackError(Exception):
 
 
 @dataclass
+class SubmissionOptions:
+    """Параметры состава ZIP-архива для сдачи преподавателю."""
+
+    include_docx: bool = True
+    include_blanks: bool = True
+    include_pdf: bool = True
+    include_sources: bool = True
+    include_pptx: bool = False
+    pptx_path: Path | str | None = None
+
+
+@dataclass
 class SubmissionPlanItem:
     """Один файл, запланированный для включения в архив сдачи."""
 
     arcname: str
     source_path: Path
-    category: str  # "docx" | "blanks" | "pdf" | "src"
+    category: str  # "docx" | "blanks" | "pdf" | "pptx" | "src"
     size_bytes: int
 
 
@@ -122,6 +134,7 @@ class SubmissionPlan:
     skipped_count: int = 0
     skipped_reasons: list[str] = field(default_factory=list)
     total_bytes: int = 0
+    pptx_suggested_name: str = ""
 
 
 @dataclass
@@ -246,12 +259,27 @@ def collect_submission_plan(
     include_blanks: bool = True,
     include_pdf: bool = True,
     include_sources: bool = True,
+    include_pptx: bool = False,
+    pptx_path: Path | str | None = None,
+    options: SubmissionOptions | None = None,
     output_zip_path: Path | str | None = None,
     max_source_file_bytes: int = DEFAULT_MAX_SOURCE_FILE_BYTES,
     max_source_files: int = DEFAULT_MAX_SOURCE_FILES,
 ) -> SubmissionPlan:
     """Сформировать предпросмотр состава ZIP-архива сдачи преподавателю."""
+    if options is not None:
+        include_docx = options.include_docx
+        include_blanks = options.include_blanks
+        include_pdf = options.include_pdf
+        include_sources = options.include_sources
+        include_pptx = options.include_pptx
+        if pptx_path is None:
+            pptx_path = options.pptx_path
+
     suggested = suggest_submission_zip_name(title_data, doc_type=doc_type, extra_meta=extra_meta)
+    from core.pptx_extractor import suggest_presentation_filename
+
+    pptx_arc_name = suggest_presentation_filename(title_data)
     items: list[SubmissionPlanItem] = []
     used_arcnames: set[str] = set()
     skipped_count = 0
@@ -308,6 +336,12 @@ def collect_submission_plan(
                 resolved_pdf = sibling_pdf
         if resolved_pdf is not None:
             _add_file(resolved_pdf, resolved_pdf.name, "pdf")
+
+    # 3б. Презентация для защиты (.pptx)
+    if include_pptx and pptx_path:
+        cand_pptx = Path(pptx_path)
+        if cand_pptx.is_file():
+            _add_file(cand_pptx, pptx_arc_name, "pptx")
 
     # 4. Исходники проекта в src/
     if include_sources:
@@ -427,6 +461,7 @@ def collect_submission_plan(
         skipped_count=skipped_count,
         skipped_reasons=skipped_reasons,
         total_bytes=total_bytes,
+        pptx_suggested_name=pptx_arc_name,
     )
 
 

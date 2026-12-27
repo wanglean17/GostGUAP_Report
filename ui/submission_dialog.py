@@ -39,6 +39,7 @@ _CAT_LABELS = {
     "docx": "Отчёт DOCX",
     "blanks": "Бланки",
     "pdf": "PDF",
+    "pptx": "Презентация PPTX",
     "src": "Исходники",
 }
 
@@ -54,11 +55,13 @@ class SubmissionPackDialog(QDialog):
         extra_meta: Mapping[str, Any] | None = None,
         docx_path: Path | str | None = None,
         pdf_path: Path | str | None = None,
+        pptx_path: Path | str | None = None,
         companion_paths: Sequence[Path | str] = (),
         source_project_dir: Path | str | None = None,
         attached_code_files: Sequence[Path | str] = (),
         default_dir: Path | str | None = None,
         on_build_docx_if_missing: Callable[[], Path | None] | None = None,
+        on_build_pptx_if_missing: Callable[[], Path | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -71,11 +74,13 @@ class SubmissionPackDialog(QDialog):
         self._extra_meta = dict(extra_meta) if extra_meta else {}
         self._docx_path = Path(docx_path) if docx_path else None
         self._pdf_path = Path(pdf_path) if pdf_path else None
+        self._pptx_path = Path(pptx_path) if pptx_path else None
         self._companion_paths = [Path(p) for p in companion_paths if p]
         self._source_project_dir = Path(source_project_dir) if source_project_dir else None
         self._attached_code_files = [Path(p) for p in attached_code_files if p]
         self._default_dir = Path(default_dir) if default_dir else Path.cwd()
         self._on_build_docx_if_missing = on_build_docx_if_missing
+        self._on_build_pptx_if_missing = on_build_pptx_if_missing
 
         self._plan: SubmissionPlan | None = None
         self._last_result: SubmissionPackResult | None = None
@@ -103,16 +108,23 @@ class SubmissionPackDialog(QDialog):
         self.include_sources_check.setChecked(
             bool(self._source_project_dir or self._attached_code_files)
         )
+        self.include_pptx_check = QCheckBox("Включить презентацию для защиты (.pptx)")
+        self.include_pptx_check.setChecked(bool(self._pptx_path and self._pptx_path.is_file()))
         for cb in (
             self.include_docx_check,
             self.include_blanks_check,
             self.include_pdf_check,
             self.include_sources_check,
+            self.include_pptx_check,
         ):
             cb.stateChanged.connect(lambda _s: self.refresh_plan())
             opts_row.addWidget(cb)
         opts_row.addStretch(1)
         root.addLayout(opts_row)
+
+        self.pptx_hint_label = QLabel("")
+        self.pptx_hint_label.setWordWrap(True)
+        root.addWidget(self.pptx_hint_label)
 
         # Путь к .docx и исходникам (если пользователь хочет выбрать/уточнить)
         docx_row = QHBoxLayout()
@@ -220,6 +232,7 @@ class SubmissionPackDialog(QDialog):
             extra_meta=self._extra_meta,
             docx_path=docx_raw or None,
             pdf_path=self._pdf_path,
+            pptx_path=self._pptx_path,
             companion_paths=self._companion_paths,
             source_project_dir=self._source_project_dir,
             attached_code_files=self._attached_code_files,
@@ -227,9 +240,26 @@ class SubmissionPackDialog(QDialog):
             include_blanks=self.include_blanks_check.isChecked(),
             include_pdf=self.include_pdf_check.isChecked(),
             include_sources=self.include_sources_check.isChecked(),
+            include_pptx=self.include_pptx_check.isChecked(),
             output_zip_path=out_raw or None,
         )
         self._plan = plan
+
+        pptx_name = plan.pptx_suggested_name or "Презентация.pptx"
+        if self.include_pptx_check.isChecked():
+            if self._pptx_path and self._pptx_path.is_file():
+                self.pptx_hint_label.setText(f"В архив будет добавлена презентация: {pptx_name}")
+            elif self._on_build_pptx_if_missing is not None:
+                self.pptx_hint_label.setText(
+                    f"Презентация «{pptx_name}» будет собрана автоматически при упаковке ZIP."
+                )
+            else:
+                self.pptx_hint_label.setText(
+                    f"Файл «{pptx_name}» ещё не собран — соберите его в мастере презентаций."
+                )
+            self.pptx_hint_label.setVisible(True)
+        else:
+            self.pptx_hint_label.setVisible(False)
 
         self.badge_files.setText(f"Файлов: {len(plan.items)}")
         self.badge_size.setText(f"Исходный размер: {format_size_human(plan.total_bytes)}")
@@ -244,7 +274,11 @@ class SubmissionPackDialog(QDialog):
             sz_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row_idx, 2, sz_item)
 
-        self.pack_btn.setEnabled(bool(plan.items) or self._on_build_docx_if_missing is not None)
+        self.pack_btn.setEnabled(
+            bool(plan.items)
+            or self._on_build_docx_if_missing is not None
+            or (self.include_pptx_check.isChecked() and self._on_build_pptx_if_missing is not None)
+        )
         return plan
 
     def build_zip_now(self, output_path: Path | str | None = None) -> SubmissionPackResult:
@@ -289,6 +323,16 @@ class SubmissionPackDialog(QDialog):
             built = self._on_build_docx_if_missing()
             if built is not None and built.is_file():
                 self.docx_edit.setText(str(built))
+
+        # Если .pptx включён, но ещё не собран — вызываем автосборку
+        if (
+            self.include_pptx_check.isChecked()
+            and not (self._pptx_path is not None and self._pptx_path.is_file())
+            and self._on_build_pptx_if_missing is not None
+        ):
+            built_pptx = self._on_build_pptx_if_missing()
+            if built_pptx is not None and built_pptx.is_file():
+                self._pptx_path = built_pptx
 
         try:
             self.build_zip_now()
